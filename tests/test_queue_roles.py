@@ -54,5 +54,10 @@ def test_queue_actions_follow_role_and_phase(tmp_path: Path) -> None:
     assert not buttons()[base + "/customer-confirm"]
     assert client.post("/ui/session", data={"cap_token": "cap_supervisor_local"}, headers=origin).status_code == 303
     assert buttons()[base + "/supervisor-approve"]
+    assert not buttons()[base + "/commit"]
+    assert client.post(base + "/supervisor-approve", data=terms, headers=origin).status_code == 303
+    assert buttons()[base + "/commit"]
+    assert client.post("/ui/session", data={"cap_token": "cap_customer_local"}, headers=origin).status_code == 303
+    assert not buttons()[base + "/commit"]
     assert not buttons()["/ui/demo/stock-fault"]
     app.state.runner.close()
