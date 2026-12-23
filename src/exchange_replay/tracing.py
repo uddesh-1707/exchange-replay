@@ -155,9 +155,19 @@ class RedactingForwardExporter(SpanExporter):
 
 def otlp_exporter_for(endpoint: str) -> SpanExporter:
     """OTLP/HTTP exporter for a collector such as Phoenix (``http://127.0.0.1:6006/v1/traces``)."""
+    import requests
     from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
 
-    return OTLPSpanExporter(endpoint=endpoint, timeout=3)
+    # The SDK reads OTEL_EXPORTER_OTLP_[TRACES_]HEADERS at construction and, depending on its version, merges
+    # them into explicit headers. Those variables may hold credentials meant for another collector, so they
+    # are hidden while the exporter is built. trust_env=False also stops requests attaching netrc credentials.
+    session = requests.Session()
+    session.trust_env = False
+    hidden = {k: os.environ.pop(k) for k in list(os.environ) if k.upper().startswith("OTEL_EXPORTER_OTLP") and k.upper().endswith("HEADERS")}
+    try:
+        return OTLPSpanExporter(endpoint=endpoint, timeout=3, session=session)
+    finally:
+        os.environ.update(hidden)
 
 
 @dataclass
@@ -177,7 +187,9 @@ class TraceManager:
         self.exporter = PersistentRedactedExporter(store=self.store)
         self.provider.add_span_processor(SimpleSpanProcessor(self.exporter))
         endpoint = self.otlp_endpoint if self.otlp_endpoint is not None else os.environ.get(OTLP_ENDPOINT_ENV, "")
-        if endpoint:
+        # Read-only rollback must not write anywhere new, so it forwards nothing; existing traces stay readable.
+        self.exports_otlp = bool(endpoint) and not getattr(self.store, "read_only", False)
+        if self.exports_otlp:
             # Batched so a slow or stopped collector never delays a case.
             self.provider.add_span_processor(
                 BatchSpanProcessor(RedactingForwardExporter(otlp_exporter_for(endpoint)), schedule_delay_millis=500))

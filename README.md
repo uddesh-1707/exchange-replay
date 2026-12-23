@@ -16,9 +16,10 @@ EXCHANGE_REPLAY_OTLP_ENDPOINT=http://phoenix:6006/v1/traces docker compose --pro
 
 ```powershell
 $env:EXCHANGE_REPLAY_OTLP_ENDPOINT = "http://phoenix:6006/v1/traces"; docker compose --profile tracing up --build
+Remove-Item Env:EXCHANGE_REPLAY_OTLP_ENDPOINT   # afterwards, so later runs stay SQLite-only
 ```
 
-Plain `docker compose up` stays SQLite-only.
+`docker compose up` is SQLite-only whenever `EXCHANGE_REPLAY_OTLP_ENDPOINT` is not set in your shell.
 
 ## The Failure It Solves
 

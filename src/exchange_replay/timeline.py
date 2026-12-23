@@ -129,6 +129,6 @@ def render_timeline(spans: list[dict[str, Any]]) -> str:
     return (
         '<div class="timeline-section"><h3>Trace Timeline</h3>'
         f'<p class="meta">{len(rows)} spans, {total:.1f} ms across steps with no child. Bars are scaled to the longest span; '
-        'indented rows ran inside the row above them.</p>'
+        'an indented row ran inside its parent, the nearest row above it with less indent.</p>'
         f'{"".join(body)}</div>'
     )

@@ -116,3 +116,33 @@ def test_queue_form_approvals_and_blocked_attempts_appear_as_approval_bars(tmp_p
     approvals = [r for r in rows if r["kind"] == "approval"]
     assert [r["label"].split(" ", 1)[1] for r in approvals] == ["(customer_confirm)", "(supervisor_approve)", "(supervisor_approve)"]
     assert [bool(r["problem"]) for r in approvals] == [False, True, False]
+
+
+def test_queue_shows_a_stored_model_span_with_its_duration_and_slowest_flag(tmp_path: Path) -> None:
+    """A case driven by a timed provider stand-in stores real model.call spans; the queue draws them with the tool bars."""
+    import time
+    from langchain_core.messages import AIMessage
+    from exchange_replay.agent.live import LiveToolCallingDriver
+    from exchange_replay.domain.db import ExchangeStore
+    from exchange_replay.fixtures.case0 import CASE0_CUSTOMER_ID, CASE0_ORDER_ID
+
+    class SlowModel:
+        def bind_tools(self, tools):
+            return self
+
+        def invoke(self, messages):
+            time.sleep(0.15)
+            return AIMessage(content="", tool_calls=[{"name": "find_customer", "args": {"customer_id": CASE0_CUSTOMER_ID}, "id": "x"}])
+
+    app = create_app(db_path=tmp_path / "ex.db", checkpoint_db_path=tmp_path / "ckpt.db",
+                     driver=LiveToolCallingDriver(SlowModel(), model_label="t/m"))
+    client = TestClient(app, follow_redirects=False)
+    origin = {"Origin": "http://testserver"}
+    client.post("/ui/session", data={"cap_token": "cap_supervisor_local"}, headers=origin)
+    client.post(f"/ui/cases/{CASE0_ID}/start", headers=origin)
+    rows = build_timeline(app.state.store.get_trace_spans(CASE0_ID))
+    model_rows = [r for r in rows if r["kind"] == "reasoning"]
+    assert model_rows and all(r["duration_ms"] >= 140 for r in model_rows)
+    assert [r["label"] for r in rows if r["slowest"]][0].startswith("model step")
+    page = client.get(f"/?case_id={CASE0_ID}").text
+    assert "Reasoning step" in page and "model step 1: find_customer" in page and "slowest step" in page

@@ -12,6 +12,7 @@ from typing import Any
 
 from fastapi import Cookie, FastAPI, Form, Header, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
+from opentelemetry.trace import Status, StatusCode
 from pydantic import BaseModel
 
 from exchange_replay.agent.graph import ExchangeWorkflowRunner, ModelDriver
@@ -230,6 +231,18 @@ def create_app(
         except DomainGuardError as exc:
             raise _handle_domain_error(exc)
 
+    def _mark_failure(span: Any, exc: Exception, case_id: str) -> None:
+        """Failure code and duration only; ids from the request are attached only for a case the store knows."""
+        if isinstance(exc, DomainGuardError):
+            span.set_attribute("guard.outcome", exc.code)
+        else:
+            span.set_status(Status(StatusCode.ERROR))  # no description: exception text can echo request data
+        try:
+            store.get_case_bundle(case_id)
+        except DomainGuardError:
+            return
+        span.set_attribute("case_id", case_id)
+
     def _record_traced_decision(
         *,
         case_id: str,
@@ -240,17 +253,14 @@ def create_app(
         decision: DecisionKind,
         reason: str,
     ) -> dict[str, Any]:
-        """Record one customer or supervisor decision inside an approval span, for the JSON and queue routes alike."""
+        """Record one decision inside an approval span, for the JSON and queue routes alike."""
         with tracer.tracer.start_as_current_span(
             f"api.{decision}", record_exception=False, set_status_on_exception=False
         ) as span:
-            span.set_attribute("case_id", case_id)
             span.set_attribute("actor_role", str(principal.role))
-            span.set_attribute("proposal_id", proposal_id)
-            span.set_attribute("proposal_version", int(proposal_version))
             span.set_attribute("decision", str(decision))
             try:
-                return store.record_decision(
+                prop = store.record_decision(
                     case_id=case_id,
                     proposal_id=proposal_id,
                     proposal_version=proposal_version,
@@ -260,9 +270,13 @@ def create_app(
                     decision=decision,
                     reason=reason,
                 )
-            except DomainGuardError as exc:
-                span.set_attribute("guard.outcome", exc.code)
+            except Exception as exc:
+                _mark_failure(span, exc, case_id)
                 raise
+            span.set_attribute("case_id", prop["case_id"])
+            span.set_attribute("proposal_id", prop["proposal_id"])
+            span.set_attribute("proposal_version", int(prop["version"]))
+            return prop
 
     def _record_decision_route(
         case_id: str,
@@ -343,9 +357,6 @@ def create_app(
         with tracer.tracer.start_as_current_span(
             "api.commit_exchange", record_exception=False, set_status_on_exception=False
         ) as span:
-            span.set_attribute("case_id", case_id)
-            span.set_attribute("proposal_id", body.proposal_id)
-            span.set_attribute("proposal_version", body.proposal_version)
             try:
                 res = store.commit_exchange(
                     case_id=case_id,
@@ -356,8 +367,15 @@ def create_app(
                     idempotency_key=body.idempotency_key,
                 )
             except DomainGuardError as exc:
-                span.set_attribute("guard.outcome", exc.code)
+                _mark_failure(span, exc, case_id)
                 raise _handle_domain_error(exc)
+            except Exception as exc:
+                _mark_failure(span, exc, case_id)
+                raise
+            # The store returned a result, so it found this proposal in this case.
+            span.set_attribute("case_id", case_id)
+            span.set_attribute("proposal_id", body.proposal_id)
+            span.set_attribute("proposal_version", body.proposal_version)
             span.set_attribute("commit.committed", res.committed)
             span.set_attribute("commit.idempotent_replay", res.idempotent_replay)
             if res.receipt:

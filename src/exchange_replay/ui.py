@@ -305,6 +305,7 @@ def render_queue_page(
     .tl-problem {{ background: #fef2f2; }} .tl-problem .tl-bar {{ background: var(--danger); }}
     .tl-slowest .tl-bar {{ outline: 2px solid var(--warn); }}
     .tl-flags {{ display:flex; gap:4px; flex-wrap:wrap; }}
+    @media (max-width: 1100px) {{ .tl-row {{ grid-template-columns: 90px minmax(100px, 1fr) minmax(80px, 2fr) 70px; }} .tl-flags {{ grid-column: 1 / -1; }} }}
     .tl-ms {{ text-align:right; font-variant-numeric: tabular-nums; }}
     .tl-flag {{ font-size: 11px; font-weight: 700; padding: 1px 6px; border-radius: 999px; }}
     .tl-flag-problem {{ background: #fee2e2; color: var(--danger); }} .tl-flag-slowest {{ background: #fef3c7; color: var(--warn); }}

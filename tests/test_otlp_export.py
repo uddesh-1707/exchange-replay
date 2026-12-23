@@ -7,19 +7,23 @@ from pathlib import Path
 from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import ExportTraceServiceRequest
 
 from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.sdk.trace.export import SimpleSpanProcessor, SpanExporter, SpanExportResult
 from opentelemetry.trace import NonRecordingSpan, SpanContext, Status, StatusCode, TraceFlags, TraceState, set_span_in_context
 
 from exchange_replay.domain.db import ExchangeStore
-from exchange_replay.tracing import OTLP_ENDPOINT_ENV, TraceManager
+from exchange_replay import tracing
+from exchange_replay.tracing import OTLP_ENDPOINT_ENV, RedactingForwardExporter, TraceManager
 
 
 class _Collector:
     def __init__(self) -> None:
         self.bodies: list[bytes] = []
+        self.headers: list[dict[str, str]] = []
         outer = self
 
         class Handler(BaseHTTPRequestHandler):
             def do_POST(self):  # noqa: N802
+                outer.headers.append({k.lower(): v for k, v in self.headers.items()})
                 outer.bodies.append(self.rfile.read(int(self.headers["Content-Length"])))
                 self.send_response(200)
                 self.send_header("Content-Type", "application/x-protobuf")
@@ -45,10 +49,6 @@ class _Collector:
 
     def close(self) -> None:
         self.server.shutdown()
-
-
-def _batch_workers() -> list[threading.Thread]:
-    return [t for t in threading.enumerate() if t.name == "OtelBatchSpanRecordProcessor"]
 
 
 def _emit(manager: TraceManager) -> None:
@@ -98,19 +98,40 @@ def test_unreachable_collector_does_not_break_sqlite_tracing(tmp_path: Path) -> 
         manager.close()
 
 
+def test_a_failing_forward_target_reports_failure_instead_of_raising() -> None:
+    class Broken(SpanExporter):
+        def export(self, spans):
+            raise RuntimeError("collector exploded")
+
+    manager = TraceManager(otlp_endpoint=None, provider=TracerProvider())
+    with manager.tracer.start_as_current_span("agent.manual_handoff"):
+        pass
+    assert RedactingForwardExporter(Broken()).export(list(_finished_spans(manager))) == SpanExportResult.FAILURE
+
+
+def _finished_spans(manager: TraceManager):
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+
+    memory = InMemorySpanExporter()
+    manager.provider.add_span_processor(SimpleSpanProcessor(memory))
+    with manager.tracer.start_as_current_span("agent.manual_handoff"):
+        pass
+    return memory.get_finished_spans()
+
+
 def test_environment_variable_turns_export_on_and_its_absence_keeps_spans_local(tmp_path: Path, monkeypatch) -> None:
     collector = _Collector()
     try:
         monkeypatch.delenv(OTLP_ENDPOINT_ENV, raising=False)
-        workers = len(_batch_workers())
         off = TraceManager(store=ExchangeStore(tmp_path / "off.db"))
-        assert len(_batch_workers()) == workers  # no forwarding pipeline without an endpoint
+        assert off.exports_otlp is False
         _emit(off)
         off.flush()
         off.close()
         assert collector.bodies == []
         monkeypatch.setenv(OTLP_ENDPOINT_ENV, collector.endpoint)
         on = TraceManager(store=ExchangeStore(tmp_path / "on.db"))
+        assert on.exports_otlp is True
         _emit(on)
         on.flush()
         on.close()
@@ -119,17 +140,52 @@ def test_environment_variable_turns_export_on_and_its_absence_keeps_spans_local(
         collector.close()
 
 
-def test_close_stops_the_batch_worker_only_for_a_provider_the_manager_created(tmp_path: Path) -> None:
-    before = len(_batch_workers())
-    store = ExchangeStore(tmp_path / "ex.db")
-    owned = TraceManager(store=store, otlp_endpoint="http://127.0.0.1:9/v1/traces")
-    assert len(_batch_workers()) == before + 1
-    owned.close()
-    assert len(_batch_workers()) == before
+def test_export_request_carries_no_ambient_otlp_credentials(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("OTEL_EXPORTER_OTLP_HEADERS", "authorization=Bearer generic-marker")
+    monkeypatch.setenv("OTEL_EXPORTER_OTLP_TRACES_HEADERS", "x-api-key=traces-marker")
+    collector = _Collector()
+    manager = TraceManager(store=ExchangeStore(tmp_path / "ex.db"), otlp_endpoint=collector.endpoint)
+    try:
+        _emit(manager)
+        manager.flush()
+        assert len(collector.headers) == 1
+        sent = " ".join(f"{k}={v}" for k, v in collector.headers[0].items())
+        assert "marker" not in sent and "authorization" not in collector.headers[0] and "x-api-key" not in collector.headers[0]
+    finally:
+        manager.close()
+        collector.close()
 
+
+def test_read_only_rollback_forwards_nothing(tmp_path: Path) -> None:
+    ExchangeStore(tmp_path / "ex.db")
+    collector = _Collector()
+    try:
+        manager = TraceManager(store=ExchangeStore(tmp_path / "ex.db", read_only=True), otlp_endpoint=collector.endpoint)
+        assert manager.exports_otlp is False
+        _emit(manager)
+        manager.flush()
+        manager.close()
+        assert collector.bodies == []
+    finally:
+        collector.close()
+
+
+def test_close_shuts_down_the_exporter_only_for_a_provider_the_manager_created(tmp_path: Path, monkeypatch) -> None:
+    class Recording(SpanExporter):
+        shutdowns = 0
+
+        def export(self, spans):
+            return SpanExportResult.SUCCESS
+
+        def shutdown(self):
+            Recording.shutdowns += 1
+
+    monkeypatch.setattr(tracing, "otlp_exporter_for", lambda endpoint: Recording())
+    store = ExchangeStore(tmp_path / "ex.db")
+    TraceManager(store=store, otlp_endpoint="http://x/v1/traces").close()
+    assert Recording.shutdowns == 1
     injected = TracerProvider()
-    shared = TraceManager(store=store, provider=injected, otlp_endpoint="http://127.0.0.1:9/v1/traces")
-    shared.close()
-    assert len(_batch_workers()) == before + 1  # still running: the injected provider belongs to its creator
+    TraceManager(store=store, provider=injected, otlp_endpoint="http://x/v1/traces").close()
+    assert Recording.shutdowns == 1  # the injected provider belongs to its creator
     injected.shutdown()
-    assert len(_batch_workers()) == before
+    assert Recording.shutdowns == 2
