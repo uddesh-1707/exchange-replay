@@ -1,0 +1,12 @@
+services:
+  exchange-replay:
+    build: .
+    ports:
+      - "127.0.0.1:8000:8000"
+    environment:
+      - EXCHANGE_REPLAY_DATA_DIR=/data
+    volumes:
+      - exchange_replay_data:/data
+
+volumes:
+  exchange_replay_data:

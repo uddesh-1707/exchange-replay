@@ -1,0 +1,405 @@
+{
+ "customer": {
+  "name": {
+   "first_name": "Yusuf",
+   "last_name": "Rossi"
+  },
+  "payment_methods": {
+   "credit_card_9513926": {
+    "brand": "mastercard",
+    "last_four": "2478"
+   }
+  },
+  "user_id": "yusuf_rossi_9620",
+  "zip": "19122"
+ },
+ "expected_exchange": {
+  "item_ids": [
+   "1151293680",
+   "4983901480"
+  ],
+  "new_item_ids": [
+   "7706410293",
+   "7747408585"
+  ],
+  "order_id": "#W2378156",
+  "payment_method_id": "credit_card_9513926"
+ },
+ "instructions": {
+  "domain": "retail",
+  "known_info": "You are Yusuf Rossi in zip code 19122.",
+  "reason_for_call": "You received your order #W2378156 and wish to exchange the mechanical keyboard for the same one but with clicky switches and the smart thermostat for one compatible with Google Home instead of Apple HomeKit. If there is no keyboard that is clicky, RGB backlight, full size, you'd go for no backlight.",
+  "task_instructions": "You are detail-oriented and want to make sure everything is addressed in one go.",
+  "unknown_info": "You do not remember your email address."
+ },
+ "orders": [
+  {
+   "customer_id": "yusuf_rossi_9620",
+   "items": [
+    {
+     "item_id": "4202497723",
+     "name": "Headphones",
+     "options": {
+      "color": "blue",
+      "connectivity": "wireless",
+      "type": "over-ear"
+     },
+     "price_cents": 34281,
+     "product_id": "6992792935"
+    },
+    {
+     "item_id": "4602305039",
+     "name": "Vacuum Cleaner",
+     "options": {
+      "bagged/bagless": "bagged",
+      "features": "cordless",
+      "type": "robotic"
+     },
+     "price_cents": 56105,
+     "product_id": "1762337868"
+    },
+    {
+     "item_id": "1151293680",
+     "name": "Mechanical Keyboard",
+     "options": {
+      "backlight": "RGB",
+      "size": "full size",
+      "switch type": "linear"
+     },
+     "price_cents": 27233,
+     "product_id": "1656367028"
+    },
+    {
+     "item_id": "4983901480",
+     "name": "Smart Thermostat",
+     "options": {
+      "color": "black",
+      "compatibility": "Apple HomeKit"
+     },
+     "price_cents": 26247,
+     "product_id": "4896585277"
+    },
+    {
+     "item_id": "9408160950",
+     "name": "Smart Watch",
+     "options": {
+      "band material": "leather",
+      "color": "gold",
+      "display": "LCD"
+     },
+     "price_cents": 38126,
+     "product_id": "6945232052"
+    }
+   ],
+   "order_id": "#W2378156",
+   "payment_method_id": "credit_card_9513926",
+   "status": "delivered"
+  }
+ ],
+ "products": [
+  {
+   "name": "Mechanical Keyboard",
+   "product_id": "1656367028",
+   "variants": [
+    {
+     "available": false,
+     "item_id": "9690244451",
+     "options": {
+      "backlight": "RGB",
+      "size": "60%",
+      "switch type": "clicky"
+     },
+     "price_cents": 23651
+    },
+    {
+     "available": true,
+     "item_id": "7706410293",
+     "options": {
+      "backlight": "none",
+      "size": "full size",
+      "switch type": "clicky"
+     },
+     "price_cents": 26916
+    },
+    {
+     "available": true,
+     "item_id": "3616838507",
+     "options": {
+      "backlight": "white",
+      "size": "full size",
+      "switch type": "tactile"
+     },
+     "price_cents": 22611
+    },
+    {
+     "available": true,
+     "item_id": "8484921793",
+     "options": {
+      "backlight": "RGB",
+      "size": "80%",
+      "switch type": "linear"
+     },
+     "price_cents": 23015
+    },
+    {
+     "available": false,
+     "item_id": "1340995114",
+     "options": {
+      "backlight": "none",
+      "size": "full size",
+      "switch type": "tactile"
+     },
+     "price_cents": 23513
+    },
+    {
+     "available": true,
+     "item_id": "6342039236",
+     "options": {
+      "backlight": "white",
+      "size": "full size",
+      "switch type": "clicky"
+     },
+     "price_cents": 24491
+    },
+    {
+     "available": true,
+     "item_id": "1421289881",
+     "options": {
+      "backlight": "none",
+      "size": "80%",
+      "switch type": "linear"
+     },
+     "price_cents": 26877
+    },
+    {
+     "available": true,
+     "item_id": "7867398203",
+     "options": {
+      "backlight": "RGB",
+      "size": "60%",
+      "switch type": "linear"
+     },
+     "price_cents": 23270
+    },
+    {
+     "available": false,
+     "item_id": "4648814700",
+     "options": {
+      "backlight": "white",
+      "size": "60%",
+      "switch type": "linear"
+     },
+     "price_cents": 22884
+    },
+    {
+     "available": false,
+     "item_id": "5222576926",
+     "options": {
+      "backlight": "white",
+      "size": "full size",
+      "switch type": "linear"
+     },
+     "price_cents": 24995
+    },
+    {
+     "available": true,
+     "item_id": "4402162122",
+     "options": {
+      "backlight": "RGB",
+      "size": "60%",
+      "switch type": "tactile"
+     },
+     "price_cents": 23390
+    },
+    {
+     "available": true,
+     "item_id": "1151293680",
+     "options": {
+      "backlight": "RGB",
+      "size": "full size",
+      "switch type": "linear"
+     },
+     "price_cents": 27233
+    },
+    {
+     "available": true,
+     "item_id": "2299424241",
+     "options": {
+      "backlight": "RGB",
+      "size": "80%",
+      "switch type": "clicky"
+     },
+     "price_cents": 23748
+    },
+    {
+     "available": false,
+     "item_id": "4843487907",
+     "options": {
+      "backlight": "white",
+      "size": "80%",
+      "switch type": "clicky"
+     },
+     "price_cents": 25484
+    },
+    {
+     "available": false,
+     "item_id": "9025753381",
+     "options": {
+      "backlight": "RGB",
+      "size": "full size",
+      "switch type": "clicky"
+     },
+     "price_cents": 23158
+    },
+    {
+     "available": false,
+     "item_id": "6439196450",
+     "options": {
+      "backlight": "none",
+      "size": "60%",
+      "switch type": "tactile"
+     },
+     "price_cents": 25456
+    },
+    {
+     "available": true,
+     "item_id": "9991484137",
+     "options": {
+      "backlight": "white",
+      "size": "80%",
+      "switch type": "tactile"
+     },
+     "price_cents": 24097
+    },
+    {
+     "available": true,
+     "item_id": "9665000388",
+     "options": {
+      "backlight": "none",
+      "size": "80%",
+      "switch type": "clicky"
+     },
+     "price_cents": 26946
+    },
+    {
+     "available": true,
+     "item_id": "9570044148",
+     "options": {
+      "backlight": "none",
+      "size": "full size",
+      "switch type": "linear"
+     },
+     "price_cents": 23137
+    },
+    {
+     "available": true,
+     "item_id": "7658724607",
+     "options": {
+      "backlight": "none",
+      "size": "80%",
+      "switch type": "tactile"
+     },
+     "price_cents": 25673
+    }
+   ]
+  },
+  {
+   "name": "Smart Thermostat",
+   "product_id": "4896585277",
+   "variants": [
+    {
+     "available": false,
+     "item_id": "8722653925",
+     "options": {
+      "color": "white",
+      "compatibility": "Google Assistant"
+     },
+     "price_cents": 22780
+    },
+    {
+     "available": false,
+     "item_id": "8593894906",
+     "options": {
+      "color": "white",
+      "compatibility": "Amazon Alexa"
+     },
+     "price_cents": 26311
+    },
+    {
+     "available": false,
+     "item_id": "2791467853",
+     "options": {
+      "color": "stainless steel",
+      "compatibility": "Google Assistant"
+     },
+     "price_cents": 24253
+    },
+    {
+     "available": true,
+     "item_id": "7747408585",
+     "options": {
+      "color": "black",
+      "compatibility": "Google Assistant"
+     },
+     "price_cents": 24901
+    },
+    {
+     "available": true,
+     "item_id": "4953074738",
+     "options": {
+      "color": "black",
+      "compatibility": "Amazon Alexa"
+     },
+     "price_cents": 22602
+    },
+    {
+     "available": true,
+     "item_id": "4983901480",
+     "options": {
+      "color": "black",
+      "compatibility": "Apple HomeKit"
+     },
+     "price_cents": 26247
+    },
+    {
+     "available": true,
+     "item_id": "9480266227",
+     "options": {
+      "color": "stainless steel",
+      "compatibility": "Apple HomeKit"
+     },
+     "price_cents": 25598
+    },
+    {
+     "available": true,
+     "item_id": "6243148452",
+     "options": {
+      "color": "stainless steel",
+      "compatibility": "Amazon Alexa"
+     },
+     "price_cents": 24700
+    },
+    {
+     "available": true,
+     "item_id": "3377900078",
+     "options": {
+      "color": "white",
+      "compatibility": "Apple HomeKit"
+     },
+     "price_cents": 26068
+    }
+   ]
+  }
+ ],
+ "source": {
+  "db_sha256": "413a65160adbdb5fde0ffc0015c49b6d70250b10c18128de169b597af7766765",
+  "domain": "retail",
+  "note": "Only this task, its customer, its order and the two exchanged products are kept; prices are converted to integer cents.",
+  "repository": "sierra-research/tau2-bench",
+  "revision": "9daa383b5fe51615248e320759c86a9e100ba5fa",
+  "split": "train",
+  "task_canonical_sha256": "b346afb863372ef9f28fa2062c575ae96b4df4d855cc535dec83a8e517e6d40d",
+  "task_id": "0",
+  "tasks_sha256": "8e03ebce7901bd6218e7a7dc3105faa9324091a68058f7fe61c65262868812e8"
+ }
+}
