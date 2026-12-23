@@ -32,7 +32,7 @@ In read-only mode:
 
 ## Public Demo Hosting
 
-The public link serves `exchange_replay.public_demo` from `Dockerfile.demo` on Render's free web service (`render.yaml`).
+The public link, https://exchange-replay.onrender.com/, serves `exchange_replay.public_demo` from `Dockerfile.demo` on Render's free web service (`render.yaml`). Render builds the public repository's `demo` branch; after a change there, start a manual deploy from the service's page in the Render dashboard.
 
 - **Replay only:** every sandbox uses the scripted no-key driver whatever `EXCHANGE_REPLAY_DRIVER` says, and the image installs no model extras. Set no model key on the host.
 - **Per-visitor sandboxes:** a visitor's first page view creates their own SQLite files under `EXCHANGE_REPLAY_DATA_DIR`. **Reset demo** deletes that sandbox so the next view starts at the beginning. Sandboxes idle for 30 minutes are deleted, and at most 25 exist at once (the oldest goes first).
