@@ -66,8 +66,14 @@ def create_app(
     seed_demo: bool = True,
     read_only: bool | None = None,
     driver: ModelDriver | None = None,
+    principal_tokens: dict[Role, str] | None = None,
+    public_demo: bool = False,
 ) -> FastAPI:
-    """Create a FastAPI app backed by SQLite store, LangGraph checkpoint runner, and OTEL tracing."""
+    """Create a FastAPI app backed by SQLite store, LangGraph checkpoint runner, and OTEL tracing.
+
+    ``principal_tokens`` replaces the environment's capability tokens; ``public_demo`` draws the
+    hosted replay's banner and role buttons in place of the token field.
+    """
     data_dir = Path(os.environ.get("EXCHANGE_REPLAY_DATA_DIR", ".local_data"))
     data_dir.mkdir(parents=True, exist_ok=True)
     resolved_db = Path(db_path) if db_path else data_dir / "exchange.db"
@@ -76,24 +82,21 @@ def create_app(
         read_only if read_only is not None else os.environ.get("EXCHANGE_REPLAY_READ_ONLY", "0") == "1"
     )
 
+    tokens = principal_tokens or {
+        Role.CUSTOMER: os.environ.get("EXCHANGE_REPLAY_CUSTOMER_TOKEN", "cap_customer_local"),
+        Role.SUPERVISOR: os.environ.get("EXCHANGE_REPLAY_SUPERVISOR_TOKEN", "cap_supervisor_local"),
+        Role.DEMO_FAULT: os.environ.get("EXCHANGE_REPLAY_FAULT_TOKEN", "cap_demo_fault_local"),
+        Role.AGENT: os.environ.get("EXCHANGE_REPLAY_AGENT_TOKEN", "cap_agent_local"),
+    }
     principals: dict[str, CapabilityPrincipal] = {
-        os.environ.get("EXCHANGE_REPLAY_CUSTOMER_TOKEN", "cap_customer_local"): CapabilityPrincipal(
+        tokens[Role.CUSTOMER]: CapabilityPrincipal(
             role=Role.CUSTOMER,
             actor_id=CASE0_CUSTOMER_ID,
             allowed_customer_id=CASE0_CUSTOMER_ID,
         ),
-        os.environ.get("EXCHANGE_REPLAY_SUPERVISOR_TOKEN", "cap_supervisor_local"): CapabilityPrincipal(
-            role=Role.SUPERVISOR,
-            actor_id="sup_local",
-        ),
-        os.environ.get("EXCHANGE_REPLAY_FAULT_TOKEN", "cap_demo_fault_local"): CapabilityPrincipal(
-            role=Role.DEMO_FAULT,
-            actor_id="demo_fault_local",
-        ),
-        os.environ.get("EXCHANGE_REPLAY_AGENT_TOKEN", "cap_agent_local"): CapabilityPrincipal(
-            role=Role.AGENT,
-            actor_id="agent_local",
-        ),
+        tokens[Role.SUPERVISOR]: CapabilityPrincipal(role=Role.SUPERVISOR, actor_id="sup_local"),
+        tokens[Role.DEMO_FAULT]: CapabilityPrincipal(role=Role.DEMO_FAULT, actor_id="demo_fault_local"),
+        tokens[Role.AGENT]: CapabilityPrincipal(role=Role.AGENT, actor_id="agent_local"),
     }
 
     store = ExchangeStore(resolved_db, read_only=resolved_read_only)
@@ -179,6 +182,7 @@ def create_app(
             session_role=str(principal.role) if principal else None,
             session_customer_id=principal.allowed_customer_id if principal else None,
             read_only=store.read_only,
+            public_demo=public_demo,
         )
 
     @app.post("/ui/session")

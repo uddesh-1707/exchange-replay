@@ -14,6 +14,44 @@ def _esc(val: Any) -> str:
     return html.escape(str(val if val is not None else ""))
 
 
+_DEMO_ROLE_BUTTONS = (("customer", "customer", "Customer"), ("supervisor", "supervisor", "Supervisor"), ("fault", "demo_fault", "Demo fault"))
+
+_DEMO_BANNER = """
+  <div class="demo-banner" role="note">
+    <span class="demo-tag">Replay</span>
+    <strong>Scripted no-key replay of pinned retail case 0.</strong>
+    No live model runs and no model key is online. This sandbox is yours alone;
+    <strong>Reset demo</strong> returns it to the start, and idle sandboxes are cleared.
+    <details>
+      <summary>Walk through the stale-approval replay</summary>
+      <ol>
+        <li>As <strong>Supervisor</strong>, press Start Case Replay. The agent proposes V1 ($16.63 refund).</li>
+        <li>As <strong>Customer</strong>, confirm V1. As <strong>Supervisor</strong>, approve V1.</li>
+        <li>As <strong>Demo fault</strong>, sell out the no-backlight keyboard after approval.</li>
+        <li>As <strong>Supervisor</strong>, run the server commit. V1 is blocked with zero writes and V2 ($40.88) is proposed.</li>
+        <li>Confirm V2 as Customer, approve it as Supervisor, then run the commit. V2 commits once with one receipt.</li>
+      </ol>
+    </details>
+  </div>"""
+
+
+def _render_demo_roles(session_role: str | None) -> str:
+    """Role buttons for the hosted replay; the server sets the role cookie, so no token reaches the page."""
+    current = ' class="current" aria-pressed="true"'
+    buttons = "".join(
+        f'<form method="post" action="/demo/role"><input type="hidden" name="role" value="{value}">'
+        f'<button type="submit"{current if session_role == role else ""}>{label}</button></form>'
+        for value, role, label in _DEMO_ROLE_BUTTONS
+    )
+    label = _esc(session_role) if session_role else "none chosen (read-only view)"
+    return f"""
+    <div class="auth-bar">
+      <span>Role: <strong>{label}</strong></span>
+      {buttons}
+      <form method="post" action="/demo/reset"><button type="submit" class="warn">Reset demo</button></form>
+    </div>"""
+
+
 def render_queue_page(
     cases: list[dict[str, Any]],
     selected: dict[str, Any] | None = None,
@@ -21,6 +59,7 @@ def render_queue_page(
     session_role: str | None = None,
     session_customer_id: str | None = None,
     read_only: bool = False,
+    public_demo: bool = False,
 ) -> str:
     """Render the supervisor operator queue without embedding any capability tokens in HTML."""
     status_buckets = [
@@ -191,6 +230,19 @@ def render_queue_page(
 
     session_label = _esc(session_role) if session_role else "unauthenticated (read-only view)"
     case_q = _esc(selected["case"]["case_id"]) if selected else "case_0"
+    auth_bar = f"""
+    <div class="auth-bar">
+      <span>Role: <strong>{session_label}</strong></span>
+      <form method="post" action="/ui/session">
+        <input type="hidden" name="case_id" value="{case_q}">
+        <input type="password" name="cap_token" placeholder="Local capability token">
+        <button type="submit">Set Role</button>
+      </form>
+    </div>"""
+    demo_banner = ""
+    if public_demo:
+        auth_bar = _render_demo_roles(session_role)
+        demo_banner = _DEMO_BANNER
 
     return f"""<!doctype html>
 <html lang="en">
@@ -204,6 +256,12 @@ def render_queue_page(
     header h1 {{ margin: 0; font-size: 18px; }}
     .auth-bar {{ display:flex; align-items:center; gap:8px; font-size: 13px; }}
     .auth-bar input {{ padding: 4px 8px; border-radius: 4px; border: 1px solid #475569; background: #1e293b; color: #fff; }}
+    .demo-banner {{ background: #eef2ff; color: #1e3a8a; padding: 10px 24px; border-bottom: 1px solid #a5b4fc; font-size: 14px; }}
+    .demo-banner details {{ margin-top: 6px; }}
+    .demo-banner ol {{ margin: 6px 0 0; padding-left: 22px; }}
+    .demo-tag {{ display:inline-block; background:#1d4ed8; color:#fff; border-radius:4px; padding:1px 8px; margin-right:8px; font-weight:700; font-size:12px; letter-spacing:0.04em; text-transform:uppercase; }}
+    .auth-bar form {{ margin: 0; }}
+    .auth-bar button.current {{ background: #1d4ed8; color: #fff; border-color: #93c5fd; }}
     .ro-banner {{ background: #fef3c7; color: #92400e; padding: 10px 24px; font-weight: 600; border-bottom: 1px solid #f59e0b; }}
     .layout {{ display: grid; grid-template-columns: 280px 1fr; gap: 20px; padding: 20px 24px; max-width: 1360px; margin: 0 auto; }}
     .sidebar, .card {{ background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 16px; }}
@@ -239,15 +297,9 @@ def render_queue_page(
 <body>
   <header>
     <h1>Exchange Replay · Approval-Gated Retail Exchange Queue</h1>
-    <div class="auth-bar">
-      <span>Role: <strong>{session_label}</strong></span>
-      <form method="post" action="/ui/session">
-        <input type="hidden" name="case_id" value="{case_q}">
-        <input type="password" name="cap_token" placeholder="Local capability token">
-        <button type="submit">Set Role</button>
-      </form>
-    </div>
+    {auth_bar}
   </header>
+  {demo_banner}
   {ro_banner}
   <div class="layout">
     <aside class="sidebar">

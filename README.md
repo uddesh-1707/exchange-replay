@@ -56,4 +56,6 @@ To restart against **persistent** data instead of a fresh replay, reuse the same
 - `tests/` — Deterministic write-guard gate, end-to-end no-key replay, HTTP capability boundary, and eval harness tests.
 - `evals/` — Pinned 8-case × 3-trial manifest (`manifest.json`), holdout fixtures (`fixtures.py`), comparison runner (`runner.py`), and report (`report.md`, live model runs marked `NOT RUN` until a key and spend are authorized).
 - `docs/` — [Design & Invariants](docs/design.md), [Supervisor Runbook](docs/runbook.md), and [Reviewer Walkthrough](docs/walkthrough.md).
+- `src/exchange_replay/public_demo.py` — Public demo host: one disposable scripted-replay sandbox per visitor, role buttons, reset and rate limits.
 - `compose.yaml` & `Dockerfile` — Loopback-bound (`127.0.0.1:8000`) container packaging.
+- `Dockerfile.demo` & `render.yaml` — Public replay demo image and its free Render web service.

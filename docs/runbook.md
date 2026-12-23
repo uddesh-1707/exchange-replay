@@ -29,3 +29,19 @@ In read-only mode:
 - **Stale-block rate**: fraction of approved proposals blocked at commit due to inventory or price drift.
 - **Supervisor touches per completed exchange**: baseline 1 touch; 2 touches when a stale-approval recovery occurs.
 - **Unnecessary escalation rate**: cases sent to `manual_handoff` where valid in-stock alternatives existed.
+
+## Public Demo Hosting
+
+The public link serves `exchange_replay.public_demo` from `Dockerfile.demo` on Render's free web service (`render.yaml`).
+
+- **Replay only:** every sandbox uses the scripted no-key driver whatever `EXCHANGE_REPLAY_DRIVER` says, and the image installs no model extras. Set no model key on the host.
+- **Per-visitor sandboxes:** a visitor's first page view creates their own SQLite files under `EXCHANGE_REPLAY_DATA_DIR`. **Reset demo** deletes that sandbox so the next view starts at the beginning. Sandboxes idle for 30 minutes are deleted, and at most 25 exist at once (the oldest goes first).
+- **Roles:** the **Customer**, **Supervisor** and **Demo fault** buttons set an `HttpOnly` role cookie on the server. Capability tokens are random on every start and never appear in the page. The demo fault and crash controls only change the visitor's own sandbox.
+- **Rate limits (per visitor address, per minute):** 120 requests, 30 form posts and 6 new sandboxes, plus 30 new sandboxes across all visitors. Over a limit, the demo answers `429` with `Retry-After: 60`.
+- **Free plan behavior:** the service sleeps after 15 idle minutes and takes about a minute to wake; its files reset on every restart or redeploy.
+
+To run the same host locally:
+```bash
+export EXCHANGE_REPLAY_DATA_DIR="$(mktemp -d)"
+uvicorn exchange_replay.public_demo:create_public_app --factory --host 127.0.0.1 --port 8000
+```

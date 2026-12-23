@@ -1,0 +1,17 @@
+# Public replay demo image for a free web host such as Render.
+# It installs no model extras and runs the scripted no-key replay in one disposable sandbox per visitor.
+FROM python:3.13-slim
+
+WORKDIR /app
+COPY pyproject.toml README.md ./
+COPY src ./src
+
+RUN pip install --no-cache-dir .
+
+ENV EXCHANGE_REPLAY_DATA_DIR=/tmp/exchange-replay-demo \
+    EXCHANGE_REPLAY_DRIVER=scripted \
+    PORT=8000
+EXPOSE 8000
+
+# The host terminates TLS and supplies PORT; trusting its forwarded headers keeps the same-origin form check on https.
+CMD ["sh", "-c", "exec uvicorn exchange_replay.public_demo:create_public_app --factory --host 0.0.0.0 --port \"$PORT\" --proxy-headers --forwarded-allow-ips='*'"]
