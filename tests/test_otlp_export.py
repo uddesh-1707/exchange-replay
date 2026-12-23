@@ -47,6 +47,10 @@ class _Collector:
         self.server.shutdown()
 
 
+def _batch_workers() -> list[threading.Thread]:
+    return [t for t in threading.enumerate() if t.name == "OtelBatchSpanRecordProcessor"]
+
+
 def _emit(manager: TraceManager) -> None:
     secret_parent = NonRecordingSpan(SpanContext(
         trace_id=0xABCDEF, span_id=0x1234, is_remote=True, trace_flags=TraceFlags(1),
@@ -98,7 +102,9 @@ def test_environment_variable_turns_export_on_and_its_absence_keeps_spans_local(
     collector = _Collector()
     try:
         monkeypatch.delenv(OTLP_ENDPOINT_ENV, raising=False)
+        workers = len(_batch_workers())
         off = TraceManager(store=ExchangeStore(tmp_path / "off.db"))
+        assert len(_batch_workers()) == workers  # no forwarding pipeline without an endpoint
         _emit(off)
         off.flush()
         off.close()
@@ -111,10 +117,6 @@ def test_environment_variable_turns_export_on_and_its_absence_keeps_spans_local(
         assert len(collector.spans()) == 1
     finally:
         collector.close()
-
-
-def _batch_workers() -> list[threading.Thread]:
-    return [t for t in threading.enumerate() if t.name == "OtelBatchSpanRecordProcessor"]
 
 
 def test_close_stops_the_batch_worker_only_for_a_provider_the_manager_created(tmp_path: Path) -> None:
