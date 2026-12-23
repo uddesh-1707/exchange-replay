@@ -35,4 +35,4 @@ Open `http://127.0.0.1:8000/?case_id=case_0`, set your local capability token in
 
 ## 4. Redacted Trace Continuity
 
-Fetch `GET /api/cases/case_0/trace` to inspect persisted OpenTelemetry spans (`agent.gather_facts`, `mcp.*`, `agent.prepare_proposal`, `server.commit_exchange` for both `blocked` and `committed` outcomes) across restarts, with allowlisted attributes and the masked original payment method (Mastercard ending 2478).
+Fetch `GET /api/cases/case_0/trace` to inspect persisted OpenTelemetry spans (`agent.gather_facts`, `mcp.*`, `agent.prepare_proposal`, `server.commit_exchange` for both `blocked` and `committed` outcomes) across restarts, with allowlisted attributes and no payment data; the masked Mastercard ending 2478 appears only in the queue's refund line and the receipt.
