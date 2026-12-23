@@ -1648,6 +1648,393 @@
       "products": [],
       "source_task_sha256": "8436b10ee49285e7dca84a6b4930180698722884133ef04f0b7af22b3ed41da5"
     },
+    "7": {
+      "communicate_info": [],
+      "customer": {
+        "name": {
+          "first_name": "Mei",
+          "last_name": "Kovacs"
+        },
+        "user_id": "mei_kovacs_8020",
+        "zip": "28236"
+      },
+      "expected_exchange": {
+        "item_ids": [
+          "8384507844"
+        ],
+        "new_item_ids": [
+          "1569765161"
+        ],
+        "order_id": "#W6390527",
+        "payment_method_id": "paypal_7644869"
+      },
+      "instructions": {
+        "domain": "retail",
+        "known_info": "You are mei_kovacs_8020 living in zipcode 28236.",
+        "reason_for_call": "You want to exchange the water bottle and the desk lamp. You want to exchange the water bottle to a bigger one, and the desk lamp to a less bright one (prefer AC adapter > battery > USB). If the agent asks for confirmation, only exchange the desk lamp.",
+        "task_instructions": ".",
+        "unknown_info": "You do not remember your email address"
+      },
+      "nl_assertions": null,
+      "orders": [
+        {
+          "customer_id": "mei_kovacs_8020",
+          "items": [
+            {
+              "item_id": "8384507844",
+              "name": "Desk Lamp",
+              "options": {
+                "brightness": "medium",
+                "color": "white",
+                "power source": "USB"
+              },
+              "price_cents": 13794,
+              "product_id": "6817146515"
+            },
+            {
+              "item_id": "1615379700",
+              "name": "Hiking Boots",
+              "options": {
+                "material": "synthetic",
+                "size": "10",
+                "waterproof": "yes"
+              },
+              "price_cents": 25389,
+              "product_id": "7363354090"
+            },
+            {
+              "item_id": "8538875209",
+              "name": "Water Bottle",
+              "options": {
+                "capacity": "500ml",
+                "color": "black",
+                "material": "glass"
+              },
+              "price_cents": 4513,
+              "product_id": "8310926033"
+            }
+          ],
+          "order_id": "#W6390527",
+          "payment_method_id": "paypal_7644869",
+          "status": "delivered"
+        }
+      ],
+      "products": [
+        {
+          "name": "Desk Lamp",
+          "product_id": "6817146515",
+          "variants": [
+            {
+              "available": true,
+              "item_id": "9083642334",
+              "options": {
+                "brightness": "high",
+                "color": "white",
+                "power source": "USB"
+              },
+              "price_cents": 16428
+            },
+            {
+              "available": false,
+              "item_id": "4385534692",
+              "options": {
+                "brightness": "high",
+                "color": "white",
+                "power source": "AC adapter"
+              },
+              "price_cents": 13807
+            },
+            {
+              "available": true,
+              "item_id": "7624783998",
+              "options": {
+                "brightness": "high",
+                "color": "black",
+                "power source": "AC adapter"
+              },
+              "price_cents": 15417
+            },
+            {
+              "available": false,
+              "item_id": "1270145486",
+              "options": {
+                "brightness": "high",
+                "color": "white",
+                "power source": "battery"
+              },
+              "price_cents": 14407
+            },
+            {
+              "available": true,
+              "item_id": "5320792178",
+              "options": {
+                "brightness": "medium",
+                "color": "black",
+                "power source": "AC adapter"
+              },
+              "price_cents": 13524
+            },
+            {
+              "available": true,
+              "item_id": "5370728469",
+              "options": {
+                "brightness": "medium",
+                "color": "silver",
+                "power source": "USB"
+              },
+              "price_cents": 16497
+            },
+            {
+              "available": true,
+              "item_id": "6805564527",
+              "options": {
+                "brightness": "medium",
+                "color": "black",
+                "power source": "USB"
+              },
+              "price_cents": 15841
+            },
+            {
+              "available": true,
+              "item_id": "1569765161",
+              "options": {
+                "brightness": "low",
+                "color": "silver",
+                "power source": "AC adapter"
+              },
+              "price_cents": 14302
+            },
+            {
+              "available": true,
+              "item_id": "7453605304",
+              "options": {
+                "brightness": "low",
+                "color": "silver",
+                "power source": "battery"
+              },
+              "price_cents": 15001
+            },
+            {
+              "available": true,
+              "item_id": "9190635437",
+              "options": {
+                "brightness": "low",
+                "color": "black",
+                "power source": "USB"
+              },
+              "price_cents": 15323
+            },
+            {
+              "available": false,
+              "item_id": "4447749792",
+              "options": {
+                "brightness": "medium",
+                "color": "white",
+                "power source": "AC adapter"
+              },
+              "price_cents": 13980
+            },
+            {
+              "available": false,
+              "item_id": "8384507844",
+              "options": {
+                "brightness": "medium",
+                "color": "white",
+                "power source": "USB"
+              },
+              "price_cents": 13794
+            }
+          ]
+        },
+        {
+          "name": "Water Bottle",
+          "product_id": "8310926033",
+          "variants": [
+            {
+              "available": false,
+              "item_id": "1434748144",
+              "options": {
+                "capacity": "1000ml",
+                "color": "red",
+                "material": "glass"
+              },
+              "price_cents": 4972
+            },
+            {
+              "available": true,
+              "item_id": "4579334072",
+              "options": {
+                "capacity": "750ml",
+                "color": "black",
+                "material": "glass"
+              },
+              "price_cents": 5485
+            },
+            {
+              "available": false,
+              "item_id": "6469567736",
+              "options": {
+                "capacity": "1000ml",
+                "color": "blue",
+                "material": "glass"
+              },
+              "price_cents": 4784
+            },
+            {
+              "available": true,
+              "item_id": "3453331371",
+              "options": {
+                "capacity": "500ml",
+                "color": "black",
+                "material": "stainless steel"
+              },
+              "price_cents": 5279
+            },
+            {
+              "available": true,
+              "item_id": "2439754078",
+              "options": {
+                "capacity": "1000ml",
+                "color": "red",
+                "material": "stainless steel"
+              },
+              "price_cents": 4951
+            },
+            {
+              "available": true,
+              "item_id": "7843064651",
+              "options": {
+                "capacity": "750ml",
+                "color": "blue",
+                "material": "stainless steel"
+              },
+              "price_cents": 5014
+            },
+            {
+              "available": false,
+              "item_id": "7918497119",
+              "options": {
+                "capacity": "500ml",
+                "color": "blue",
+                "material": "glass"
+              },
+              "price_cents": 5451
+            },
+            {
+              "available": true,
+              "item_id": "5758737025",
+              "options": {
+                "capacity": "500ml",
+                "color": "green",
+                "material": "glass"
+              },
+              "price_cents": 4509
+            },
+            {
+              "available": true,
+              "item_id": "7533802601",
+              "options": {
+                "capacity": "500ml",
+                "color": "green",
+                "material": "stainless steel"
+              },
+              "price_cents": 4859
+            },
+            {
+              "available": true,
+              "item_id": "3229676465",
+              "options": {
+                "capacity": "500ml",
+                "color": "black",
+                "material": "plastic"
+              },
+              "price_cents": 5194
+            },
+            {
+              "available": false,
+              "item_id": "2366567022",
+              "options": {
+                "capacity": "1000ml",
+                "color": "blue",
+                "material": "stainless steel"
+              },
+              "price_cents": 5404
+            },
+            {
+              "available": true,
+              "item_id": "6974536207",
+              "options": {
+                "capacity": "750ml",
+                "color": "blue",
+                "material": "plastic"
+              },
+              "price_cents": 4930
+            },
+            {
+              "available": true,
+              "item_id": "6777246137",
+              "options": {
+                "capacity": "750ml",
+                "color": "red",
+                "material": "stainless steel"
+              },
+              "price_cents": 4776
+            },
+            {
+              "available": true,
+              "item_id": "8538875209",
+              "options": {
+                "capacity": "500ml",
+                "color": "black",
+                "material": "glass"
+              },
+              "price_cents": 4513
+            },
+            {
+              "available": false,
+              "item_id": "9127591879",
+              "options": {
+                "capacity": "750ml",
+                "color": "black",
+                "material": "stainless steel"
+              },
+              "price_cents": 4847
+            },
+            {
+              "available": true,
+              "item_id": "7661609223",
+              "options": {
+                "capacity": "1000ml",
+                "color": "black",
+                "material": "stainless steel"
+              },
+              "price_cents": 4651
+            },
+            {
+              "available": false,
+              "item_id": "4947921075",
+              "options": {
+                "capacity": "750ml",
+                "color": "green",
+                "material": "stainless steel"
+              },
+              "price_cents": 4957
+            },
+            {
+              "available": true,
+              "item_id": "7199146548",
+              "options": {
+                "capacity": "750ml",
+                "color": "black",
+                "material": "plastic"
+              },
+              "price_cents": 4802
+            }
+          ]
+        }
+      ],
+      "source_task_sha256": "16212f22056312671fe6a867bb41008f5c676bd9f08f58994d870f327966312a"
+    },
     "70": {
       "communicate_info": [
         "22.55"
@@ -2872,306 +3259,6 @@
         }
       ],
       "source_task_sha256": "ee2ca49bf5871af8d7e2ae7e8521df4b7cf8b39f26f0d1a468aa53c63bece639"
-    },
-    "93": {
-      "communicate_info": [],
-      "customer": {
-        "name": {
-          "first_name": "Lei",
-          "last_name": "Wilson"
-        },
-        "user_id": "lei_wilson_4541",
-        "zip": "32255"
-      },
-      "expected_exchange": {
-        "item_ids": [
-          "2216662955"
-        ],
-        "new_item_ids": [
-          "9844888101"
-        ],
-        "order_id": "#W4073673",
-        "payment_method_id": "credit_card_3677959"
-      },
-      "instructions": {
-        "domain": "retail",
-        "known_info": "You name is Lei Wilson and your zip code is 32255.",
-        "reason_for_call": "You received a laptop and you want to exchange it to i7 processor, 8GB, 1TB SSD. If the agent asks for which laptop, it is 15-inch, 32GB.",
-        "task_instructions": "You are confident, organized, creative, impatient.",
-        "unknown_info": "You do not remember your email address"
-      },
-      "nl_assertions": null,
-      "orders": [
-        {
-          "customer_id": "lei_wilson_4541",
-          "items": [
-            {
-              "item_id": "1775591963",
-              "name": "Running Shoes",
-              "options": {
-                "color": "white",
-                "material": "leather",
-                "size": "10",
-                "sole": "EVA"
-              },
-              "price_cents": 15475,
-              "product_id": "6938111410"
-            },
-            {
-              "item_id": "2216662955",
-              "name": "Laptop",
-              "options": {
-                "color": "space grey",
-                "processor": "i5",
-                "ram": "32GB",
-                "screen size": "15-inch",
-                "storage": "256GB SSD"
-              },
-              "price_cents": 252052,
-              "product_id": "4760268021"
-            },
-            {
-              "item_id": "3112842858",
-              "name": "Jigsaw Puzzle",
-              "options": {
-                "difficulty level": "intermediate",
-                "pieces": "1000",
-                "theme": "fantasy"
-              },
-              "price_cents": 4910,
-              "product_id": "1808611083"
-            },
-            {
-              "item_id": "1793929609",
-              "name": "Office Chair",
-              "options": {
-                "armrest": "none",
-                "backrest height": "high-back",
-                "color": "black",
-                "material": "fabric"
-              },
-              "price_cents": 51434,
-              "product_id": "4794339885"
-            }
-          ],
-          "order_id": "#W4073673",
-          "payment_method_id": "credit_card_3677959",
-          "status": "delivered"
-        }
-      ],
-      "products": [
-        {
-          "name": "Laptop",
-          "product_id": "4760268021",
-          "variants": [
-            {
-              "available": false,
-              "item_id": "8997785118",
-              "options": {
-                "color": "space grey",
-                "processor": "i7",
-                "ram": "32GB",
-                "screen size": "13-inch",
-                "storage": "256GB SSD"
-              },
-              "price_cents": 267440
-            },
-            {
-              "available": true,
-              "item_id": "2216662955",
-              "options": {
-                "color": "space grey",
-                "processor": "i5",
-                "ram": "32GB",
-                "screen size": "15-inch",
-                "storage": "256GB SSD"
-              },
-              "price_cents": 252052
-            },
-            {
-              "available": false,
-              "item_id": "2768401027",
-              "options": {
-                "color": "silver",
-                "processor": "i7",
-                "ram": "32GB",
-                "screen size": "13-inch",
-                "storage": "256GB SSD"
-              },
-              "price_cents": 234649
-            },
-            {
-              "available": true,
-              "item_id": "1684786391",
-              "options": {
-                "color": "black",
-                "processor": "i7",
-                "ram": "32GB",
-                "screen size": "17-inch",
-                "storage": "1TB SSD"
-              },
-              "price_cents": 250806
-            },
-            {
-              "available": false,
-              "item_id": "3778566150",
-              "options": {
-                "color": "silver",
-                "processor": "i5",
-                "ram": "32GB",
-                "screen size": "13-inch",
-                "storage": "256GB SSD"
-              },
-              "price_cents": 237297
-            },
-            {
-              "available": false,
-              "item_id": "8193934556",
-              "options": {
-                "color": "space grey",
-                "processor": "i9",
-                "ram": "8GB",
-                "screen size": "13-inch",
-                "storage": "1TB SSD"
-              },
-              "price_cents": 254873
-            },
-            {
-              "available": true,
-              "item_id": "2913673670",
-              "options": {
-                "color": "black",
-                "processor": "i9",
-                "ram": "32GB",
-                "screen size": "15-inch",
-                "storage": "512GB SSD"
-              },
-              "price_cents": 270189
-            },
-            {
-              "available": false,
-              "item_id": "3478699712",
-              "options": {
-                "color": "space grey",
-                "processor": "i5",
-                "ram": "16GB",
-                "screen size": "15-inch",
-                "storage": "512GB SSD"
-              },
-              "price_cents": 229187
-            },
-            {
-              "available": true,
-              "item_id": "6056040996",
-              "options": {
-                "color": "space grey",
-                "processor": "i5",
-                "ram": "16GB",
-                "screen size": "13-inch",
-                "storage": "512GB SSD"
-              },
-              "price_cents": 260937
-            },
-            {
-              "available": true,
-              "item_id": "6017636844",
-              "options": {
-                "color": "space grey",
-                "processor": "i7",
-                "ram": "32GB",
-                "screen size": "15-inch",
-                "storage": "1TB SSD"
-              },
-              "price_cents": 229237
-            },
-            {
-              "available": true,
-              "item_id": "1657832319",
-              "options": {
-                "color": "black",
-                "processor": "i7",
-                "ram": "32GB",
-                "screen size": "13-inch",
-                "storage": "512GB SSD"
-              },
-              "price_cents": 272932
-            },
-            {
-              "available": true,
-              "item_id": "5052031638",
-              "options": {
-                "color": "silver",
-                "processor": "i5",
-                "ram": "16GB",
-                "screen size": "13-inch",
-                "storage": "1TB SSD"
-              },
-              "price_cents": 262177
-            },
-            {
-              "available": true,
-              "item_id": "3265035808",
-              "options": {
-                "color": "silver",
-                "processor": "i9",
-                "ram": "8GB",
-                "screen size": "17-inch",
-                "storage": "256GB SSD"
-              },
-              "price_cents": 253072
-            },
-            {
-              "available": false,
-              "item_id": "3334537816",
-              "options": {
-                "color": "space grey",
-                "processor": "i5",
-                "ram": "8GB",
-                "screen size": "17-inch",
-                "storage": "1TB SSD"
-              },
-              "price_cents": 274956
-            },
-            {
-              "available": true,
-              "item_id": "9844888101",
-              "options": {
-                "color": "black",
-                "processor": "i7",
-                "ram": "8GB",
-                "screen size": "15-inch",
-                "storage": "1TB SSD"
-              },
-              "price_cents": 245974
-            },
-            {
-              "available": false,
-              "item_id": "4241599783",
-              "options": {
-                "color": "black",
-                "processor": "i7",
-                "ram": "16GB",
-                "screen size": "15-inch",
-                "storage": "1TB SSD"
-              },
-              "price_cents": 232461
-            },
-            {
-              "available": false,
-              "item_id": "2611676054",
-              "options": {
-                "color": "silver",
-                "processor": "i7",
-                "ram": "16GB",
-                "screen size": "15-inch",
-                "storage": "256GB SSD"
-              },
-              "price_cents": 274308
-            }
-          ]
-        }
-      ],
-      "source_task_sha256": "8a7f70df613bd10c2ef253f9c8d7861d6bbec808df14c2998e8d94911f321c49"
     },
     "94": {
       "communicate_info": [],

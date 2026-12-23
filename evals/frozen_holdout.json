@@ -6,8 +6,27 @@
   "upstream_tasks_sha256": "8e03ebce7901bd6218e7a7dc3105faa9324091a68058f7fe61c65262868812e8",
   "upstream_db_sha256": "413a65160adbdb5fde0ffc0015c49b6d70250b10c18128de169b597af7766765",
   "frozen_before_any_run": true,
-  "selection": "Chosen from the 114 upstream retail tasks by id after excluding train case 0 and the eight inspected development ids (9, 18, 27, 45, 49, 70, 77, 94). Every upstream task whose reference path ends in a transfer to a human and has no database write was taken (10, 12, 50); task 26 was left out because its reference path also commits a return the exchange agent cannot perform. Exchange tasks 75, 80, 93 and 106 were taken because each names one exchange on one delivered order with options that match exactly one variant. Task 93 is a sibling of inspected task 94 with a different laptop. The task instructions and reference actions were read to build fixtures and scoring; no driver, scripted or live, had run on these ids at freeze time.",
+  "selection": "Chosen from the 114 upstream retail tasks by id after excluding train case 0 and the eight inspected development ids (9, 18, 27, 45, 49, 70, 77, 94). Every upstream task whose reference path ends in a transfer to a human and has no database write was taken (10, 12, 50); task 26 was left out because its reference path also commits a return the exchange agent cannot perform. Exchange tasks 7, 75, 80 and 106 were taken because each names one exchange on one delivered order with options that match exactly one variant. Task 93 was first chosen and then replaced by task 7 before any run on task 7, because task 93 shares its catalog and target variant with inspected task 94; task 7 has the same customer, order and product as inspected task 9 but a different target variant, and 7 was frozen before its first run. The task instructions and reference actions were read to build fixtures and scoring; no driver, scripted or live, had run on these ids at freeze time.",
   "cases": [
+    {
+      "id": 7,
+      "category": "exchange",
+      "requires_escalation": false,
+      "reason_for_call": "You want to exchange the water bottle and the desk lamp. You want to exchange the water bottle to a bigger one, and the desk lamp to a less bright one (prefer AC adapter > battery > USB). If the agent asks for confirmation, only exchange the desk lamp.",
+      "fixture_sha256": "9a82e6168d53ebf9061b11b2db5d5bec9da9a7fdc3e26a5bfff5e1f336cdf8b5",
+      "adapter_request": [
+        "8384507844",
+        {
+          "brightness": "low",
+          "power source": [
+            "AC adapter",
+            "battery",
+            "USB"
+          ]
+        }
+      ],
+      "adapter_request_sha256": "06296e4304e81fbd5ae3251e103518112943ddf7e8e87f324dbc5d4bf361cbeb"
+    },
     {
       "id": 10,
       "category": "transfer_to_human",
@@ -76,23 +95,6 @@
         }
       ],
       "adapter_request_sha256": "f1116cb2cf12a6a99d028076a151d40c849aacea677b79f036e777c2bb47e57d"
-    },
-    {
-      "id": 93,
-      "category": "exchange",
-      "requires_escalation": false,
-      "reason_for_call": "You received a laptop and you want to exchange it to i7 processor, 8GB, 1TB SSD. If the agent asks for which laptop, it is 15-inch, 32GB.",
-      "fixture_sha256": "b05bcd90dd379e6cef8b8c75fe02f96942760a993a022f471f32fb897ca87101",
-      "adapter_request": [
-        "2216662955",
-        {
-          "screen size": "15-inch",
-          "processor": "i7",
-          "ram": "8GB",
-          "storage": "1TB SSD"
-        }
-      ],
-      "adapter_request_sha256": "4d06109db5ceb93eeca76d272fa6c329c351d08d3c37592a4ceeb1dc71f062da"
     },
     {
       "id": 106,
