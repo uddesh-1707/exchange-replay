@@ -11,6 +11,8 @@ from typing import Any
 
 from opentelemetry.sdk.trace import ReadableSpan, TracerProvider
 from opentelemetry.sdk.resources import Resource
+from opentelemetry.sdk.util.instrumentation import InstrumentationScope
+from opentelemetry.trace import SpanContext, Status
 from opentelemetry.sdk.trace.export import BatchSpanProcessor, SimpleSpanProcessor, SpanExporter, SpanExportResult
 
 OTLP_ENDPOINT_ENV = "EXCHANGE_REPLAY_OTLP_ENDPOINT"
@@ -107,29 +109,35 @@ class PersistentRedactedExporter(SpanExporter):
 
 
 class RedactingForwardExporter(SpanExporter):
-    """Forwards spans to another exporter (OTLP) after the same allowlist and scrub as the SQLite copy.
+    """Forwards spans to another exporter (OTLP) carrying only what the SQLite copy also holds.
 
-    Events and links are dropped because exception events can carry request text; only allowlisted
-    attributes leave the process. A failing endpoint is reported as FAILURE and never raises, so a
-    stopped Phoenix cannot break a case.
+    Rebuilt from scratch: allowlisted, scrubbed attributes; the status code without its description
+    (exception text); the span and trace ids without trace state; a fixed resource, so environment
+    attributes such as OTEL_RESOURCE_ATTRIBUTES stay local; no events or links. A failing endpoint
+    reports FAILURE and never raises, so a stopped Phoenix cannot break a case.
     """
 
     def __init__(self, inner: SpanExporter) -> None:
         self.inner = inner
 
+    @staticmethod
+    def _bare(ctx: SpanContext) -> SpanContext:
+        return SpanContext(ctx.trace_id, ctx.span_id, ctx.is_remote, ctx.trace_flags)
+
     def export(self, spans: Any) -> SpanExportResult:  # type: ignore[override]
+        resource = Resource({"service.name": "exchange-replay", "openinference.project.name": PHOENIX_PROJECT})
         clean = [
             ReadableSpan(
                 name=s.name,
-                context=s.get_span_context(),
-                parent=s.parent,
-                resource=s.resource,
+                context=self._bare(s.get_span_context()),
+                parent=self._bare(s.parent) if s.parent else None,
+                resource=resource,
                 attributes=sanitize_attributes(dict(s.attributes or {})),
                 kind=s.kind,
-                status=s.status,
+                status=Status(s.status.status_code),
                 start_time=s.start_time,
                 end_time=s.end_time,
-                instrumentation_scope=s.instrumentation_scope,
+                instrumentation_scope=InstrumentationScope("exchange_replay"),
             )
             for s in spans
         ]
@@ -154,25 +162,34 @@ def otlp_exporter_for(endpoint: str) -> SpanExporter:
 
 @dataclass
 class TraceManager:
+    """Owns the span pipeline; ``close`` stops the OTLP batch worker only for a provider this manager created."""
+
     store: Any | None = None
-    provider: TracerProvider = field(default_factory=lambda: TracerProvider(
-        resource=Resource.create({"service.name": "exchange-replay", "openinference.project.name": PHOENIX_PROJECT})))
-    exporter: PersistentRedactedExporter = field(init=False)
+    provider: TracerProvider | None = None
     otlp_endpoint: str | None = None
-    forward_exporter: SpanExporter | None = None
+    exporter: PersistentRedactedExporter = field(init=False)
 
     def __post_init__(self) -> None:
+        self._owns_provider = self.provider is None
+        if self.provider is None:
+            self.provider = TracerProvider(
+                resource=Resource({"service.name": "exchange-replay", "openinference.project.name": PHOENIX_PROJECT}))
         self.exporter = PersistentRedactedExporter(store=self.store)
         self.provider.add_span_processor(SimpleSpanProcessor(self.exporter))
         endpoint = self.otlp_endpoint if self.otlp_endpoint is not None else os.environ.get(OTLP_ENDPOINT_ENV, "")
-        inner = self.forward_exporter or (otlp_exporter_for(endpoint) if endpoint else None)
-        if inner is not None:
+        if endpoint:
             # Batched so a slow or stopped collector never delays a case.
-            self.provider.add_span_processor(BatchSpanProcessor(RedactingForwardExporter(inner), schedule_delay_millis=500))
+            self.provider.add_span_processor(
+                BatchSpanProcessor(RedactingForwardExporter(otlp_exporter_for(endpoint)), schedule_delay_millis=500))
         self.tracer = self.provider.get_tracer("exchange_replay")
 
     def flush(self) -> None:
         self.provider.force_flush(5000)
+
+    def close(self) -> None:
+        if self._owns_provider:
+            self.provider.shutdown()
+            self._owns_provider = False
 
     def export_case_json(self, case_id: str) -> str:
         payload = {

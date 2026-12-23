@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import os
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -111,7 +113,13 @@ def create_app(
     )
     faults = DemoFaultAdapter(store)
 
-    app = FastAPI(title="Exchange Replay", version="0.1.0")
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+        yield
+        runner.close()
+        tracer.close()
+
+    app = FastAPI(title="Exchange Replay", version="0.1.0", lifespan=lifespan)
     app.state.store = store
     app.state.runner = runner
     app.state.tracer = tracer
@@ -222,6 +230,40 @@ def create_app(
         except DomainGuardError as exc:
             raise _handle_domain_error(exc)
 
+    def _record_traced_decision(
+        *,
+        case_id: str,
+        proposal_id: str,
+        proposal_version: int,
+        terms_hash: str,
+        principal: CapabilityPrincipal,
+        decision: DecisionKind,
+        reason: str,
+    ) -> dict[str, Any]:
+        """Record one customer or supervisor decision inside an approval span, for the JSON and queue routes alike."""
+        with tracer.tracer.start_as_current_span(
+            f"api.{decision}", record_exception=False, set_status_on_exception=False
+        ) as span:
+            span.set_attribute("case_id", case_id)
+            span.set_attribute("actor_role", str(principal.role))
+            span.set_attribute("proposal_id", proposal_id)
+            span.set_attribute("proposal_version", int(proposal_version))
+            span.set_attribute("decision", str(decision))
+            try:
+                return store.record_decision(
+                    case_id=case_id,
+                    proposal_id=proposal_id,
+                    proposal_version=proposal_version,
+                    terms_hash=terms_hash,
+                    actor_role=principal.role,
+                    actor_id=principal.actor_id,
+                    decision=decision,
+                    reason=reason,
+                )
+            except DomainGuardError as exc:
+                span.set_attribute("guard.outcome", exc.code)
+                raise
+
     def _record_decision_route(
         case_id: str,
         body: DecisionRequest,
@@ -231,25 +273,18 @@ def create_app(
         principal = _require_principal(x_capability_token)
         try:
             _enforce_case_ownership(case_id, principal, body.actor_id)
-            prop = store.record_decision(
+            prop = _record_traced_decision(
                 case_id=case_id,
                 proposal_id=body.proposal_id,
                 proposal_version=body.proposal_version,
                 terms_hash=body.terms_hash,
-                actor_role=principal.role,
-                actor_id=principal.actor_id,
+                principal=principal,
                 decision=decision,
                 reason=body.reason,
             )
         except DomainGuardError as exc:
             raise _handle_domain_error(exc)
 
-        with tracer.tracer.start_as_current_span(f"api.{decision}") as span:
-            span.set_attribute("case_id", prop["case_id"])
-            span.set_attribute("actor_role", str(principal.role))
-            span.set_attribute("proposal_id", prop["proposal_id"])
-            span.set_attribute("proposal_version", int(prop["version"]))
-            span.set_attribute("decision", str(decision))
         return prop
 
     @app.post("/api/cases/{case_id}/customer-confirm")
@@ -305,22 +340,24 @@ def create_app(
         x_capability_token: str | None = Header(default=None),
     ) -> JSONResponse:
         principal = _require_principal(x_capability_token, {Role.SUPERVISOR})
-        try:
-            res = store.commit_exchange(
-                case_id=case_id,
-                proposal_id=body.proposal_id,
-                proposal_version=body.proposal_version,
-                terms_hash=body.terms_hash,
-                actor_role=principal.role,
-                idempotency_key=body.idempotency_key,
-            )
-        except DomainGuardError as exc:
-            raise _handle_domain_error(exc)
-
-        with tracer.tracer.start_as_current_span("api.commit_exchange") as span:
+        with tracer.tracer.start_as_current_span(
+            "api.commit_exchange", record_exception=False, set_status_on_exception=False
+        ) as span:
             span.set_attribute("case_id", case_id)
             span.set_attribute("proposal_id", body.proposal_id)
             span.set_attribute("proposal_version", body.proposal_version)
+            try:
+                res = store.commit_exchange(
+                    case_id=case_id,
+                    proposal_id=body.proposal_id,
+                    proposal_version=body.proposal_version,
+                    terms_hash=body.terms_hash,
+                    actor_role=principal.role,
+                    idempotency_key=body.idempotency_key,
+                )
+            except DomainGuardError as exc:
+                span.set_attribute("guard.outcome", exc.code)
+                raise _handle_domain_error(exc)
             span.set_attribute("commit.committed", res.committed)
             span.set_attribute("commit.idempotent_replay", res.idempotent_replay)
             if res.receipt:
@@ -405,13 +442,12 @@ def create_app(
         principal = _require_principal(token, {allowed_role})
         try:
             _enforce_case_ownership(case_id, principal, None)
-            store.record_decision(
+            _record_traced_decision(
                 case_id=case_id,
                 proposal_id=proposal_id,
                 proposal_version=proposal_version,
                 terms_hash=terms_hash,
-                actor_role=principal.role,
-                actor_id=principal.actor_id,
+                principal=principal,
                 decision=decision,
                 reason=reason,
             )

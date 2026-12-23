@@ -251,6 +251,7 @@ class ExchangeWorkflowRunner:
         self.store = store
         self.mcp = ReadOnlyMCPClient(store)
         self.checkpoint_db_path = checkpoint_db_path
+        self._owns_tracer = tracer is None
         self.tracer = tracer or TraceManager(store=store)
         self.driver: ModelDriver = driver or ScriptedNoKeyDriver()
         attach = getattr(self.driver, "attach_tracer", None)
@@ -265,6 +266,8 @@ class ExchangeWorkflowRunner:
             self.graph = self._build_graph()
 
     def close(self) -> None:
+        if self._owns_tracer:
+            self.tracer.close()
         if self._conn is not None:
             self._conn.close()
             self._conn = None

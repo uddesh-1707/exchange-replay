@@ -54,3 +54,65 @@ def test_queue_page_shows_timeline_for_replayed_case(tmp_path: Path) -> None:
     page = client.get(f"/?case_id={CASE0_ID}").text
     assert "Trace Timeline" in page and "mcp.get_order" in page and "slowest step" in page
     assert "Tool call" in page and "Guard check" in page
+
+
+def test_children_are_listed_after_their_parent_in_stored_order() -> None:
+    """SQLite stores a child before its parent; the page shows the parent first so nesting reads true."""
+    spans = [_span("mcp.get_order", 3.0, "b", parent="p"), _span("mcp.find_customer", 2.0, "c", parent="p"),
+             _span("agent.gather_facts", 9.0, "p"), _span("server.commit_exchange", 4.0, "q")]
+    assert [(r["label"], r["depth"]) for r in build_timeline(spans)] == [
+        ("agent.gather_facts", 0), ("mcp.get_order", 1), ("mcp.find_customer", 1), ("server.commit_exchange", 0)]
+
+
+def test_equal_durations_draw_equal_bars_whatever_the_row_flags_or_depth() -> None:
+    spans = [_span("mcp.a", 10.0, "a", parent="p", **{"mcp.outcome": "ok"}),
+             _span("mcp.b", 10.0, "b", parent="p", **{"mcp.outcome": "missing"}),
+             _span("agent.gather_facts", 10.0, "p")]
+    html = render_timeline(spans)
+    assert html.count('style="width:100.0%"') == 3
+    assert "padding-left" not in html.split('class="tl-row')[2].split('<span class="tl-label"')[0]
+
+
+def test_model_call_span_covers_the_provider_call(tmp_path: Path) -> None:
+    """EXR-4 part trace-debugging: model latency is the span duration, so the slowest-step flag is right."""
+    import time
+    from langchain_core.messages import AIMessage
+    from exchange_replay.agent.live import LiveToolCallingDriver
+    from exchange_replay.domain.db import ExchangeStore
+    from exchange_replay.tracing import TraceManager
+
+    class SlowModel:
+        def bind_tools(self, tools):
+            return self
+
+        def invoke(self, messages):
+            time.sleep(0.2)
+            return AIMessage(content="", tool_calls=[{"name": "get_policy_rules", "args": {}, "id": "x"}])
+
+    store = ExchangeStore(tmp_path / "ex.db")
+    tracer = TraceManager(store=store)
+    driver = LiveToolCallingDriver(SlowModel(), model_label="t/m", tracer=tracer)
+    driver.next_action({"case_id": "c1", "customer_id": "u", "order_id": "o"}, [])
+    (span,) = store.get_trace_spans("c1")
+    assert span["duration_ms"] >= 190
+    tracer.close()
+
+
+def test_queue_form_approvals_and_blocked_attempts_appear_as_approval_bars(tmp_path: Path) -> None:
+    app = create_app(db_path=tmp_path / "ex.db", checkpoint_db_path=tmp_path / "ckpt.db")
+    client = TestClient(app, follow_redirects=False)
+    origin = {"Origin": "http://testserver"}
+    base = f"/ui/cases/{CASE0_ID}"
+    client.post("/ui/session", data={"cap_token": "cap_supervisor_local"}, headers=origin)
+    client.post(base + "/start", headers=origin)
+    prop = app.state.store.get_case_bundle(CASE0_ID)["proposals"][0]
+    form = {"proposal_id": prop["proposal_id"], "proposal_version": prop["version"], "terms_hash": prop["terms_hash"]}
+    client.post("/ui/session", data={"cap_token": "cap_customer_local"}, headers=origin)
+    client.post(base + "/customer-confirm", data=form, headers=origin)
+    client.post("/ui/session", data={"cap_token": "cap_supervisor_local"}, headers=origin)
+    client.post(base + "/supervisor-approve", data={**form, "terms_hash": "0" * 64}, headers=origin)  # stale terms
+    client.post(base + "/supervisor-approve", data=form, headers=origin)
+    rows = build_timeline(app.state.store.get_trace_spans(CASE0_ID))
+    approvals = [r for r in rows if r["kind"] == "approval"]
+    assert [r["label"].split(" ", 1)[1] for r in approvals] == ["(customer_confirm)", "(supervisor_approve)", "(supervisor_approve)"]
+    assert [bool(r["problem"]) for r in approvals] == [False, True, False]

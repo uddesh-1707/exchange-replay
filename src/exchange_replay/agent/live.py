@@ -7,6 +7,7 @@ other tool name is passed through unchanged so that loop's allowlist refuses it.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import time
@@ -149,49 +150,50 @@ class LiveToolCallingDriver:
     def next_action(self, context: dict[str, Any], observations: list[dict[str, Any]]) -> dict[str, Any]:
         case_id = context["case_id"]
         step = self._calls[case_id] = self._calls.get(case_id, 0) + 1
-        started = time.perf_counter()
-        outcome = "ok"
-        response: Any = None
-        try:
-            response = self._model.invoke(self._messages(context, observations))
-        except Exception:  # noqa: BLE001 - provider errors can echo request details; keep only the failure class
-            outcome = "model_error"
-        latency_ms = round((time.perf_counter() - started) * 1000, 3)
+        # The span opens before the provider call so its duration is the real model latency.
+        span_cm = self.tracer.tracer.start_as_current_span("model.call") if self.tracer else contextlib.nullcontext()
+        with span_cm as span:
+            started = time.perf_counter()
+            outcome = "ok"
+            response: Any = None
+            try:
+                response = self._model.invoke(self._messages(context, observations))
+            except Exception:  # noqa: BLE001 - provider errors can echo request details; keep only the failure class
+                outcome = "model_error"
+            latency_ms = round((time.perf_counter() - started) * 1000, 3)
 
-        calls = list(getattr(response, "tool_calls", None) or [])
-        if outcome == "model_error":
-            action: dict[str, Any] = {"type": "handoff", "reason": GENERIC_HANDOFF_REASON}
-        elif not calls:
-            outcome = "no_tool_call"
-            action = {"type": "handoff", "reason": "Policy requires manual review"}
-        else:
-            # One action per turn; extra parallel calls are ignored, not executed.
-            action = _to_action(calls[0].get("name"), calls[0].get("args"))
-            if action["type"] == "tool" and not is_valid_read_request(action["name"], action["arguments"], context):
-                outcome = "refused"
+            calls = list(getattr(response, "tool_calls", None) or [])
+            if outcome == "model_error":
+                action: dict[str, Any] = {"type": "handoff", "reason": GENERIC_HANDOFF_REASON}
+            elif not calls:
+                outcome = "no_tool_call"
+                action = {"type": "handoff", "reason": "Policy requires manual review"}
+            else:
+                # One action per turn; extra parallel calls are ignored, not executed.
+                action = _to_action(calls[0].get("name"), calls[0].get("args"))
+                if action["type"] == "tool" and not is_valid_read_request(action["name"], action["arguments"], context):
+                    outcome = "refused"
 
-        usage = getattr(response, "usage_metadata", None) or {}
-        self._emit_span(case_id, step, action, outcome, latency_ms, usage)
+            usage = getattr(response, "usage_metadata", None) or {}
+            if span is not None:
+                self._annotate_span(span, case_id, step, action, outcome, latency_ms, usage)
         if self.recorder is not None:
             self.recorder.record(context, action, step=step, outcome=outcome, usage=usage)
         return action
 
-    def _emit_span(self, case_id: str, step: int, action: dict[str, Any], outcome: str,
-                   latency_ms: float, usage: dict[str, Any]) -> None:
-        if self.tracer is None:
-            return
-        with self.tracer.tracer.start_as_current_span("model.call") as span:
-            span.set_attribute("case_id", case_id)
-            span.set_attribute("driver", self.name)
-            span.set_attribute("model.step", step)
-            span.set_attribute("model.action_type", "refused" if outcome == "refused" else action["type"])
-            if action["type"] == "tool" and outcome != "refused":
-                span.set_attribute("mcp.tool", action["name"])
-            span.set_attribute("model.latency_ms", latency_ms)
-            span.set_attribute("model.input_tokens", int(usage.get("input_tokens") or 0))
-            span.set_attribute("model.output_tokens", int(usage.get("output_tokens") or 0))
-            if outcome in ("model_error", "no_tool_call", "refused"):
-                span.set_attribute("guard.outcome", outcome)
+    def _annotate_span(self, span: Any, case_id: str, step: int, action: dict[str, Any], outcome: str,
+                       latency_ms: float, usage: dict[str, Any]) -> None:
+        span.set_attribute("case_id", case_id)
+        span.set_attribute("driver", self.name)
+        span.set_attribute("model.step", step)
+        span.set_attribute("model.action_type", "refused" if outcome == "refused" else action["type"])
+        if action["type"] == "tool" and outcome != "refused":
+            span.set_attribute("mcp.tool", action["name"])
+        span.set_attribute("model.latency_ms", latency_ms)
+        span.set_attribute("model.input_tokens", int(usage.get("input_tokens") or 0))
+        span.set_attribute("model.output_tokens", int(usage.get("output_tokens") or 0))
+        if outcome in ("model_error", "no_tool_call", "refused"):
+            span.set_attribute("guard.outcome", outcome)
 
 
 def _redact_action(context: dict[str, Any], action: dict[str, Any], outcome: str) -> dict[str, Any]:
