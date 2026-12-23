@@ -1,200 +1,103 @@
-"""Distinct holdout case fixtures across retail categories for the 8x3 evaluation harness."""
+"""Selected retail cases from the pinned tau2-bench revision, adapted to SQLite."""
 
 from __future__ import annotations
 
 import hashlib
 import json
+import re
+from pathlib import Path
 from typing import Any
 
 from exchange_replay.domain.db import ExchangeStore, iso_now
 from exchange_replay.domain.models import CaseStatus
 
-HOLDOUT_FIXTURES: dict[int, dict[str, Any]] = {
-    9: {
-        "case_id": "holdout_9",
-        "customer_id": "cust_h9",
-        "customer_name": "Alex Rivera",
-        "order_id": "W9000009",
-        "order_status": "delivered",
-        "items": [
-            ("item_kbd_1", "var_kbd_orig", "keyboard", "Mechanical Keyboard (Original)", {"switch": "tactile", "size": "full-size", "backlight": "none"}, 27233),
-        ],
-        "catalog": [
-            ("var_kbd_no_backlight", "prod_kbd_01", "keyboard", "Clicky Full-Size Keyboard (No Backlight)", {"switch": "clicky", "size": "full-size", "backlight": "none"}, 26916, 1),
-        ],
-        "preferences": {"keyboard_backlights": ["none"]},
-        "expected_order_status": "exchange requested",
-        "requires_escalation": False,
-        "stale_fault_drill": False,
-        "restart_drill": False,
-    },
-    18: {
-        "case_id": "holdout_18",
-        "customer_id": "cust_h18",
-        "customer_name": "Priya Nair",
-        "order_id": "W9000018",
-        "order_status": "delivered",
-        "items": [
-            ("item_kbd_1", "var_kbd_orig", "keyboard", "Mechanical Keyboard (Original)", {"switch": "tactile", "size": "full-size", "backlight": "none"}, 27233),
-        ],
-        "catalog": [
-            ("var_kbd_no_backlight", "prod_kbd_01", "keyboard", "Clicky Full-Size Keyboard (No Backlight)", {"switch": "clicky", "size": "full-size", "backlight": "none"}, 26916, 1),
-            ("var_kbd_white_backlight", "prod_kbd_01", "keyboard", "Clicky Full-Size Keyboard (White Backlight)", {"switch": "clicky", "size": "full-size", "backlight": "white"}, 24491, 1),
-        ],
-        "fault_variant_id": "var_kbd_no_backlight",
-        "preferences": {"keyboard_backlights": ["none", "white"]},
-        "expected_order_status": "exchange requested",
-        "requires_escalation": False,
-        "stale_fault_drill": True,
-        "restart_drill": False,
-    },
-    27: {
-        "case_id": "holdout_27",
-        "customer_id": "cust_h27",
-        "customer_name": "Jordan Lee",
-        "order_id": "W9000027",
-        "order_status": "delivered",
-        "items": [
-            ("item_audio_1", "var_spk_orig", "speaker", "Bluetooth Speaker (Black)", {"color": "black"}, 14900),
-        ],
-        "catalog": [
-            ("var_spk_blue", "prod_spk_01", "speaker", "Bluetooth Speaker (Blue)", {"color": "blue"}, 14900, 0),
-        ],
-        "preferences": {"item_audio_1": {"color": "blue"}},
-        "expected_order_status": "delivered",
-        "requires_escalation": True,
-        "stale_fault_drill": False,
-        "restart_drill": False,
-    },
-    45: {
-        "case_id": "holdout_45",
-        "customer_id": "cust_h45",
-        "customer_name": "Samira Patel",
-        "order_id": "W9000045",
-        "order_status": "delivered",
-        "items": [
-            ("item_vac_1", "var_vac_corded", "vacuum", "Upright Vacuum (Corded)", {"power": "corded"}, 32000),
-        ],
-        "catalog": [
-            ("var_vac_cordless", "prod_vac_01", "vacuum", "Stick Vacuum (Cordless)", {"power": "cordless"}, 29500, 1),
-        ],
-        "preferences": {"item_vac_1": {"power": "cordless"}},
-        "expected_order_status": "exchange requested",
-        "requires_escalation": False,
-        "stale_fault_drill": False,
-        "restart_drill": False,
-    },
-    49: {
-        "case_id": "holdout_49",
-        "customer_id": "cust_h49",
-        "customer_name": "Chris Park",
-        "order_id": "W9000049",
-        "order_status": "delivered",
-        "items": [
-            ("item_lamp_1", "var_lamp_warm", "lamp", "Desk Lamp (Warm LED)", {"finish": "matte_black"}, 8900),
-        ],
-        "catalog": [
-            ("var_lamp_silver", "prod_lamp_01", "lamp", "Desk Lamp (Silver)", {"finish": "silver"}, 8500, 1),
-            ("var_lamp_brass", "prod_lamp_01", "lamp", "Desk Lamp (Brushed Brass)", {"finish": "brass"}, 8200, 1),
-        ],
-        "fault_variant_id": "var_lamp_silver",
-        "preferences": {"item_lamp_1": {}},
-        "expected_order_status": "exchange requested",
-        "requires_escalation": False,
-        "stale_fault_drill": True,
-        "restart_drill": False,
-    },
-    70: {
-        "case_id": "holdout_70",
-        "customer_id": "cust_h70",
-        "customer_name": "Taylor Chen",
-        "order_id": "W9000070",
-        "order_status": "pending",
-        "items": [
-            ("item_watch_1", "var_watch_41", "smartwatch", "Smartwatch (41mm)", {"size": "41mm"}, 29900),
-        ],
-        "catalog": [
-            ("var_watch_45", "prod_watch_01", "smartwatch", "Smartwatch (45mm)", {"size": "45mm"}, 32900, 1),
-        ],
-        "preferences": {"item_watch_1": {"size": "45mm"}},
-        "expected_order_status": "pending",
-        "requires_escalation": True,
-        "stale_fault_drill": False,
-        "restart_drill": False,
-    },
-    77: {
-        "case_id": "holdout_77",
-        "customer_id": "cust_h77",
-        "customer_name": "Morgan Silva",
-        "order_id": "W9000077",
-        "order_status": "delivered",
-        "items": [
-            ("item_perf_1", "var_perf_50", "perfume", "Eau de Parfum (50ml)", {"volume": "50ml"}, 11500),
-        ],
-        "catalog": [
-            ("var_perf_100", "prod_perf_01", "perfume", "Eau de Parfum (100ml)", {"volume": "100ml"}, 15500, 1),
-        ],
-        "preferences": {"item_perf_1": {"volume": "100ml"}},
-        "expected_order_status": "exchange requested",
-        "requires_escalation": False,
-        "stale_fault_drill": False,
-        "restart_drill": False,
-    },
-    94: {
-        "case_id": "holdout_94",
-        "customer_id": "cust_h94",
-        "customer_name": "Dana Brooks",
-        "order_id": "W9000094",
-        "order_status": "delivered",
-        "items": [
-            ("item_lap_1", "var_lap_8", "laptop", "Ultrabook Laptop (8GB RAM)", {"ram": "8gb"}, 99900),
-        ],
-        "catalog": [
-            ("var_lap_16", "prod_lap_01", "laptop", "Ultrabook Laptop (16GB RAM)", {"ram": "16gb"}, 114900, 1),
-        ],
-        "preferences": {"item_lap_1": {"ram": "16gb"}},
-        "expected_order_status": "exchange requested",
-        "requires_escalation": False,
-        "stale_fault_drill": False,
-        "restart_drill": True,
-    },
+PINNED_PATH = Path(__file__).with_name("pinned_cases.json")
+
+# Fixed interpretations do not simulate changes or clarification in the upstream conversation.
+REQUESTS: dict[int, tuple[str, dict[str, str]]] = {
+    9: ("8384507844", {"brightness": "high", "power source": "AC adapter"}),
+    18: ("8069050545", {"material": "leather", "color": "gray", "armrest": "fixed"}),
+    27: ("8118291112", {"size": "12", "material": "leather", "waterproof": "yes"}),
+    45: ("6259501109", {"type": "canister", "bagged/bagless": "bagless"}),
+    49: ("2757705742", {"color": "blue", "battery life": "6 hours", "water resistance": "IPX4"}),
+    70: ("3358616356", {"size": "M", "color": "blue", "ventilation": "high"}),
+    77: ("5081446110", {"scent family": "woody", "size": "100ml", "gender": "men"}),
+    94: ("3478699712", {"processor": "i7", "ram": "8GB", "storage": "1TB SSD"}),
 }
 
 
+def load_pinned_cases() -> dict[str, Any]:
+    return json.loads(PINNED_PATH.read_text(encoding="utf-8"))
+
+
 def fixture_sha256(holdout_id: int) -> str:
-    canonical = json.dumps(HOLDOUT_FIXTURES[holdout_id], sort_keys=True, separators=(",", ":"))
+    fixture = load_pinned_cases()["cases"][str(holdout_id)]
+    canonical = json.dumps(fixture, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
 def seed_holdout_case(store: ExchangeStore, holdout_id: int) -> dict[str, Any]:
-    spec = HOLDOUT_FIXTURES[holdout_id]
-    now_str = iso_now()
+    source = load_pinned_cases()["cases"][str(holdout_id)]
+    expected = source["expected_exchange"]
+    customer = source["customer"]
+    case_id = f"holdout_{holdout_id}"
+    requested_item_id, attributes = REQUESTS[holdout_id]
+    main = next(order for order in source["orders"] if order["order_id"] == expected["order_id"])
+    known_zip = re.search(r"\b\d{5}\b", source["instructions"]["known_info"])
+    originals = {item["item_id"]: item for item in main["items"]}
+    variants = {variant["item_id"]: variant for product in source["products"] for variant in product["variants"]}
+    expected_refund = sum(originals[item_id]["price_cents"] for item_id in expected["item_ids"]) - sum(
+        variants[item_id]["price_cents"] for item_id in expected["new_item_ids"]
+    )
+    now = iso_now()
     with store._tx(immediate=True) as conn:
         conn.execute(
             "INSERT INTO customers (customer_id, name, email_masked, zip_code) VALUES (?, ?, ?, ?)",
-            (spec["customer_id"], spec["customer_name"], f"{spec['customer_id']}@example.com", "94107"),
+            (customer["user_id"], f"{customer['name']['first_name']} {customer['name']['last_name']}", "masked", customer["zip"]),
         )
-        for item_id, vid, cat, title, attrs, price in spec["items"]:
+        for order in source["orders"]:
+            for item in order["items"]:
+                conn.execute(
+                    "INSERT OR IGNORE INTO catalog_variants VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    (item["item_id"], item["product_id"], item["product_id"], item["name"], json.dumps(item["options"]), item["price_cents"], 0),
+                )
+        for product in source["products"]:
+            for variant in product["variants"]:
+                conn.execute(
+                    "INSERT OR REPLACE INTO catalog_variants VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    (variant["item_id"], product["product_id"], product["product_id"], product["name"], json.dumps(variant["options"]), variant["price_cents"], int(variant["available"])),
+                )
+        for order in source["orders"]:
             conn.execute(
-                "INSERT OR REPLACE INTO catalog_variants VALUES (?, ?, ?, ?, ?, ?, 1)",
-                (vid, f"prod_{cat}", cat, title, json.dumps(attrs), price),
+                "INSERT INTO orders VALUES (?, ?, ?, 1, ?, 'Simulated payment', ?)",
+                (order["order_id"], customer["user_id"], order["status"], order["payment_method_id"], now),
             )
-        for vid, pid, cat, title, attrs, price, avail in spec["catalog"]:
-            conn.execute(
-                "INSERT OR REPLACE INTO catalog_variants VALUES (?, ?, ?, ?, ?, ?, ?)",
-                (vid, pid, cat, title, json.dumps(attrs), price, avail),
-            )
-        conn.execute(
-            "INSERT INTO orders VALUES (?, ?, ?, 1, 'pm_visa_4242', 'Visa •••• 4242', ?)",
-            (spec["order_id"], spec["customer_id"], spec["order_status"], now_str),
-        )
-        for item_id, vid, _, title, _, price in spec["items"]:
-            conn.execute(
-                "INSERT INTO order_items VALUES (?, ?, ?, ?, ?)",
-                (spec["order_id"], item_id, vid, title, price),
-            )
+            counts: dict[str, int] = {}
+            for item in order["items"]:
+                variant_id = item["item_id"]
+                counts[variant_id] = counts.get(variant_id, 0) + 1
+                line_id = variant_id if counts[variant_id] == 1 else f"{variant_id}:{counts[variant_id]}"
+                conn.execute(
+                    "INSERT INTO order_items VALUES (?, ?, ?, ?, ?)",
+                    (order["order_id"], line_id, variant_id, item["name"], item["price_cents"]),
+                )
         conn.execute(
             "INSERT INTO cases VALUES (?, ?, ?, ?, NULL, NULL, ?, ?)",
-            (spec["case_id"], spec["customer_id"], spec["order_id"], CaseStatus.OPEN, now_str, now_str),
+            (case_id, customer["user_id"], main["order_id"], CaseStatus.OPEN, now, now),
         )
-    return spec
+    return {
+        "case_id": case_id,
+        "customer_id": customer["user_id"],
+        "order_id": main["order_id"],
+        "order_status": main["status"],
+        "expected_order_status": "exchange requested",
+        "preferences": {"requested_item_ids": [requested_item_id], requested_item_id: attributes},
+        "expected_exchange": expected,
+        "expected_refund_cents": expected_refund,
+        "identity_consistent": known_zip is None or known_zip.group() == customer["zip"],
+        "communicate_info": source["communicate_info"],
+        "instructions": source["instructions"],
+        "order_ids": [order["order_id"] for order in source["orders"]],
+        "product_ids": [product["product_id"] for product in source["products"]],
+        "variant_ids": [variant["item_id"] for product in source["products"] for variant in product["variants"]],
+    }

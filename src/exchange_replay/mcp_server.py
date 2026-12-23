@@ -42,7 +42,12 @@ class ReadOnlyCatalogAdapter:
             items = [
                 dict(r)
                 for r in conn.execute(
-                    "SELECT item_id, variant_id, title, price_cents FROM order_items WHERE order_id = ?",
+                    """
+                    SELECT oi.item_id, oi.variant_id, oi.title, oi.price_cents, cv.category
+                    FROM order_items oi
+                    JOIN catalog_variants cv ON oi.variant_id = cv.variant_id
+                    WHERE oi.order_id = ?
+                    """,
                     (order_id,),
                 ).fetchall()
             ]

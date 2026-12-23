@@ -161,7 +161,10 @@ class ExchangeStore:
     def __init__(self, db_path: str | Path, read_only: bool = False) -> None:
         self.db_path = str(db_path)
         self.read_only = read_only
-        if not (self.read_only and Path(self.db_path).exists()):
+        if self.read_only:
+            if not Path(self.db_path).exists():
+                raise ReadOnlyModeError(f"Read-only mode requires an existing database at {self.db_path}")
+        else:
             self._init_schema()
 
     def _require_writable(self) -> None:
@@ -169,7 +172,9 @@ class ExchangeStore:
             raise ReadOnlyModeError()
 
     def _connect(self) -> sqlite3.Connection:
-        if self.read_only and Path(self.db_path).exists():
+        if self.read_only:
+            if not Path(self.db_path).exists():
+                raise ReadOnlyModeError(f"Read-only mode requires an existing database at {self.db_path}")
             uri = Path(self.db_path).resolve().as_uri() + "?mode=ro"
             conn = sqlite3.connect(uri, uri=True, timeout=10.0, isolation_level=None)
         else:
@@ -236,6 +241,7 @@ class ExchangeStore:
         reason: str,
         ttl_seconds: int = DEFAULT_PROPOSAL_TTL_SECONDS,
         now: datetime | None = None,
+        expected_active_proposal_id: str | None = None,
     ) -> dict[str, Any]:
         """Create an immutable, versioned, expiring exchange proposal using authoritative catalog/order rows."""
         self._require_writable()
@@ -252,6 +258,15 @@ class ExchangeStore:
                     f"Case {case_id} is terminal ({case_row['status']}) and cannot accept new proposals",
                     409,
                 )
+            if case_row["active_proposal_id"] != expected_active_proposal_id:
+                raise DomainGuardError("active_proposal_changed", "The active proposal changed", 409)
+            if expected_active_proposal_id is not None:
+                active = conn.execute(
+                    "SELECT status FROM proposals WHERE proposal_id = ?",
+                    (expected_active_proposal_id,),
+                ).fetchone()
+                if not active or active["status"] not in (ProposalStatus.BLOCKED, ProposalStatus.EXPIRED):
+                    raise DomainGuardError("active_proposal_exists", "The active proposal is not eligible for replacement", 409)
 
             order_row = conn.execute(
                 "SELECT * FROM orders WHERE order_id = ?", (case_row["order_id"],)
@@ -745,6 +760,22 @@ class ExchangeStore:
                     mark_prop_blocked=False,
                 )
 
+            if case_row is None or case_row["status"] in (CaseStatus.COMPLETED, CaseStatus.MANUAL_HANDOFF):
+                return block_commit(
+                    "case_terminal",
+                    f"Case {case_id} is terminal and cannot commit",
+                    None,
+                    mark_prop_blocked=False,
+                )
+
+            if case_row["active_proposal_id"] != proposal_id:
+                return block_commit(
+                    "not_active_proposal",
+                    f"Proposal {proposal_id} is not the active proposal for {case_id}",
+                    None,
+                    mark_prop_blocked=False,
+                )
+
             if datetime.fromisoformat(prop["expires_at"]) <= current_time:
                 is_active = case_row is not None and case_row["active_proposal_id"] == proposal_id
                 is_terminal = case_row is not None and case_row["status"] in (
@@ -948,13 +979,20 @@ class ExchangeStore:
                 order_status="exchange requested",
             )
 
-    def transition_to_handoff(self, *, case_id: str, reason: str) -> bool:
-        """Atomically move an open/active case to manual_handoff without overwriting terminal cases."""
+    def transition_to_handoff(
+        self, *, case_id: str, reason: str, expected_active_proposal_id: str | None = None
+    ) -> bool:
+        """Move a case to handoff only if the caller's proposal remains current."""
         self._require_writable()
         with self._tx(immediate=True) as conn:
-            row = conn.execute("SELECT status FROM cases WHERE case_id = ?", (case_id,)).fetchone()
-            if row is None or row["status"] in (CaseStatus.COMPLETED, CaseStatus.MANUAL_HANDOFF):
+            row = conn.execute("SELECT status, active_proposal_id FROM cases WHERE case_id = ?", (case_id,)).fetchone()
+            if (row is None or row["status"] in (CaseStatus.COMPLETED, CaseStatus.MANUAL_HANDOFF)
+                    or row["active_proposal_id"] != expected_active_proposal_id):
                 return False
+            if expected_active_proposal_id is not None:
+                active = conn.execute("SELECT status FROM proposals WHERE proposal_id = ?", (expected_active_proposal_id,)).fetchone()
+                if not active or active["status"] not in (ProposalStatus.BLOCKED, ProposalStatus.EXPIRED):
+                    return False
             conn.execute(
                 "UPDATE cases SET status = ?, handoff_reason = ?, updated_at = ? WHERE case_id = ?",
                 (CaseStatus.MANUAL_HANDOFF, reason, iso_now(), case_id),

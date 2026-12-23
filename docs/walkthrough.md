@@ -4,12 +4,18 @@
 
 Allocate a fresh temporary data directory so a new replay never collides with prior runs:
 ```bash
-EXCHANGE_REPLAY_DATA_DIR="$(mktemp -d)" uvicorn exchange_replay.api:app --host 127.0.0.1 --port 8000
+export EXCHANGE_REPLAY_DATA_DIR="$(mktemp -d)"
+uvicorn exchange_replay.api:app --host 127.0.0.1 --port 8000
 ```
-Or via Docker Compose (bound to `127.0.0.1:8000`):
+Stop the server with Ctrl+C. Run the same `uvicorn` command again in that shell to restart with the same data. Start a fresh replay by allocating a new directory.
+
+Or via Docker Compose (bound to `127.0.0.1:8000`), use a unique project to isolate its volume:
 ```bash
+EXR_COMPOSE_DIR="$(mktemp -d)"
+export COMPOSE_PROJECT_NAME="exr$(basename "$EXR_COMPOSE_DIR" | tr -cd '[:alnum:]' | tr '[:upper:]' '[:lower:]')"
 docker compose up --build
 ```
+Restart with `docker compose up` in the same shell to reuse that volume. When finished, `docker compose down --volumes` removes only that project's volume; remove the empty temporary directory with `rmdir "$EXR_COMPOSE_DIR"`.
 Open `http://127.0.0.1:8000/?case_id=case_0`, set your local capability token in the header (`cap_supervisor_local`), and click **Start Case Replay**.
 
 ## 2. V1 ($16.63) Approved, Then Stock Changes

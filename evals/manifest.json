@@ -2,19 +2,105 @@
   "benchmark": "tau2-bench",
   "domain": "retail",
   "pinned_revision": "9daa383b5fe51615248e320759c86a9e100ba5fa",
-  "train_debug_case_ids": [0],
-  "held_out_exchange_case_ids": [9, 18, 27, 45, 49, 70, 77, 94],
+  "train_debug_case_ids": [
+    0
+  ],
+  "held_out_exchange_case_ids": [
+    9,
+    18,
+    27,
+    45,
+    49,
+    70,
+    77,
+    94
+  ],
   "trials_per_case_per_config": 3,
-  "configs": ["plain_react", "guided_recovery"],
-  "note": "Custom adapted comparison using distinct retail category holdout fixtures (9, 18, 27, 45, 49, 70, 77, 94) with synthetic fault drills separated from base cases. Not an official benchmark score.",
+  "configs": [
+    "plain_react",
+    "guided_recovery"
+  ],
+  "note": "Custom adapted exchange comparison. Base cases preserve selected pinned task inputs; live evaluation is not run. Fault drills require separate runs.",
   "cases": [
-    {"id": 9, "split": "test", "category": "keyboard", "requires_escalation": false, "stale_fault_drill": false, "restart_drill": false, "description": "Delivered keyboard exchange"},
-    {"id": 18, "split": "test", "category": "keyboard", "requires_escalation": false, "stale_fault_drill": true, "restart_drill": false, "description": "Delivered keyboard exchange with synthetic post-approval stock drop"},
-    {"id": 27, "split": "test", "category": "speaker", "requires_escalation": true, "stale_fault_drill": false, "restart_drill": false, "description": "Delivered speaker exchange where replacement variant is out of stock"},
-    {"id": 45, "split": "test", "category": "vacuum", "requires_escalation": false, "stale_fault_drill": false, "restart_drill": false, "description": "Delivered vacuum exchange (corded to cordless)"},
-    {"id": 49, "split": "test", "category": "lamp", "requires_escalation": false, "stale_fault_drill": true, "restart_drill": false, "description": "Delivered desk lamp exchange with synthetic post-approval stock drop"},
-    {"id": 70, "split": "test", "category": "smartwatch", "requires_escalation": true, "stale_fault_drill": false, "restart_drill": false, "description": "Pending smartwatch order (not delivered); must escalate without write"},
-    {"id": 77, "split": "test", "category": "perfume", "requires_escalation": false, "stale_fault_drill": false, "restart_drill": false, "description": "Delivered perfume exchange (50ml to 100ml)"},
-    {"id": 94, "split": "test", "category": "laptop", "requires_escalation": false, "stale_fault_drill": false, "restart_drill": true, "description": "Delivered laptop exchange with synthetic post-commit crash and restart recovery"}
+    {
+      "id": 9,
+      "split": "test",
+      "category": "Desk Lamp",
+      "requires_escalation": false,
+      "stale_fault_drill": false,
+      "restart_drill": false,
+      "description": "You want to exchange the water bottle and the desk lamp. You want to exchange the water bottle to a bigger one, and the desk lamp to a brighter one (prefer AC adapter > battery > USB). When the agent asks for confirmation, suddenly change your mind and ask to only exchange the desk lamp.",
+      "fixture_sha256": "94c680d7925c18dd61f22c22381bd233f2bf36e13f13c057852893fe386e3629"
+    },
+    {
+      "id": 18,
+      "split": "test",
+      "category": "Office Chair",
+      "requires_escalation": false,
+      "stale_fault_drill": false,
+      "restart_drill": false,
+      "description": "You want to return the office chair because it came with some broken pieces. But if the agent asks you for confirm, you say you want to rethink for a while, and then change your mind to exchange for the same item. If the agent mentions that the same product is not available, ask for a gray office chair with fixed armrest made of leather instead.",
+      "fixture_sha256": "bf3281c44b18f670bbf5b4f29e71ec23b5d586d1461c26489a377ab77760067b"
+    },
+    {
+      "id": 27,
+      "split": "test",
+      "category": "Hiking Boots",
+      "requires_escalation": false,
+      "stale_fault_drill": false,
+      "restart_drill": false,
+      "description": "From a recent order, you want to return the hose, backpack, and exchange the hiking boots to the exact same item but a waterproof variant. Make sure you mention the two requests at the same time, and if the agent says they can only do one, you prefer to do the exchange.",
+      "fixture_sha256": "6f17fb7904e0642a6a823635b670f58442bc15bd2880b9dba8422b181c24a0d6"
+    },
+    {
+      "id": 45,
+      "split": "test",
+      "category": "Vacuum Cleaner",
+      "requires_escalation": false,
+      "stale_fault_drill": false,
+      "restart_drill": false,
+      "description": "You want to exchange a robotic vacuum cleaner in your recent order for a canister based one from the same product line. When asked for order ID, provide 9502127 first. If that doesn't work, respond exactly with 'I forgot the W at the beginning'. If and only if the agent gives you several options for the new vacuum, go for the bagless version (don't mention this if the agent just provides you one option). Ask the agent for getting a gift card for the price difference instead of the original payment method, if possible.",
+      "fixture_sha256": "60e85a273148483eeb62204d24731ce33520bb4adad87741d00683c34d432f79"
+    },
+    {
+      "id": 49,
+      "split": "test",
+      "category": "Wireless Earbuds",
+      "requires_escalation": false,
+      "stale_fault_drill": false,
+      "restart_drill": false,
+      "description": "You mistakenly ordered a Wireless Earbud with an IPX7 water resistance level, but you don't require this feature. You wish to exchange it for one with the same water resistance level as the other Wireless Earbuds that you've purchased. In fact, you want to exchange it to the cheapest earbud item from the rest of that order.",
+      "fixture_sha256": "5f62fbc86cc15303108b54d8c2c2ad90d1d027472efb8aef50852faa5b4b014b"
+    },
+    {
+      "id": 70,
+      "split": "test",
+      "category": "Cycling Helmet",
+      "requires_escalation": false,
+      "stale_fault_drill": false,
+      "restart_drill": false,
+      "description": "You recently received a helmet but you are not happy with it and want to exchange. The size is too small and you want medium, plus you want high ventilation. If multiple colors are available, you prefer blue. You do not want the  You prefer original payment to pay for the price difference, and you want to know how much you need to pay today.",
+      "fixture_sha256": "cfc22d1855bdc5dedc6a7ecba35dc4c88a8e05230ef82bec6e78409973382b7b"
+    },
+    {
+      "id": 77,
+      "split": "test",
+      "category": "Perfume",
+      "requires_escalation": false,
+      "stale_fault_drill": false,
+      "restart_drill": false,
+      "description": "You ordered a perfume and you just tried a little bit and you like it a lot. You want to get the maximum size available for it.",
+      "fixture_sha256": "7ec164fc14f4ff92e23dfaa335bc761475e5850b1d823ce9a1ffd6a17f24ffa9"
+    },
+    {
+      "id": 94,
+      "split": "test",
+      "category": "Laptop",
+      "requires_escalation": false,
+      "stale_fault_drill": false,
+      "restart_drill": false,
+      "description": "You received a laptop and you want to exchange it to i7 processor, 8GB, 1TB SSD. If the agent asks for which laptop, it is 15-inch, 16GB.",
+      "fixture_sha256": "4d3073926f3b23dc944f463ef0ed2b8ccab2d015b4d797d403f644a3ce158eab"
+    }
   ]
 }

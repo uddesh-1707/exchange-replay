@@ -1,9 +1,12 @@
-"""Bounded LangGraph exchange workflow with generalized MCP read loop and durable checkpoints."""
+"""Bounded LangGraph exchange workflow with shared MCP budget, model driver, and durable checkpoints."""
 
 from __future__ import annotations
 
+import copy
 import sqlite3
-from typing import Any, Literal, Protocol, TypedDict
+from contextlib import contextmanager
+from pathlib import Path
+from typing import Any, Callable, Literal, Protocol, TypedDict
 
 from langgraph.checkpoint.sqlite import SqliteSaver
 from langgraph.graph import END, START, StateGraph
@@ -15,24 +18,75 @@ from exchange_replay.mcp_server import ReadOnlyMCPClient
 from exchange_replay.tracing import TraceManager
 
 
+class BudgetExhaustedError(RuntimeError):
+    """Raised when the bounded MCP tool-call budget is reached."""
+
+
+def budgeted_mcp_call(
+    *,
+    mcp: ReadOnlyMCPClient,
+    case_id: str,
+    tool_name: str,
+    args: dict[str, Any],
+    steps: int,
+    max_steps: int,
+    tracer: TraceManager | None = None,
+) -> tuple[Any, int]:
+    """Enforce pre-call step budget and invoke a typed read-only MCP tool."""
+    next_steps = steps + 1
+    if next_steps > max_steps:
+        raise BudgetExhaustedError("Step budget exhausted before MCP call")
+    if tracer is not None:
+        with tracer.tracer.start_as_current_span(f"mcp.{tool_name}") as span:
+            span.set_attribute("case_id", case_id)
+            span.set_attribute("mcp.tool", tool_name)
+            result = mcp.call_tool(tool_name, args)
+            span.set_attribute("mcp.outcome", str(result["error"]) if isinstance(result, dict) and "error" in result else "ok")
+            return result, next_steps
+    return mcp.call_tool(tool_name, args), next_steps
+
+
 class ModelDriver(Protocol):
-    """Pluggable decision interface for selecting replacement items from MCP observations."""
+    """Select the next read, proposal or handoff from observed results."""
 
     name: str
 
-    def select_replacement_for_item(
-        self,
-        *,
-        item: dict[str, Any],
-        candidates: list[dict[str, Any]],
-        preferences: dict[str, Any],
-    ) -> dict[str, Any] | None: ...
+    def next_action(self, context: dict[str, Any], observations: list[dict[str, Any]]) -> dict[str, Any]: ...
 
 
 class ScriptedNoKeyDriver:
     """Deterministic no-key driver for offline replay and evaluation across product categories."""
 
     name = "scripted-no-key"
+
+    def next_action(self, context: dict[str, Any], observations: list[dict[str, Any]]) -> dict[str, Any]:
+        results = {item["name"]: item["result"] for item in observations if item["name"] != "search_catalog"}
+        if "find_customer" not in results:
+            return {"type": "tool", "name": "find_customer", "arguments": {"customer_id": context["customer_id"]}}
+        if "error" in results["find_customer"]:
+            return {"type": "handoff", "reason": "Customer not found"}
+        if "get_order" not in results:
+            return {"type": "tool", "name": "get_order", "arguments": {"customer_id": context["customer_id"], "order_id": context["order_id"]}}
+        order = results["get_order"]
+        if "error" in order or order.get("status") != "delivered":
+            return {"type": "handoff", "reason": "Order ineligible"}
+        if "get_policy_rules" not in results:
+            return {"type": "tool", "name": "get_policy_rules", "arguments": {}}
+        preferences = context.get("preferences", {})
+        requested = preferences.get("requested_item_ids")
+        items = [item for item in order["items"] if requested is None or item["item_id"] in requested]
+        if not items or (requested is not None and {item["item_id"] for item in items} != set(requested)):
+            return {"type": "handoff", "reason": "Requested items not found"}
+        catalogs = {item["arguments"]["category"]: item["result"] for item in observations if item["name"] == "search_catalog"}
+        pairs = []
+        for item in items:
+            if item["category"] not in catalogs:
+                return {"type": "tool", "name": "search_catalog", "arguments": {"category": item["category"]}}
+            chosen = self.select_replacement_for_item(item=item, candidates=catalogs[item["category"]], preferences=preferences)
+            if chosen is None:
+                return {"type": "handoff", "reason": f"No in-stock replacement for {item['title']}"}
+            pairs.append({"old_item_id": item["item_id"], "new_item_id": chosen["variant_id"]})
+        return {"type": "propose", "pairs": pairs}
 
     def select_replacement_for_item(
         self,
@@ -42,7 +96,6 @@ class ScriptedNoKeyDriver:
         preferences: dict[str, Any],
     ) -> dict[str, Any] | None:
         item_prefs = preferences.get(item["item_id"], {})
-        # Support case-0 keyboard/thermostat preferences as well as generic category preferences.
         if "kbd" in item["item_id"] or "keyboard" in item["title"].lower():
             priority = preferences.get("keyboard_backlights", item_prefs.get("backlights", ["rgb", "none", "white"]))
             req_switch = preferences.get("keyboard_switch", item_prefs.get("switch", "clicky"))
@@ -72,7 +125,6 @@ class ScriptedNoKeyDriver:
                 None,
             )
 
-        # Generic category fallback: match any requested attributes or first available different variant.
         return next(
             (
                 c
@@ -86,22 +138,88 @@ class ScriptedNoKeyDriver:
 
 
 class ConfigurableModelDriver:
-    """Placeholder for live LLM driver; refuses execution unless live usage is explicitly authorized."""
+    """Configurable model driver; invokes injected model_fn only when explicitly authorized."""
 
-    def __init__(self, model_name: str, authorized: bool = False) -> None:
+    def __init__(
+        self,
+        model_name: str,
+        *,
+        authorized: bool = False,
+        model_fn: Callable[[dict[str, Any], list[dict[str, Any]]], dict[str, Any]] | None = None,
+    ) -> None:
         self.name = model_name
         self.authorized = authorized
+        self.model_fn = model_fn
 
-    def select_replacement_for_item(
-        self,
-        *,
-        item: dict[str, Any],
-        candidates: list[dict[str, Any]],
-        preferences: dict[str, Any],
-    ) -> dict[str, Any] | None:
+    def next_action(self, context: dict[str, Any], observations: list[dict[str, Any]]) -> dict[str, Any]:
         if not self.authorized:
             raise RuntimeError(f"Live model execution ({self.name}) is NOT RUN (unauthorized)")
-        raise NotImplementedError("Live model execution requires configured provider credentials")
+        if self.model_fn is None:
+            raise RuntimeError(f"ConfigurableModelDriver ({self.name}) requires a model_fn when authorized")
+        return self.model_fn(context, observations)
+
+
+TOOL_ARGUMENTS = {
+    "find_customer": {"customer_id"},
+    "get_order": {"customer_id", "order_id"},
+    "get_policy_rules": set(),
+    "search_catalog": {"category"},
+    "get_variant_availability": {"variant_id"},
+}
+
+
+def run_read_loop(
+    *, mcp: ReadOnlyMCPClient, driver: ModelDriver, context: dict[str, Any],
+    steps: int, max_steps: int, tracer: TraceManager | None = None,
+) -> dict[str, Any]:
+    observations: list[dict[str, Any]] = []
+    while True:
+        action = driver.next_action(copy.deepcopy(context), copy.deepcopy(observations))
+        if not isinstance(action, dict):
+            return {"step_count": steps, "selected_pairs": [], "handoff_reason": "Invalid driver action"}
+        kind = action.get("type")
+        if kind == "handoff":
+            return {"step_count": steps, "selected_pairs": [], "handoff_reason": "Driver requested handoff"}
+        if kind == "tool":
+            name, args = action.get("name"), action.get("arguments")
+            if (not isinstance(name, str) or name not in TOOL_ARGUMENTS or not isinstance(args, dict) or set(args) != TOOL_ARGUMENTS[name]
+                    or any(not isinstance(value, str) for value in args.values())
+                    or ("customer_id" in args and args["customer_id"] != context["customer_id"])):
+                return {"step_count": steps, "selected_pairs": [], "handoff_reason": "Invalid read tool request"}
+            try:
+                result, steps = budgeted_mcp_call(mcp=mcp, case_id=context["case_id"], tool_name=name,
+                                                  args=args, steps=steps, max_steps=max_steps, tracer=tracer)
+            except BudgetExhaustedError:
+                return {"step_count": steps, "selected_pairs": [], "handoff_reason": "Step budget exhausted"}
+            observations.append({"name": name, "arguments": args, "result": result})
+            continue
+        if kind != "propose" or not isinstance(action.get("pairs"), list):
+            return {"step_count": steps, "selected_pairs": [], "handoff_reason": "Invalid driver action"}
+        customers = [o["result"] for o in observations if o["name"] == "find_customer"]
+        orders = [o["result"] for o in observations if o["name"] == "get_order" and o["arguments"]["order_id"] == context["order_id"]]
+        policies = [o["result"] for o in observations if o["name"] == "get_policy_rules"]
+        if not customers or not orders or not policies or customers[-1].get("customer_id") != context["customer_id"] or orders[-1].get("status") != "delivered" or "error" in policies[-1]:
+            return {"step_count": steps, "selected_pairs": [], "handoff_reason": "Required facts not observed"}
+        order = orders[-1]
+        items = {item["item_id"]: item for item in order["items"]}
+        requested = context.get("preferences", {}).get("requested_item_ids")
+        expected_ids = set(items) if requested is None else set(requested)
+        selected = action["pairs"]
+        if (not expected_ids or not expected_ids <= items.keys() or len(selected) != len(expected_ids)
+                or any(not isinstance(pair, dict) or set(pair) != {"old_item_id", "new_item_id"}
+                       or any(not isinstance(value, str) for value in pair.values()) for pair in selected)
+                or {pair["old_item_id"] for pair in selected} != expected_ids):
+            return {"step_count": steps, "selected_pairs": [], "handoff_reason": "Proposal does not match requested items"}
+        catalogs = {o["arguments"]["category"]: o["result"] for o in observations if o["name"] == "search_catalog"}
+        pairs = []
+        for pair in selected:
+            item = items[pair["old_item_id"]]
+            candidates = catalogs.get(item["category"], [])
+            chosen = next((c for c in candidates if c["variant_id"] == pair["new_item_id"] and c["available"] and c["variant_id"] != item["variant_id"]), None)
+            if chosen is None:
+                return {"step_count": steps, "selected_pairs": [], "handoff_reason": "Replacement was not observed in stock"}
+            pairs.append(ItemPair(item["item_id"], chosen["variant_id"], item["title"], chosen["title"], item["price_cents"], chosen["price_cents"]).to_dict())
+        return {"step_count": steps, "selected_pairs": pairs, "order_snapshot": order}
 
 
 class ExchangeGraphState(TypedDict, total=False):
@@ -153,17 +271,6 @@ class ExchangeWorkflowRunner:
             self._conn.close()
             self._conn = None
 
-    def _traced_mcp_call(self, case_id: str, tool_name: str, args: dict[str, Any]) -> Any:
-        with self.tracer.tracer.start_as_current_span(f"mcp.{tool_name}") as span:
-            span.set_attribute("case_id", case_id)
-            span.set_attribute("mcp.tool", tool_name)
-            result = self.mcp.call_tool(tool_name, args)
-            if isinstance(result, dict) and "error" in result:
-                span.set_attribute("mcp.outcome", str(result["error"]))
-            else:
-                span.set_attribute("mcp.outcome", "ok")
-            return result
-
     def _build_graph(self) -> Any:
         builder = StateGraph(ExchangeGraphState)
         builder.add_node("gather_facts", self._gather_facts)
@@ -176,19 +283,12 @@ class ExchangeWorkflowRunner:
         builder.add_conditional_edges(
             "gather_facts",
             self._route_after_gather,
-            {
-                "prepare_proposal": "prepare_proposal",
-                "manual_handoff": "manual_handoff",
-            },
+            {"prepare_proposal": "prepare_proposal", "manual_handoff": "manual_handoff"},
         )
         builder.add_conditional_edges(
             "prepare_proposal",
             self._route_after_prepare,
-            {
-                "await_approvals": "await_approvals",
-                "gather_facts": "gather_facts",
-                "manual_handoff": "manual_handoff",
-            },
+            {"await_approvals": "await_approvals", "gather_facts": "gather_facts", "manual_handoff": "manual_handoff"},
         )
         builder.add_conditional_edges(
             "await_approvals",
@@ -203,118 +303,34 @@ class ExchangeWorkflowRunner:
         builder.add_conditional_edges(
             "commit_exchange",
             self._route_after_commit,
-            {
-                "done": END,
-                "gather_facts": "gather_facts",
-                "manual_handoff": "manual_handoff",
-            },
+            {"done": END, "gather_facts": "gather_facts", "manual_handoff": "manual_handoff"},
         )
         builder.add_edge("manual_handoff", END)
         return builder.compile(checkpointer=self.checkpointer)
 
     def _gather_facts(self, state: ExchangeGraphState) -> dict[str, Any]:
-        case_id = state["case_id"]
-        steps = state.get("step_count", 0)
-        max_steps = state.get("max_steps", 12)
-
-        def next_step() -> int:
-            nonlocal steps
-            steps += 1
-            return steps
-
+        context = {
+            "case_id": state["case_id"], "customer_id": state["customer_id"],
+            "order_id": state["order_id"], "preferences": state.get("preferences", {}),
+        }
         with self.tracer.tracer.start_as_current_span("agent.gather_facts") as span:
-            span.set_attribute("case_id", case_id)
+            span.set_attribute("case_id", state["case_id"])
             span.set_attribute("driver", self.driver.name)
-
-            if next_step() > max_steps:
-                span.set_attribute("guard.outcome", "budget_exhausted")
-                return {"step_count": steps, "handoff_reason": "Step budget exhausted", "selected_pairs": []}
-
-            customer = self._traced_mcp_call(case_id, "find_customer", {"customer_id": state["customer_id"]})
-            if "error" in customer:
-                return {"step_count": steps, "handoff_reason": "Customer not found", "selected_pairs": []}
-
-            if next_step() > max_steps:
-                return {"step_count": steps, "handoff_reason": "Step budget exhausted", "selected_pairs": []}
-
-            order = self._traced_mcp_call(
-                case_id, "get_order", {"order_id": state["order_id"], "customer_id": state["customer_id"]}
-            )
-            if "error" in order or order.get("status") != "delivered":
-                return {
-                    "step_count": steps,
-                    "handoff_reason": f"Order ineligible: {order.get('status', order.get('error'))}",
-                    "selected_pairs": [],
-                }
-
-            if next_step() > max_steps:
-                return {"step_count": steps, "handoff_reason": "Step budget exhausted", "selected_pairs": []}
-            policy = self._traced_mcp_call(case_id, "get_policy_rules", {})
-            span.set_attribute("policy.version", policy["policy_version"])
-
-            # Look up only the catalog categories present in this order.
-            catalog_by_cat: dict[str, list[dict[str, Any]]] = {}
-            pairs: list[dict[str, Any]] = []
-            for item in order["items"]:
-                if next_step() > max_steps:
-                    return {"step_count": steps, "handoff_reason": "Step budget exhausted", "selected_pairs": []}
-                # Infer category from item variant lookup via read-only MCP.
-                cat = self._infer_category(item)
-                if cat not in catalog_by_cat:
-                    catalog_by_cat[cat] = self._traced_mcp_call(case_id, "search_catalog", {"category": cat})
-                chosen = self.driver.select_replacement_for_item(
-                    item=item,
-                    candidates=catalog_by_cat[cat],
-                    preferences=state.get("preferences", {}),
+            result = run_read_loop(mcp=self.mcp, driver=self.driver, context=context,
+                                   steps=state.get("step_count", 0), max_steps=state.get("max_steps", 12),
+                                   tracer=self.tracer)
+            span.set_attribute("step_count", result["step_count"])
+            if result["selected_pairs"]:
+                result["proposal_reason"] = (
+                    f"Re-proposed after block ({state['last_blocked_reason']})"
+                    if state.get("last_blocked_reason") else f"Prepared exchange for {len(result['selected_pairs'])} item(s)"
                 )
-                if chosen is None:
-                    span.set_attribute("guard.outcome", "no_available_variant")
-                    return {
-                        "step_count": steps,
-                        "order_snapshot": order,
-                        "selected_pairs": [],
-                        "handoff_reason": f"No in-stock replacement variant for {item['title']}",
-                    }
-                pairs.append(
-                    ItemPair(
-                        old_item_id=item["item_id"],
-                        new_item_id=chosen["variant_id"],
-                        old_title=item["title"],
-                        new_title=chosen["title"],
-                        old_price_cents=item["price_cents"],
-                        new_price_cents=chosen["price_cents"],
-                    ).to_dict()
-                )
-
-            span.set_attribute("step_count", steps)
-            reason = (
-                f"Prepared exchange for {len(pairs)} item(s)"
-                if not state.get("last_blocked_reason")
-                else f"Re-proposed after block ({state['last_blocked_reason']})"
-            )
-            return {
-                "step_count": steps,
-                "order_snapshot": order,
-                "selected_pairs": pairs,
-                "proposal_reason": reason,
-                "proposal_drift_error": False,
-            }
-
-    def _infer_category(self, item: dict[str, Any]) -> str:
-        conn = self.store._connect()
-        try:
-            row = conn.execute(
-                "SELECT category FROM catalog_variants WHERE variant_id = ?", (item["variant_id"],)
-            ).fetchone()
-            return str(row["category"]) if row else "general"
-        finally:
-            conn.close()
+                result["proposal_drift_error"] = False
+            return result
 
     @staticmethod
     def _route_after_gather(state: ExchangeGraphState) -> Literal["prepare_proposal", "manual_handoff"]:
-        if state.get("selected_pairs"):
-            return "prepare_proposal"
-        return "manual_handoff"
+        return "prepare_proposal" if state.get("selected_pairs") else "manual_handoff"
 
     def _prepare_proposal(self, state: ExchangeGraphState) -> dict[str, Any]:
         case_id = state["case_id"]
@@ -326,6 +342,7 @@ class ExchangeWorkflowRunner:
                     case_id=case_id,
                     item_pairs=pairs,
                     reason=state.get("proposal_reason", "Exchange proposal"),
+                    expected_active_proposal_id=state.get("active_proposal_id"),
                 )
             except DomainGuardError as exc:
                 span.set_attribute("guard.outcome", exc.code)
@@ -409,21 +426,14 @@ class ExchangeWorkflowRunner:
             span.set_attribute("commit.idempotent_replay", res.idempotent_replay)
             if not res.committed:
                 span.set_attribute("commit.blocked_reason", res.blocked_reason or "blocked")
-                return {
-                    "last_blocked_reason": res.blocked_reason,
-                    "outcome": "blocked",
-                }
+                return {"last_blocked_reason": res.blocked_reason, "outcome": "blocked"}
 
             assert res.receipt is not None
             span.set_attribute("receipt_id", res.receipt.receipt_id)
             if state.get("simulate_post_commit_crash"):
                 raise RuntimeError("Simulated crash after DB commit before checkpoint completion")
 
-            return {
-                "outcome": "committed",
-                "receipt_id": res.receipt.receipt_id,
-                "last_blocked_reason": None,
-            }
+            return {"outcome": "committed", "receipt_id": res.receipt.receipt_id, "last_blocked_reason": None}
 
     @staticmethod
     def _route_after_commit(state: ExchangeGraphState) -> Literal["done", "gather_facts", "manual_handoff"]:
@@ -439,8 +449,22 @@ class ExchangeWorkflowRunner:
         with self.tracer.tracer.start_as_current_span("agent.manual_handoff") as span:
             span.set_attribute("case_id", case_id)
             span.set_attribute("handoff_reason", reason)
-            self.store.transition_to_handoff(case_id=case_id, reason=reason)
-            return {"outcome": "manual_handoff", "handoff_reason": reason}
+            changed = self.store.transition_to_handoff(
+                case_id=case_id, reason=reason, expected_active_proposal_id=state.get("active_proposal_id")
+            )
+            return {"outcome": "manual_handoff" if changed else "state_changed", "handoff_reason": reason}
+
+    @contextmanager
+    def _lifecycle_lock(self):
+        # A separate SQLite lock file serializes checkpoint writers without locking the order database.
+        path = str(Path(self.store.db_path).resolve()) + ".lifecycle-lock"
+        conn = sqlite3.connect(path, timeout=30, isolation_level=None)
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            yield
+            conn.commit()
+        finally:
+            conn.close()
 
     def start_case(
         self,
@@ -451,8 +475,13 @@ class ExchangeWorkflowRunner:
         preferences: dict[str, Any] | None = None,
         max_steps: int = 12,
     ) -> dict[str, Any]:
-        """Atomically start a case or reconcile/return durable state if already active/terminal."""
         self.store._require_writable()
+        with self._lifecycle_lock():
+            return self._start_case_locked(case_id=case_id, customer_id=customer_id, order_id=order_id,
+                                           preferences=preferences, max_steps=max_steps)
+
+    def _start_case_locked(self, *, case_id: str, customer_id: str, order_id: str,
+                           preferences: dict[str, Any] | None, max_steps: int) -> dict[str, Any]:
         claim = self.store.claim_case_start(case_id=case_id)
         if claim["action"] == "completed":
             self._reconcile_terminal_checkpoint(case_id)
@@ -480,7 +509,6 @@ class ExchangeWorkflowRunner:
         return self.graph.invoke(initial, config=config)
 
     def _reconcile_terminal_checkpoint(self, case_id: str) -> None:
-        """Advance any pending LangGraph checkpoint to END when SQLite is already terminal."""
         config = {"configurable": {"thread_id": case_id}}
         snapshot = self.graph.get_state(config)
         if snapshot.next:
@@ -495,6 +523,10 @@ class ExchangeWorkflowRunner:
     ) -> dict[str, Any]:
         """Reconcile with durable store state and resume the paused workflow to completion."""
         self.store._require_writable()
+        with self._lifecycle_lock():
+            return self._resume_case_locked(case_id=case_id, simulate_post_commit_crash=simulate_post_commit_crash)
+
+    def _resume_case_locked(self, *, case_id: str, simulate_post_commit_crash: bool) -> dict[str, Any]:
         bundle = self.store.get_case_bundle(case_id)
         status = bundle["case"]["status"]
         if status == CaseStatus.COMPLETED and bundle["receipt"]:

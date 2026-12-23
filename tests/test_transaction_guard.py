@@ -187,7 +187,7 @@ def test_stock_change_after_approval_blocks_v1_and_requires_fresh_v2(store: Exch
         for e in bundle["audit_events"]
     )
 
-    v2 = store.create_proposal(case_id=CASE0_ID, item_pairs=_v2_pairs(), reason="V2 white-backlight")
+    v2 = store.create_proposal(case_id=CASE0_ID, item_pairs=_v2_pairs(), reason="V2 white-backlight", expected_active_proposal_id=v1["proposal_id"])
     assert v2["version"] == 2
     assert v2["refund_cents"] == 4088
     assert store.get_case_bundle(CASE0_ID)["case"]["status"] == CaseStatus.NEEDS_NEW_CONFIRMATION
@@ -336,7 +336,7 @@ def test_cross_case_rejection_expiry_persisted_and_terminal_preserved(store: Exc
     assert b_exp["case"]["status"] == CaseStatus.NEEDS_NEW_CONFIRMATION
     assert any(e["event_type"] == "proposal_expired" for e in b_exp["audit_events"])
 
-    v2 = store.create_proposal(case_id=CASE0_ID, item_pairs=_v2_pairs(), reason="V2", now=t0)
+    v2 = store.create_proposal(case_id=CASE0_ID, item_pairs=_v2_pairs(), reason="V2", now=t0, expected_active_proposal_id=v1["proposal_id"])
     store.record_decision(
         case_id=CASE0_ID,
         proposal_id=v2["proposal_id"],

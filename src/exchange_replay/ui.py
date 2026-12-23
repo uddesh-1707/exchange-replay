@@ -19,6 +19,7 @@ def render_queue_page(
     selected: dict[str, Any] | None = None,
     *,
     session_role: str | None = None,
+    session_customer_id: str | None = None,
     read_only: bool = False,
 ) -> str:
     """Render the supervisor operator queue without embedding any capability tokens in HTML."""
@@ -63,17 +64,21 @@ def render_queue_page(
             (p for p in proposals if p["proposal_id"] == case.get("active_proposal_id")),
             None,
         )
-        can_start = not read_only and case["status"] == "open" and not proposals
+        can_start = not read_only and session_role in ("supervisor", "agent") and case["status"] == "open" and not proposals
         can_resume = (
             not read_only
+            and session_role == "supervisor"
             and active_prop is not None
             and active_prop["status"] in ("approved", "blocked", "expired")
         )
-        can_fault = not read_only and case["status"] not in ("completed", "manual_handoff")
+        can_fault = not read_only and session_role == "demo_fault" and case["status"] not in ("completed", "manual_handoff")
 
         def render_proposal_card(prop: dict[str, Any]) -> str:
-            can_customer_act = not read_only and prop["status"] == "awaiting_customer"
-            can_supervisor_act = not read_only and prop["status"] == "awaiting_supervisor"
+            is_active = active_prop is not None and prop["proposal_id"] == active_prop["proposal_id"]
+            can_customer_act = (not read_only and is_active and session_role == "customer"
+                                and session_customer_id == case["customer_id"]
+                                and prop["status"] == "awaiting_customer")
+            can_supervisor_act = not read_only and is_active and session_role == "supervisor" and prop["status"] == "awaiting_supervisor"
             cust_disabled = "" if can_customer_act else "disabled"
             sup_disabled = "" if can_supervisor_act else "disabled"
             pairs_rows = "".join(

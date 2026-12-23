@@ -39,7 +39,8 @@ pip install -e ".[dev]"
 pytest -v
 
 # Disposable fresh replay (allocates a unique temp directory each run)
-EXCHANGE_REPLAY_DATA_DIR="$(mktemp -d)" uvicorn exchange_replay.api:app --host 127.0.0.1 --port 8000
+export EXCHANGE_REPLAY_DATA_DIR="$(mktemp -d)"
+uvicorn exchange_replay.api:app --host 127.0.0.1 --port 8000
 ```
 
 To restart against **persistent** data instead of a fresh replay, reuse the same `EXCHANGE_REPLAY_DATA_DIR` path. Open `http://127.0.0.1:8000/?case_id=case_0` and authenticate in the header with a local capability token (`cap_supervisor_local`, `cap_customer_local`, or `cap_demo_fault_local` by default in local sandbox mode).

@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from fastapi import Cookie, FastAPI, Form, Header, HTTPException, Query
+from fastapi import Cookie, FastAPI, Form, Header, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from pydantic import BaseModel
 
@@ -103,6 +103,14 @@ def create_app(
     app.state.tracer = tracer
     app.state.faults = faults
 
+    @app.middleware("http")
+    async def guard_browser_forms(request: Request, call_next: Any) -> Any:
+        if request.method == "POST" and request.url.path.startswith("/ui/"):
+            expected = f"{request.url.scheme}://{request.url.netloc}"
+            if request.headers.get("origin") != expected:
+                return JSONResponse(status_code=403, content={"detail": "Same-origin form submission required"})
+        return await call_next(request)
+
     def _require_principal(
         token: str | None,
         allowed_roles: set[Role] | None = None,
@@ -158,6 +166,7 @@ def create_app(
             cases,
             selected,
             session_role=str(principal.role) if principal else None,
+            session_customer_id=principal.allowed_customer_id if principal else None,
             read_only=store.read_only,
         )
 

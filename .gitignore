@@ -7,6 +7,8 @@ venv/
 *.db
 *.db-wal
 *.db-shm
+*.lifecycle-lock
+*.lifecycle-lock-journal
 *.sqlite
 *.sqlite3
 .env

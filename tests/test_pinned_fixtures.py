@@ -1,0 +1,43 @@
+"""Pinned retail case inputs for the approved custom comparison."""
+
+from pathlib import Path
+
+from evals.fixtures import fixture_sha256, load_pinned_cases, seed_holdout_case
+from evals.runner import load_manifest
+from exchange_replay.domain.db import ExchangeStore
+from exchange_replay.mcp_server import ReadOnlyCatalogAdapter
+
+
+def test_pinned_cases_seed_observed_retail_inputs(tmp_path: Path) -> None:
+    """SCR-45: selected holdouts preserve the pinned order and exchange inputs."""
+    data = load_pinned_cases()
+    manifest = load_manifest()
+    assert data["revision"] == "9daa383b5fe51615248e320759c86a9e100ba5fa"
+    expected = {
+        9: ("#W6390527", "8384507844", "7624783998"),
+        18: ("#W2890441", "8069050545", "1071497737"),
+        27: ("#W7181492", "8118291112", "8277474082"),
+        45: ("#W9502127", "6259501109", "7958300294"),
+        49: ("#W3470184", "2757705742", "1646531091"),
+        70: ("#W3947049", "3358616356", "9013366374"),
+        77: ("#W1671835", "5081446110", "3399869890"),
+        94: ("#W2905754", "3478699712", "9844888101"),
+    }
+    for case in manifest["cases"]:
+        cid = case["id"]
+        order_id, old_id, new_id = expected[cid]
+        assert fixture_sha256(cid) == case["fixture_sha256"]
+        store = ExchangeStore(tmp_path / f"case-{cid}.db")
+        spec = seed_holdout_case(store, cid)
+        order = ReadOnlyCatalogAdapter(store).get_order(order_id, spec["customer_id"])
+        assert order["status"] == "delivered"
+        assert old_id in {item["item_id"] for item in order["items"]}
+        assert spec["preferences"]["requested_item_ids"] == [old_id]
+        assert spec["expected_exchange"]["new_item_ids"] == [new_id]
+        assert ReadOnlyCatalogAdapter(store).get_variant_availability(new_id)["available"]
+        if cid == 49:
+            other = ReadOnlyCatalogAdapter(store).get_order("#W4316152", spec["customer_id"])
+            assert [item["variant_id"] for item in other["items"]].count("7292993796") == 2
+    assert data["cases"]["9"]["instructions"]["reason_for_call"].startswith("You want to exchange the water bottle and the desk lamp.")
+    assert data["cases"]["70"]["communicate_info"] == ["22.55"]
+    assert data["cases"]["94"]["instructions"]["reason_for_call"].startswith("You received a laptop and you want to exchange it to i7 processor, 8GB")
