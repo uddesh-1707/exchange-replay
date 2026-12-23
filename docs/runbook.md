@@ -23,6 +23,8 @@ In read-only mode:
 
 - View persisted audit events (`proposal_created`, `customer_confirmed`, `supervisor_approved`, `blocked`, `committed`) in the case detail view.
 - Export redacted OpenTelemetry traces via `GET /api/cases/{case_id}/trace` (persisted in SQLite across restarts; allowlisted attributes only; payment references masked; email/ZIP/secrets redacted).
+- The case detail view shows a **Trace Timeline**: one bar per span with its duration, grouped as reasoning steps (`model.call`), tool calls (`mcp.*`), guard checks (`agent.prepare_proposal`, `server.commit_exchange`) and approvals (`api.*`). The slowest step with no child is tagged `slowest step`; steps that errored, were refused by a guard, returned a tool error or were blocked at commit are tagged in words and red. It reads the same redacted SQLite spans, so it works without Phoenix.
+- Optional Phoenix: set `EXCHANGE_REPLAY_OTLP_ENDPOINT=http://127.0.0.1:6006/v1/traces` and start Phoenix with `docker compose --profile tracing up phoenix` (UI at `http://127.0.0.1:6006`, loopback only). Only the allowlisted, scrubbed attributes are forwarded, with no events; an unreachable Phoenix is ignored and SQLite keeps every span. Inside compose, set the variable to `http://phoenix:6006/v1/traces`.
 
 ## What to Measure in a Pilot
 

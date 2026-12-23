@@ -8,6 +8,8 @@ Try the scripted no-key replay in a browser: **[exchange-replay.onrender.com](ht
 
 The hosted demo runs the scripted replay of pinned case `0` only; no live model runs and no model key is online. Pick **Customer**, **Supervisor** or **Demo fault** in the header, and press **Reset demo** to return your own sandbox to the start. It runs on a free plan that sleeps when idle, so the first visit can take about a minute. See [Public demo hosting](docs/runbook.md#public-demo-hosting) for how it is deployed and limited.
 
+**Trace debugging:** the supervisor queue shows a per-case [trace timeline](docs/runbook.md#audit--trace-inspection) readable without any trace viewer, and spans can also go to a local Phoenix (`docker compose --profile tracing up phoenix`). The debugging write-up is pending live training-case runs (see `docs/debugging.md` once written).
+
 ## The Failure It Solves
 
 In multi-step support workflows, inventory or prices can change *after* a customer and supervisor approve an exchange but *before* the order mutation commits.
@@ -58,7 +60,7 @@ To restart against **persistent** data instead of a fresh replay, reuse the same
 - `src/exchange_replay/agent/` — Bounded LangGraph workflow with `SqliteSaver` checkpoints (`graph.py`) and plain ReAct baseline (`baseline.py`).
 - `src/exchange_replay/agent/live.py` — Optional live tool-calling model driver, redacted replay recorder and no-key replay driver (default driver stays scripted; see `docs/design.md`).
 - `src/exchange_replay/api.py` & `ui.py` — FastAPI endpoints with distinct local capability tokens (`X-Capability-Token` / `HttpOnly` cookie), server-side read-only rollback (`EXCHANGE_REPLAY_READ_ONLY=1`), and HTML supervisor queue.
-- `src/exchange_replay/tracing.py` — SQLite-persisted allowlisted OpenTelemetry span exporter.
+- `src/exchange_replay/tracing.py` — SQLite-persisted allowlisted OpenTelemetry span exporter, plus optional redacted OTLP forwarding to Phoenix. `timeline.py` builds the queue's trace timeline.
 - `tests/` — Deterministic write-guard gate, end-to-end no-key replay, HTTP capability boundary, and eval harness tests.
 - `evals/` — Pinned 8-case × 3-trial manifest (`manifest.json`), holdout fixtures (`fixtures.py`), comparison runner (`runner.py`), and report (`report.md`, live model runs marked `NOT RUN` until a key and spend are authorized).
 - `docs/` — [Design & Invariants](docs/design.md), [Supervisor Runbook](docs/runbook.md), and [Reviewer Walkthrough](docs/walkthrough.md).

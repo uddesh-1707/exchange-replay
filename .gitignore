@@ -18,3 +18,6 @@ raw_traces/
 dist/
 build/
 *.egg-info/
+replays/
+*.replay.json
+phoenix_data/
