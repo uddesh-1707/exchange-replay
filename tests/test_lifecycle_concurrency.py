@@ -2,7 +2,10 @@
 
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+import sqlite3
 from threading import Barrier, Event
+
+import pytest
 
 from exchange_replay.agent.graph import ExchangeWorkflowRunner, ScriptedNoKeyDriver
 from exchange_replay.domain.db import ExchangeStore
@@ -58,6 +61,12 @@ def test_overlapping_workflow_starts_keep_resumable_checkpoint(tmp_path: Path) -
     runners = [ExchangeWorkflowRunner(ExchangeStore(db), str(ckpt), driver=CoordinatedDriver()),
                ExchangeWorkflowRunner(ExchangeStore(db), str(ckpt))]
     try:
+        lock_path = str(db.resolve()) + ".lifecycle-lock"
+        with runners[0]._lifecycle_lock():
+            with sqlite3.connect(lock_path, timeout=0, isolation_level=None) as contender:
+                with pytest.raises(sqlite3.OperationalError, match="locked"):
+                    contender.execute("BEGIN IMMEDIATE")
+
         def first_start():
             return runners[0].start_case(case_id=CASE0_ID, customer_id=CASE0_CUSTOMER_ID, order_id=CASE0_ORDER_ID)
 
