@@ -21,6 +21,12 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+live = [
+    "langchain>=1.0.0",
+    "langchain-anthropic>=1.0.0",
+    "langchain-openai>=1.0.0",
+    "langchain-google-genai>=3.0.0",
+]
 dev = [
     "pytest>=8.0.0",
 ]

@@ -248,6 +248,9 @@ class ExchangeWorkflowRunner:
         self.checkpoint_db_path = checkpoint_db_path
         self.tracer = tracer or TraceManager(store=store)
         self.driver: ModelDriver = driver or ScriptedNoKeyDriver()
+        attach = getattr(self.driver, "attach_tracer", None)
+        if attach is not None:
+            attach(self.tracer)
         self._conn: sqlite3.Connection | None = None
         self.checkpointer: SqliteSaver | None = None
         self.graph: Any = None

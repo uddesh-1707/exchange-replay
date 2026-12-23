@@ -28,6 +28,11 @@ _ALLOWED_ATTRS = {
     "driver",
     "handoff_reason",
     "decision",
+    "model.step",
+    "model.action_type",
+    "model.latency_ms",
+    "model.input_tokens",
+    "model.output_tokens",
 }
 _CARD_RE = re.compile(r"\b(\d{4})[- ]?(\d{4})[- ]?(\d{4})[- ]?(\d{4})\b")
 _EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")

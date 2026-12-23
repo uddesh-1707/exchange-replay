@@ -13,6 +13,7 @@ from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from pydantic import BaseModel
 
 from exchange_replay.agent.graph import ExchangeWorkflowRunner, ModelDriver
+from exchange_replay.agent.live import driver_from_env
 from exchange_replay.domain.db import ExchangeStore
 from exchange_replay.domain.faults import DemoFaultAdapter
 from exchange_replay.domain.models import DecisionKind, DomainGuardError, Role
@@ -103,7 +104,7 @@ def create_app(
         store=store,
         checkpoint_db_path=str(resolved_ckpt),
         tracer=tracer,
-        driver=driver,
+        driver=driver or driver_from_env(data_dir=data_dir),
     )
     faults = DemoFaultAdapter(store)
 
