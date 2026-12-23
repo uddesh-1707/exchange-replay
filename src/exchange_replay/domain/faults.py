@@ -21,6 +21,7 @@ class DemoFaultAdapter:
         case_id: str | None = None,
     ) -> dict[str, object]:
         """Toggle a catalog variant's availability to simulate post-approval stock change."""
+        self.store._require_writable()
         if actor_role != Role.DEMO_FAULT:
             raise DomainGuardError(
                 "forbidden_fault_role",

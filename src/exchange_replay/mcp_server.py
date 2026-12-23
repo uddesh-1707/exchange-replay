@@ -1,7 +1,9 @@
-"""Read-only MCP server exposing customer, order, catalog, stock, and policy lookups."""
+"""Read-only MCP server and typed in-process MCP tool client."""
 
 from __future__ import annotations
 
+import asyncio
+import concurrent.futures
 import json
 from typing import Any
 
@@ -130,3 +132,34 @@ def build_read_only_mcp_server(store: ExchangeStore) -> MCPServer:
         return adapter.get_policy_rules()
 
     return mcp
+
+
+class ReadOnlyMCPClient:
+    """Typed runtime client that invokes tools through the read-only MCPServer."""
+
+    def __init__(self, store: ExchangeStore) -> None:
+        self.server = build_read_only_mcp_server(store)
+
+    def _run_coro(self, coro: Any) -> Any:
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            return asyncio.run(coro)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+            return pool.submit(asyncio.run, coro).result()
+
+    def list_tool_names(self) -> set[str]:
+        return set(self.server._tool_manager._tools.keys())
+
+    def call_tool(self, name: str, arguments: dict[str, Any]) -> Any:
+        if name not in self.list_tool_names():
+            raise ValueError(f"Tool {name} is not registered on the read-only MCP server")
+        raw = self._run_coro(self.server.call_tool(name, arguments))
+        if hasattr(raw, "structuredContent") and isinstance(raw.structuredContent, dict) and "result" in raw.structuredContent:
+            return raw.structuredContent["result"]
+        if hasattr(raw, "content"):
+            items = [json.loads(c.text) for c in raw.content if hasattr(c, "text")]
+            if name == "search_catalog":
+                return items
+            return items[0] if len(items) == 1 else items
+        return raw

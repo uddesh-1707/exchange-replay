@@ -17,6 +17,7 @@ from exchange_replay.domain.models import (
     DomainGuardError,
     ItemPair,
     ProposalStatus,
+    ReadOnlyModeError,
     Receipt,
     Role,
     compute_terms_hash,
@@ -131,6 +132,18 @@ CREATE TABLE IF NOT EXISTS audit_events (
     details_json TEXT NOT NULL,
     created_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS trace_spans (
+    span_id TEXT PRIMARY KEY,
+    case_id TEXT NOT NULL,
+    trace_id TEXT NOT NULL,
+    parent_span_id TEXT,
+    name TEXT NOT NULL,
+    duration_ms REAL NOT NULL,
+    attributes_json TEXT NOT NULL,
+    status TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
 """
 
 
@@ -143,11 +156,16 @@ def iso_now(now: datetime | None = None) -> str:
 
 
 class ExchangeStore:
-    """Authoritative SQLite store for orders, proposals, approvals, receipts, and audits."""
+    """Authoritative SQLite store for orders, proposals, approvals, receipts, audits, and traces."""
 
-    def __init__(self, db_path: str | Path) -> None:
+    def __init__(self, db_path: str | Path, read_only: bool = False) -> None:
         self.db_path = str(db_path)
+        self.read_only = read_only
         self._init_schema()
+
+    def _require_writable(self) -> None:
+        if self.read_only:
+            raise ReadOnlyModeError()
 
     def _connect(self) -> sqlite3.Connection:
         conn = sqlite3.connect(self.db_path, timeout=10.0, isolation_level=None)
@@ -214,14 +232,21 @@ class ExchangeStore:
         ttl_seconds: int = DEFAULT_PROPOSAL_TTL_SECONDS,
         now: datetime | None = None,
     ) -> dict[str, Any]:
-        """Create an immutable, versioned, expiring exchange proposal."""
-        current_time = now or utc_now()
+        """Create an immutable, versioned, expiring exchange proposal using authoritative catalog/order rows."""
+        self._require_writable()
         with self._tx(immediate=True) as conn:
+            current_time = now or utc_now()
             case_row = conn.execute(
                 "SELECT * FROM cases WHERE case_id = ?", (case_id,)
             ).fetchone()
             if case_row is None:
                 raise DomainGuardError("case_not_found", f"Case {case_id} not found", 404)
+            if case_row["status"] in (CaseStatus.COMPLETED, CaseStatus.MANUAL_HANDOFF):
+                raise DomainGuardError(
+                    "case_terminal",
+                    f"Case {case_id} is terminal ({case_row['status']}) and cannot accept new proposals",
+                    409,
+                )
 
             order_row = conn.execute(
                 "SELECT * FROM orders WHERE order_id = ?", (case_row["order_id"],)
@@ -243,16 +268,27 @@ class ExchangeStore:
             if not item_pairs:
                 raise DomainGuardError("empty_items", "At least one item pair is required", 400)
 
+            seen_old_items: set[str] = set()
+            authoritative_pairs: list[ItemPair] = []
             old_total = 0
             new_total = 0
             for pair in item_pairs:
+                if pair.old_item_id in seen_old_items:
+                    raise DomainGuardError(
+                        "duplicate_order_item",
+                        f"Duplicate original item {pair.old_item_id} in proposal",
+                        400,
+                    )
+                seen_old_items.add(pair.old_item_id)
+
                 if pair.old_item_id not in order_items:
                     raise DomainGuardError(
                         "item_not_in_order",
                         f"Item {pair.old_item_id} is not part of order {order_row['order_id']}",
                         400,
                     )
-                if order_items[pair.old_item_id]["price_cents"] != pair.old_price_cents:
+                orig_item = order_items[pair.old_item_id]
+                if int(orig_item["price_cents"]) != pair.old_price_cents:
                     raise DomainGuardError(
                         "price_mismatch",
                         f"Old item {pair.old_item_id} price mismatch",
@@ -270,13 +306,23 @@ class ExchangeStore:
                         "variant_unavailable",
                         f"Variant {pair.new_item_id} ({variant['title']}) is out of stock",
                     )
-                if variant["price_cents"] != pair.new_price_cents:
+                if int(variant["price_cents"]) != pair.new_price_cents:
                     raise DomainGuardError(
                         "price_mismatch",
                         f"Variant {pair.new_item_id} price mismatch",
                     )
-                old_total += pair.old_price_cents
-                new_total += pair.new_price_cents
+                authoritative_pairs.append(
+                    ItemPair(
+                        old_item_id=orig_item["item_id"],
+                        new_item_id=variant["variant_id"],
+                        old_title=orig_item["title"],
+                        new_title=variant["title"],
+                        old_price_cents=int(orig_item["price_cents"]),
+                        new_price_cents=int(variant["price_cents"]),
+                    )
+                )
+                old_total += int(orig_item["price_cents"])
+                new_total += int(variant["price_cents"])
 
             refund_cents = old_total - new_total
             max_ver = conn.execute(
@@ -285,7 +331,6 @@ class ExchangeStore:
             ).fetchone()["max_v"]
             next_version = int(max_ver) + 1
 
-            # Supersede any prior open proposals for this case.
             conn.execute(
                 """
                 UPDATE proposals
@@ -307,7 +352,7 @@ class ExchangeStore:
                 order_id=order_row["order_id"],
                 customer_id=case_row["customer_id"],
                 expected_order_version=int(order_row["version"]),
-                item_pairs=item_pairs,
+                item_pairs=authoritative_pairs,
                 refund_cents=refund_cents,
                 payment_method_id=order_row["payment_method_id"],
                 policy_version=POLICY_VERSION,
@@ -330,7 +375,7 @@ class ExchangeStore:
                     order_row["order_id"],
                     case_row["customer_id"],
                     int(order_row["version"]),
-                    json.dumps([p.to_dict() for p in item_pairs]),
+                    json.dumps([p.to_dict() for p in authoritative_pairs]),
                     refund_cents,
                     order_row["payment_method_id"],
                     order_row["payment_masked"],
@@ -342,9 +387,14 @@ class ExchangeStore:
                     iso_now(expires_at),
                 ),
             )
+            next_case_status = (
+                CaseStatus.NEEDS_NEW_CONFIRMATION
+                if case_row["status"] == CaseStatus.NEEDS_NEW_CONFIRMATION
+                else CaseStatus.AWAITING_REVIEW
+            )
             conn.execute(
                 "UPDATE cases SET active_proposal_id = ?, status = ?, updated_at = ? WHERE case_id = ?",
-                (proposal_id, CaseStatus.AWAITING_REVIEW, iso_now(current_time), case_id),
+                (proposal_id, next_case_status, iso_now(current_time), case_id),
             )
             self._audit(
                 conn,
@@ -375,8 +425,7 @@ class ExchangeStore:
         now: datetime | None = None,
     ) -> dict[str, Any]:
         """Record a role-checked customer or supervisor decision for an immutable proposal version."""
-        current_time = now or utc_now()
-
+        self._require_writable()
         if decision in (DecisionKind.CUSTOMER_CONFIRM, DecisionKind.CUSTOMER_DECLINE):
             if actor_role != Role.CUSTOMER:
                 raise DomainGuardError(
@@ -392,7 +441,9 @@ class ExchangeStore:
                     403,
                 )
 
+        expired_error: DomainGuardError | None = None
         with self._tx(immediate=True) as conn:
+            current_time = now or utc_now()
             prop = conn.execute(
                 "SELECT * FROM proposals WHERE proposal_id = ?", (proposal_id,)
             ).fetchone()
@@ -410,6 +461,19 @@ class ExchangeStore:
                     f"Proposal version/terms mismatch for {proposal_id}",
                     409,
                 )
+            if prop["status"] in (
+                ProposalStatus.COMMITTED,
+                ProposalStatus.BLOCKED,
+                ProposalStatus.REJECTED,
+                ProposalStatus.EXPIRED,
+                ProposalStatus.SUPERSEDED,
+            ):
+                raise DomainGuardError(
+                    "proposal_not_actionable",
+                    f"Proposal {proposal_id} is {prop['status']} and cannot be decided",
+                    409,
+                )
+
             if datetime.fromisoformat(prop["expires_at"]) <= current_time:
                 conn.execute(
                     "UPDATE proposals SET status = ? WHERE proposal_id = ?",
@@ -424,119 +488,112 @@ class ExchangeStore:
                     reason="Proposal expired before decision",
                     now=current_time,
                 )
-                raise DomainGuardError("proposal_expired", f"Proposal {proposal_id} has expired", 409)
+                expired_error = DomainGuardError("proposal_expired", f"Proposal {proposal_id} has expired", 409)
+            else:
+                if decision in (DecisionKind.SUPERVISOR_APPROVE, DecisionKind.SUPERVISOR_REJECT):
+                    cust_confirm = conn.execute(
+                        "SELECT 1 FROM approval_decisions WHERE proposal_id = ? AND decision = ?",
+                        (proposal_id, DecisionKind.CUSTOMER_CONFIRM),
+                    ).fetchone()
+                    if cust_confirm is None and decision == DecisionKind.SUPERVISOR_APPROVE:
+                        raise DomainGuardError(
+                            "missing_customer_confirmation",
+                            "Customer must confirm exact proposal terms before supervisor approval",
+                            409,
+                        )
 
-            if prop["status"] in (
-                ProposalStatus.COMMITTED,
-                ProposalStatus.BLOCKED,
-                ProposalStatus.REJECTED,
-                ProposalStatus.EXPIRED,
-                ProposalStatus.SUPERSEDED,
-            ):
-                raise DomainGuardError(
-                    "proposal_not_actionable",
-                    f"Proposal {proposal_id} is {prop['status']} and cannot be decided",
-                    409,
-                )
-
-            if decision in (DecisionKind.SUPERVISOR_APPROVE, DecisionKind.SUPERVISOR_REJECT):
-                cust_confirm = conn.execute(
+                existing = conn.execute(
                     "SELECT 1 FROM approval_decisions WHERE proposal_id = ? AND decision = ?",
-                    (proposal_id, DecisionKind.CUSTOMER_CONFIRM),
+                    (proposal_id, decision),
                 ).fetchone()
-                if cust_confirm is None and decision == DecisionKind.SUPERVISOR_APPROVE:
+                if existing is not None:
                     raise DomainGuardError(
-                        "missing_customer_confirmation",
-                        "Customer must confirm exact proposal terms before supervisor approval",
+                        "duplicate_decision",
+                        f"Decision {decision} already recorded for {proposal_id}",
                         409,
                     )
 
-            existing = conn.execute(
-                "SELECT 1 FROM approval_decisions WHERE proposal_id = ? AND decision = ?",
-                (proposal_id, decision),
-            ).fetchone()
-            if existing is not None:
-                raise DomainGuardError(
-                    "duplicate_decision",
-                    f"Decision {decision} already recorded for {proposal_id}",
-                    409,
+                conn.execute(
+                    """
+                    INSERT INTO approval_decisions (
+                        decision_id, proposal_id, proposal_version, terms_hash,
+                        case_id, actor_role, actor_id, decision, consumed, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
+                    """,
+                    (
+                        f"dec_{uuid.uuid4().hex[:12]}",
+                        proposal_id,
+                        proposal_version,
+                        terms_hash,
+                        case_id,
+                        actor_role,
+                        actor_id,
+                        decision,
+                        iso_now(current_time),
+                    ),
                 )
 
-            conn.execute(
-                """
-                INSERT INTO approval_decisions (
-                    decision_id, proposal_id, proposal_version, terms_hash,
-                    case_id, actor_role, actor_id, decision, consumed, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
-                """,
-                (
-                    f"dec_{uuid.uuid4().hex[:12]}",
-                    proposal_id,
-                    proposal_version,
-                    terms_hash,
-                    case_id,
-                    actor_role,
-                    actor_id,
-                    decision,
-                    iso_now(current_time),
-                ),
-            )
+                if decision in (DecisionKind.CUSTOMER_DECLINE, DecisionKind.SUPERVISOR_REJECT):
+                    handoff_reason = reason or f"Declined by {actor_role}"
+                    conn.execute(
+                        "UPDATE proposals SET status = ? WHERE proposal_id = ?",
+                        (ProposalStatus.REJECTED, proposal_id),
+                    )
+                    conn.execute(
+                        "UPDATE cases SET status = ?, handoff_reason = ?, updated_at = ? WHERE case_id = ?",
+                        (CaseStatus.MANUAL_HANDOFF, handoff_reason, iso_now(current_time), case_id),
+                    )
+                    self._audit(
+                        conn,
+                        case_id=case_id,
+                        proposal_id=proposal_id,
+                        event_type="manual_handoff",
+                        actor_role=actor_role,
+                        reason=handoff_reason,
+                        details={"decision": decision},
+                        now=current_time,
+                    )
+                elif decision == DecisionKind.CUSTOMER_CONFIRM:
+                    conn.execute(
+                        "UPDATE proposals SET status = ? WHERE proposal_id = ?",
+                        (ProposalStatus.AWAITING_SUPERVISOR, proposal_id),
+                    )
+                    conn.execute(
+                        "UPDATE cases SET status = ?, updated_at = ? WHERE case_id = ?",
+                        (CaseStatus.AWAITING_REVIEW, iso_now(current_time), case_id),
+                    )
+                    self._audit(
+                        conn,
+                        case_id=case_id,
+                        proposal_id=proposal_id,
+                        event_type="customer_confirmed",
+                        actor_role=actor_role,
+                        reason=reason or "Customer confirmed exact proposal terms",
+                        now=current_time,
+                    )
+                elif decision == DecisionKind.SUPERVISOR_APPROVE:
+                    conn.execute(
+                        "UPDATE proposals SET status = ? WHERE proposal_id = ?",
+                        (ProposalStatus.APPROVED, proposal_id),
+                    )
+                    self._audit(
+                        conn,
+                        case_id=case_id,
+                        proposal_id=proposal_id,
+                        event_type="supervisor_approved",
+                        actor_role=actor_role,
+                        reason=reason or "Supervisor approved exact proposal terms",
+                        now=current_time,
+                    )
 
-            if decision in (DecisionKind.CUSTOMER_DECLINE, DecisionKind.SUPERVISOR_REJECT):
-                new_prop_status = ProposalStatus.REJECTED
-                new_case_status = CaseStatus.MANUAL_HANDOFF
-                handoff_reason = reason or f"Declined by {actor_role}"
-                conn.execute(
-                    "UPDATE proposals SET status = ? WHERE proposal_id = ?",
-                    (new_prop_status, proposal_id),
-                )
-                conn.execute(
-                    "UPDATE cases SET status = ?, handoff_reason = ?, updated_at = ? WHERE case_id = ?",
-                    (new_case_status, handoff_reason, iso_now(current_time), case_id),
-                )
-                self._audit(
-                    conn,
-                    case_id=case_id,
-                    proposal_id=proposal_id,
-                    event_type="manual_handoff",
-                    actor_role=actor_role,
-                    reason=handoff_reason,
-                    details={"decision": decision},
-                    now=current_time,
-                )
-            elif decision == DecisionKind.CUSTOMER_CONFIRM:
-                conn.execute(
-                    "UPDATE proposals SET status = ? WHERE proposal_id = ?",
-                    (ProposalStatus.AWAITING_SUPERVISOR, proposal_id),
-                )
-                self._audit(
-                    conn,
-                    case_id=case_id,
-                    proposal_id=proposal_id,
-                    event_type="customer_confirmed",
-                    actor_role=actor_role,
-                    reason=reason or "Customer confirmed exact proposal terms",
-                    now=current_time,
-                )
-            elif decision == DecisionKind.SUPERVISOR_APPROVE:
-                conn.execute(
-                    "UPDATE proposals SET status = ? WHERE proposal_id = ?",
-                    (ProposalStatus.APPROVED, proposal_id),
-                )
-                self._audit(
-                    conn,
-                    case_id=case_id,
-                    proposal_id=proposal_id,
-                    event_type="supervisor_approved",
-                    actor_role=actor_role,
-                    reason=reason or "Supervisor approved exact proposal terms",
-                    now=current_time,
-                )
+                updated = conn.execute(
+                    "SELECT * FROM proposals WHERE proposal_id = ?", (proposal_id,)
+                ).fetchone()
+                result = self._proposal_to_dict(updated)
 
-            updated = conn.execute(
-                "SELECT * FROM proposals WHERE proposal_id = ?", (proposal_id,)
-            ).fetchone()
-            return self._proposal_to_dict(updated)
+        if expired_error is not None:
+            raise expired_error
+        return result
 
     def commit_exchange(
         self,
@@ -550,7 +607,7 @@ class ExchangeStore:
         now: datetime | None = None,
     ) -> CommitResult:
         """Atomically revalidate current state, mutate order once, consume approvals, and issue receipt."""
-        current_time = now or utc_now()
+        self._require_writable()
         if actor_role not in (Role.SYSTEM_COMMIT, Role.SUPERVISOR):
             raise DomainGuardError(
                 "forbidden_writer",
@@ -559,32 +616,7 @@ class ExchangeStore:
             )
 
         with self._tx(immediate=True) as conn:
-            # 1. Idempotent receipt recovery for post-commit retry or duplicate request.
-            existing_receipt = conn.execute(
-                """
-                SELECT * FROM receipts
-                WHERE (case_id = ? AND proposal_id = ?) OR idempotency_key = ?
-                """,
-                (case_id, proposal_id, idempotency_key),
-            ).fetchone()
-            if existing_receipt is not None:
-                if existing_receipt["case_id"] != case_id:
-                    raise DomainGuardError(
-                        "cross_case_idempotency_conflict",
-                        "Idempotency key belongs to another case",
-                        409,
-                    )
-                order_row = conn.execute(
-                    "SELECT status FROM orders WHERE order_id = ?",
-                    (existing_receipt["order_id"],),
-                ).fetchone()
-                return CommitResult(
-                    committed=True,
-                    idempotent_replay=True,
-                    receipt=self._receipt_from_row(existing_receipt),
-                    order_status=order_row["status"] if order_row else None,
-                )
-
+            current_time = now or utc_now()
             prop = conn.execute(
                 "SELECT * FROM proposals WHERE proposal_id = ?", (proposal_id,)
             ).fetchone()
@@ -597,6 +629,9 @@ class ExchangeStore:
                     403,
                 )
 
+            case_row = conn.execute(
+                "SELECT * FROM cases WHERE case_id = ?", (case_id,)
+            ).fetchone()
             order_row = conn.execute(
                 "SELECT * FROM orders WHERE order_id = ?", (prop["order_id"],)
             ).fetchone()
@@ -604,23 +639,35 @@ class ExchangeStore:
             def block_commit(
                 reason_code: str,
                 message: str,
-                next_case_status: CaseStatus,
+                next_case_status: CaseStatus | None,
                 mark_prop_blocked: bool = True,
             ) -> CommitResult:
-                if mark_prop_blocked and prop["status"] not in (
-                    ProposalStatus.COMMITTED,
-                    ProposalStatus.REJECTED,
-                    ProposalStatus.EXPIRED,
-                    ProposalStatus.SUPERSEDED,
+                is_active = case_row is not None and case_row["active_proposal_id"] == proposal_id
+                is_terminal = case_row is not None and case_row["status"] in (
+                    CaseStatus.COMPLETED,
+                    CaseStatus.MANUAL_HANDOFF,
+                )
+                if (
+                    mark_prop_blocked
+                    and is_active
+                    and not is_terminal
+                    and prop["status"]
+                    not in (
+                        ProposalStatus.COMMITTED,
+                        ProposalStatus.REJECTED,
+                        ProposalStatus.EXPIRED,
+                        ProposalStatus.SUPERSEDED,
+                    )
                 ):
                     conn.execute(
                         "UPDATE proposals SET status = ? WHERE proposal_id = ?",
                         (ProposalStatus.BLOCKED, proposal_id),
                     )
-                conn.execute(
-                    "UPDATE cases SET status = ?, updated_at = ? WHERE case_id = ?",
-                    (next_case_status, iso_now(current_time), case_id),
-                )
+                if next_case_status is not None and is_active and not is_terminal:
+                    conn.execute(
+                        "UPDATE cases SET status = ?, updated_at = ? WHERE case_id = ?",
+                        (next_case_status, iso_now(current_time), case_id),
+                    )
                 self._audit(
                     conn,
                     case_id=case_id,
@@ -638,30 +685,74 @@ class ExchangeStore:
                     details={"reason_code": reason_code},
                 )
 
+            # Validate exact proposal version & terms hash BEFORE receipt recovery.
             if int(prop["version"]) != proposal_version or prop["terms_hash"] != terms_hash:
                 return block_commit(
                     "stale_proposal_version",
                     f"Stale proposal version or terms hash for {proposal_id}",
-                    CaseStatus.NEEDS_NEW_CONFIRMATION,
+                    None,
+                    mark_prop_blocked=False,
+                )
+
+            # Scoped idempotent receipt recovery for authorized retries of this exact proposal.
+            existing_by_prop = conn.execute(
+                "SELECT * FROM receipts WHERE case_id = ? AND proposal_id = ? AND proposal_version = ?",
+                (case_id, proposal_id, proposal_version),
+            ).fetchone()
+            if existing_by_prop is not None:
+                return CommitResult(
+                    committed=True,
+                    idempotent_replay=True,
+                    receipt=self._receipt_from_row(existing_by_prop),
+                    order_status=order_row["status"] if order_row else None,
+                )
+
+            existing_by_key = conn.execute(
+                "SELECT * FROM receipts WHERE idempotency_key = ?", (idempotency_key,)
+            ).fetchone()
+            if existing_by_key is not None:
+                raise DomainGuardError(
+                    "idempotency_conflict",
+                    "Idempotency key belongs to another case or proposal",
+                    409,
+                )
+
+            if prop["status"] in (
+                ProposalStatus.REJECTED,
+                ProposalStatus.EXPIRED,
+                ProposalStatus.SUPERSEDED,
+                ProposalStatus.BLOCKED,
+            ):
+                return block_commit(
+                    f"proposal_{prop['status']}",
+                    f"Proposal {proposal_id} is {prop['status']} and cannot commit",
+                    None,
                     mark_prop_blocked=False,
                 )
 
             if datetime.fromisoformat(prop["expires_at"]) <= current_time:
-                conn.execute(
-                    "UPDATE proposals SET status = ? WHERE proposal_id = ?",
-                    (ProposalStatus.EXPIRED, proposal_id),
+                is_active = case_row is not None and case_row["active_proposal_id"] == proposal_id
+                is_terminal = case_row is not None and case_row["status"] in (
+                    CaseStatus.COMPLETED,
+                    CaseStatus.MANUAL_HANDOFF,
                 )
+                if is_active and not is_terminal:
+                    conn.execute(
+                        "UPDATE proposals SET status = ? WHERE proposal_id = ?",
+                        (ProposalStatus.EXPIRED, proposal_id),
+                    )
                 return block_commit(
                     "proposal_expired",
                     f"Proposal {proposal_id} expired at {prop['expires_at']}",
                     CaseStatus.NEEDS_NEW_CONFIRMATION,
+                    mark_prop_blocked=False,
                 )
 
             if prop["status"] != ProposalStatus.APPROVED:
                 return block_commit(
                     "proposal_not_approved",
                     f"Proposal {proposal_id} status is {prop['status']}, expected approved",
-                    CaseStatus.AWAITING_REVIEW,
+                    None,
                     mark_prop_blocked=False,
                 )
 
@@ -677,13 +768,15 @@ class ExchangeStore:
                 return block_commit(
                     "missing_approvals",
                     "Both unconsumed customer confirmation and supervisor approval are required",
-                    CaseStatus.AWAITING_REVIEW,
+                    None,
+                    mark_prop_blocked=False,
                 )
             if cust_dec["consumed"] == 1 or sup_dec["consumed"] == 1:
                 return block_commit(
                     "approvals_already_consumed",
                     "Approval decisions were already consumed",
-                    CaseStatus.NEEDS_NEW_CONFIRMATION,
+                    None,
+                    mark_prop_blocked=False,
                 )
             if cust_dec["terms_hash"] != terms_hash or sup_dec["terms_hash"] != terms_hash:
                 return block_commit(
@@ -732,9 +825,17 @@ class ExchangeStore:
                 ).fetchall()
             }
             pairs = [ItemPair(**p) for p in json.loads(prop["item_pairs_json"])]
+            seen_old: set[str] = set()
             recomputed_old = 0
             recomputed_new = 0
             for pair in pairs:
+                if pair.old_item_id in seen_old:
+                    return block_commit(
+                        "duplicate_order_item",
+                        f"Duplicate item {pair.old_item_id} in proposal",
+                        CaseStatus.MANUAL_HANDOFF,
+                    )
+                seen_old.add(pair.old_item_id)
                 if pair.old_item_id not in order_items:
                     return block_commit(
                         "order_item_missing",
@@ -758,7 +859,7 @@ class ExchangeStore:
                         f"Replacement variant {pair.new_item_id} price changed",
                         CaseStatus.NEEDS_NEW_CONFIRMATION,
                     )
-                recomputed_old += order_items[pair.old_item_id]["price_cents"]
+                recomputed_old += int(order_items[pair.old_item_id]["price_cents"])
                 recomputed_new += int(variant["price_cents"])
 
             if recomputed_old - recomputed_new != int(prop["refund_cents"]):
@@ -768,7 +869,6 @@ class ExchangeStore:
                     CaseStatus.NEEDS_NEW_CONFIRMATION,
                 )
 
-            # All invariants hold: perform the single atomic order mutation, consumption, receipt, and audit.
             conn.execute(
                 """
                 UPDATE orders
@@ -832,6 +932,51 @@ class ExchangeStore:
                 receipt=self._receipt_from_row(receipt_row),
                 order_status="exchange requested",
             )
+
+    def record_trace_span(
+        self,
+        *,
+        span_id: str,
+        case_id: str,
+        trace_id: str,
+        parent_span_id: str | None,
+        name: str,
+        duration_ms: float,
+        attributes_json: str,
+        status: str,
+        created_at: str,
+    ) -> None:
+        with self._tx(immediate=True) as conn:
+            conn.execute(
+                """
+                INSERT OR IGNORE INTO trace_spans (
+                    span_id, case_id, trace_id, parent_span_id, name, duration_ms, attributes_json, status, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (span_id, case_id, trace_id, parent_span_id, name, duration_ms, attributes_json, status, created_at),
+            )
+
+    def get_trace_spans(self, case_id: str) -> list[dict[str, Any]]:
+        conn = self._connect()
+        try:
+            rows = conn.execute(
+                "SELECT * FROM trace_spans WHERE case_id = ? ORDER BY created_at ASC",
+                (case_id,),
+            ).fetchall()
+            return [
+                {
+                    "name": r["name"],
+                    "trace_id": r["trace_id"],
+                    "span_id": r["span_id"],
+                    "parent_span_id": r["parent_span_id"],
+                    "duration_ms": r["duration_ms"],
+                    "attributes": json.loads(r["attributes_json"]),
+                    "status": r["status"],
+                }
+                for r in rows
+            ]
+        finally:
+            conn.close()
 
     def get_case_bundle(self, case_id: str) -> dict[str, Any]:
         """Return full persisted case state: case, customer, order, items, proposals, decisions, receipt, audits."""

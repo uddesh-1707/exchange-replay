@@ -19,6 +19,11 @@ def test_offline_harness_runs_8x3_matrix_and_labels_live_not_run() -> None:
     guided = summary["metrics"]["guided_recovery"]
     assert plain["total_trials"] == 24
     assert guided["total_trials"] == 24
+    assert len(summary["trials"]["plain_react"]) == 24
+    assert len(summary["trials"]["guided_recovery"]) == 24
     assert guided["pass_cubed"] == "8/8"
-    assert guided["paired_stale_recoveries"] == "9/9"
-    assert plain["paired_stale_recoveries"] == "0/9"
+    assert plain["pass_cubed"] == "6/8"
+    assert guided["paired_stale_recoveries"] == "6/6"
+    assert plain["paired_stale_recoveries"] == "0/6"
+    assert guided["errors"] == 0
+    assert plain["errors"] == 0

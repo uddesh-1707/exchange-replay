@@ -120,3 +120,10 @@ class DomainGuardError(ValueError):
         self.code = code
         self.message = message
         self.status_code = status_code
+
+
+class ReadOnlyModeError(DomainGuardError):
+    """Raised when a mutation is attempted while read-only rollback mode is active."""
+
+    def __init__(self, message: str = "Server is in read-only rollback mode") -> None:
+        super().__init__("read_only_mode", message, 503)

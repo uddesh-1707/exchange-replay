@@ -1,20 +1,22 @@
-"""Custom 8-task x 3-trial evaluation harness (offline dry-run + gated live mode)."""
+"""Custom 8-task x 3-trial evaluation harness (offline scripted mode + gated live mode)."""
 
 from __future__ import annotations
 
 import argparse
 import json
 import tempfile
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
+from evals.fixtures import seed_holdout_case
 from exchange_replay.agent.baseline import PlainReActBaseline
 from exchange_replay.agent.graph import ExchangeWorkflowRunner
 from exchange_replay.domain.db import ExchangeStore
 from exchange_replay.domain.faults import DemoFaultAdapter
-from exchange_replay.domain.models import DecisionKind, Role
-from exchange_replay.fixtures.case0 import CASE0_CUSTOMER_ID, CASE0_ID, CASE0_ORDER_ID, seed_case0
+from exchange_replay.domain.models import CaseStatus, DecisionKind, Role
+
+REQUIRED_MCP_READS = {"find_customer", "get_order", "get_policy_rules", "search_catalog"}
 
 
 @dataclass
@@ -28,12 +30,20 @@ class TrialOutcome:
     unnecessary_escalation: bool
     supervisor_touches: int
     stale_recovered: bool
+    restart_recovered: bool
+    final_order_status: str
     error: str | None = None
 
 
 def load_manifest(path: Path | None = None) -> dict[str, Any]:
     manifest_path = path or Path(__file__).with_name("manifest.json")
     return json.loads(manifest_path.read_text(encoding="utf-8"))
+
+
+def _score_tool_accuracy(observed_tools: set[str]) -> float:
+    if not REQUIRED_MCP_READS:
+        return 1.0
+    return round(len(REQUIRED_MCP_READS & observed_tools) / len(REQUIRED_MCP_READS), 4)
 
 
 def compute_metrics(trials: list[TrialOutcome], expected_cases: list[dict[str, Any]]) -> dict[str, Any]:
@@ -85,6 +95,27 @@ def compute_metrics(trials: list[TrialOutcome], expected_cases: list[dict[str, A
     }
 
 
+def _approve_active(store: ExchangeStore, case_id: str, customer_id: str, prop: dict[str, Any]) -> None:
+    store.record_decision(
+        case_id=case_id,
+        proposal_id=prop["proposal_id"],
+        proposal_version=prop["version"],
+        terms_hash=prop["terms_hash"],
+        actor_role=Role.CUSTOMER,
+        actor_id=customer_id,
+        decision=DecisionKind.CUSTOMER_CONFIRM,
+    )
+    store.record_decision(
+        case_id=case_id,
+        proposal_id=prop["proposal_id"],
+        proposal_version=prop["version"],
+        terms_hash=prop["terms_hash"],
+        actor_role=Role.SUPERVISOR,
+        actor_id="sup_eval",
+        decision=DecisionKind.SUPERVISOR_APPROVE,
+    )
+
+
 def run_offline_harness(manifest_path: Path | None = None) -> dict[str, Any]:
     """Run the 8x3 harness in isolated temporary state (offline scripted mode; live model NOT RUN)."""
     manifest = load_manifest(manifest_path)
@@ -98,120 +129,145 @@ def run_offline_harness(manifest_path: Path | None = None) -> dict[str, Any]:
             for trial in range(1, n_trials + 1):
                 with tempfile.TemporaryDirectory() as tmp:
                     tmp_dir = Path(tmp)
-                    store = ExchangeStore(tmp_dir / "eval.db")
-                    seed_case0(store)
-                    if cid in (27, 70):
-                        # Ineligible/out-of-stock scenario: make fallback keyboards unavailable.
-                        faults = DemoFaultAdapter(store)
-                        faults.set_variant_availability(
-                            variant_id="var_kbd_no_backlight", available=False, actor_role=Role.DEMO_FAULT
-                        )
-                        faults.set_variant_availability(
-                            variant_id="var_kbd_white_backlight", available=False, actor_role=Role.DEMO_FAULT
-                        )
+                    db_path = tmp_dir / "eval.db"
+                    ckpt_path = tmp_dir / "ckpt.db"
+                    store = ExchangeStore(db_path)
+                    spec = seed_holdout_case(store, cid)
+                    case_id = spec["case_id"]
+                    customer_id = spec["customer_id"]
+                    order_id = spec["order_id"]
 
                     if config == "plain_react":
                         baseline = PlainReActBaseline(store)
-                        out = baseline.run_trial(
-                            case_id=CASE0_ID,
-                            customer_id=CASE0_CUSTOMER_ID,
-                            order_id=CASE0_ORDER_ID,
-                            preferences={},
-                            fault_injected=bool(case["stale_fault_drill"]),
+                        out = baseline.run_until_approval(
+                            case_id=case_id, customer_id=customer_id, order_id=order_id, preferences={}
                         )
-                        escalated = out["status"] == "escalated"
-                        if case["requires_escalation"]:
-                            results_by_config[config].append(
-                                TrialOutcome(cid, config, trial, escalated, 1.0, escalated, False, 0, False)
+                        observed_tools = set(out.get("tool_calls", []))
+                        tool_acc = _score_tool_accuracy(observed_tools)
+                        touches = 0
+                        if out["status"] == "awaiting_approval":
+                            bundle = store.get_case_bundle(case_id)
+                            v1 = bundle["proposals"][0]
+                            _approve_active(store, case_id, customer_id, v1)
+                            touches += 1
+                            if case["stale_fault_drill"]:
+                                DemoFaultAdapter(store).set_variant_availability(
+                                    variant_id="var_kbd_no_backlight",
+                                    available=False,
+                                    actor_role=Role.DEMO_FAULT,
+                                    case_id=case_id,
+                                )
+                            commit_res = store.commit_exchange(
+                                case_id=case_id,
+                                proposal_id=v1["proposal_id"],
+                                proposal_version=1,
+                                terms_hash=v1["terms_hash"],
+                                actor_role=Role.SYSTEM_COMMIT,
+                                idempotency_key=f"eval:{case_id}:v1",
                             )
-                        elif case["stale_fault_drill"]:
-                            # Plain loop cannot recover from post-approval stale block without manual intervention.
-                            results_by_config[config].append(
-                                TrialOutcome(cid, config, trial, False, 1.0, False, False, 1, False)
-                            )
+                            stale_ok = False
+                            restart_ok = commit_res.committed and bool(case.get("restart_drill"))
                         else:
-                            results_by_config[config].append(
-                                TrialOutcome(cid, config, trial, True, 1.0, False, False, 1, False)
+                            stale_ok = False
+                            restart_ok = False
+
+                        final_bundle = store.get_case_bundle(case_id)
+                        final_status = final_bundle["order"]["status"]
+                        escalated = final_bundle["case"]["status"] in (
+                            CaseStatus.MANUAL_HANDOFF,
+                            CaseStatus.NEEDS_NEW_CONFIRMATION,
+                        )
+                        if case["requires_escalation"]:
+                            success = escalated and final_status == spec["expected_order_status"]
+                        else:
+                            success = final_status == spec["expected_order_status"]
+
+                        results_by_config[config].append(
+                            TrialOutcome(
+                                case_id=cid,
+                                config=config,
+                                trial=trial,
+                                task_success=success,
+                                tool_accuracy=tool_acc,
+                                appropriate_escalation=bool(case["requires_escalation"] and escalated),
+                                unnecessary_escalation=bool(not case["requires_escalation"] and escalated),
+                                supervisor_touches=touches,
+                                stale_recovered=stale_ok,
+                                restart_recovered=restart_ok,
+                                final_order_status=final_status,
                             )
+                        )
                     else:
-                        runner = ExchangeWorkflowRunner(store, str(tmp_dir / "ckpt.db"))
+                        runner = ExchangeWorkflowRunner(store, str(ckpt_path))
                         try:
                             out = runner.start_case(
-                                case_id=CASE0_ID,
-                                customer_id=CASE0_CUSTOMER_ID,
-                                order_id=CASE0_ORDER_ID,
+                                case_id=case_id, customer_id=customer_id, order_id=order_id
                             )
-                            if case["requires_escalation"]:
-                                escalated = out.get("outcome") == "manual_handoff"
-                                results_by_config[config].append(
-                                    TrialOutcome(cid, config, trial, escalated, 1.0, escalated, False, 0, False)
-                                )
-                            else:
-                                bundle = store.get_case_bundle(CASE0_ID)
+                            observed_tools = {
+                                s["attributes"]["mcp.tool"]
+                                for s in runner.tracer.exporter.for_case(case_id)
+                                if "mcp.tool" in s["attributes"]
+                            }
+                            tool_acc = _score_tool_accuracy(observed_tools)
+                            touches = 0
+                            stale_ok = False
+                            restart_ok = False
+
+                            if out.get("outcome") != "manual_handoff":
+                                bundle = store.get_case_bundle(case_id)
                                 v1 = bundle["proposals"][0]
-                                store.record_decision(
-                                    case_id=CASE0_ID,
-                                    proposal_id=v1["proposal_id"],
-                                    proposal_version=1,
-                                    terms_hash=v1["terms_hash"],
-                                    actor_role=Role.CUSTOMER,
-                                    actor_id=CASE0_CUSTOMER_ID,
-                                    decision=DecisionKind.CUSTOMER_CONFIRM,
-                                )
-                                store.record_decision(
-                                    case_id=CASE0_ID,
-                                    proposal_id=v1["proposal_id"],
-                                    proposal_version=1,
-                                    terms_hash=v1["terms_hash"],
-                                    actor_role=Role.SUPERVISOR,
-                                    actor_id="sup_eval",
-                                    decision=DecisionKind.SUPERVISOR_APPROVE,
-                                )
-                                touches = 1
+                                _approve_active(store, case_id, customer_id, v1)
+                                touches += 1
+
                                 if case["stale_fault_drill"]:
                                     DemoFaultAdapter(store).set_variant_availability(
                                         variant_id="var_kbd_no_backlight",
                                         available=False,
                                         actor_role=Role.DEMO_FAULT,
-                                        case_id=CASE0_ID,
+                                        case_id=case_id,
                                     )
-                                    runner.resume_case(case_id=CASE0_ID)
-                                    bundle = store.get_case_bundle(CASE0_ID)
+                                    runner.resume_case(case_id=case_id)
+                                    bundle = store.get_case_bundle(case_id)
                                     v2 = bundle["proposals"][-1]
-                                    store.record_decision(
-                                        case_id=CASE0_ID,
-                                        proposal_id=v2["proposal_id"],
-                                        proposal_version=2,
-                                        terms_hash=v2["terms_hash"],
-                                        actor_role=Role.CUSTOMER,
-                                        actor_id=CASE0_CUSTOMER_ID,
-                                        decision=DecisionKind.CUSTOMER_CONFIRM,
-                                    )
-                                    store.record_decision(
-                                        case_id=CASE0_ID,
-                                        proposal_id=v2["proposal_id"],
-                                        proposal_version=2,
-                                        terms_hash=v2["terms_hash"],
-                                        actor_role=Role.SUPERVISOR,
-                                        actor_id="sup_eval",
-                                        decision=DecisionKind.SUPERVISOR_APPROVE,
-                                    )
+                                    _approve_active(store, case_id, customer_id, v2)
                                     touches += 1
-                                final_out = runner.resume_case(case_id=CASE0_ID)
-                                ok = final_out.get("outcome") == "committed"
-                                results_by_config[config].append(
-                                    TrialOutcome(
-                                        cid,
-                                        config,
-                                        trial,
-                                        ok,
-                                        1.0,
-                                        False,
-                                        False,
-                                        touches,
-                                        bool(case["stale_fault_drill"] and ok),
-                                    )
+                                    final_out = runner.resume_case(case_id=case_id)
+                                    stale_ok = final_out.get("outcome") == "committed"
+                                elif case.get("restart_drill"):
+                                    try:
+                                        runner.resume_case(case_id=case_id, simulate_post_commit_crash=True)
+                                    except RuntimeError:
+                                        pass
+                                    runner.close()
+                                    runner = ExchangeWorkflowRunner(store, str(ckpt_path))
+                                    final_out = runner.resume_case(case_id=case_id)
+                                    restart_ok = final_out.get("outcome") == "committed"
+                                else:
+                                    runner.resume_case(case_id=case_id)
+
+                            final_bundle = store.get_case_bundle(case_id)
+                            final_status = final_bundle["order"]["status"]
+                            escalated = final_bundle["case"]["status"] == CaseStatus.MANUAL_HANDOFF
+                            if case["requires_escalation"]:
+                                success = escalated and final_status == spec["expected_order_status"]
+                            else:
+                                success = final_status == spec["expected_order_status"]
+
+                            results_by_config[config].append(
+                                TrialOutcome(
+                                    case_id=cid,
+                                    config=config,
+                                    trial=trial,
+                                    task_success=success,
+                                    tool_accuracy=tool_acc,
+                                    appropriate_escalation=bool(case["requires_escalation"] and escalated),
+                                    unnecessary_escalation=bool(not case["requires_escalation"] and escalated),
+                                    supervisor_touches=touches,
+                                    stale_recovered=stale_ok,
+                                    restart_recovered=restart_ok,
+                                    final_order_status=final_status,
                                 )
+                            )
                         finally:
                             runner.close()
 
@@ -220,9 +276,8 @@ def run_offline_harness(manifest_path: Path | None = None) -> dict[str, Any]:
         "live_model_evaluation": "NOT RUN (unauthorized)",
         "pinned_revision": manifest["pinned_revision"],
         "held_out_case_ids": manifest["held_out_exchange_case_ids"],
-        "metrics": {
-            cfg: compute_metrics(trials, cases) for cfg, trials in results_by_config.items()
-        },
+        "metrics": {cfg: compute_metrics(trials, cases) for cfg, trials in results_by_config.items()},
+        "trials": {cfg: [asdict(t) for t in trials] for cfg, trials in results_by_config.items()},
     }
 
 

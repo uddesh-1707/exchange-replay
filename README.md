@@ -13,30 +13,45 @@ In pinned `tau2-bench` retail case `0` (revision `9daa383b5fe51615248e320759c86a
 4. **V2 ($40.88 simulated refund):** The agent proposes the in-stock white-backlight keyboard (`$244.91`) for a `$40.88` refund. Even though the refund is larger, V2 requires fresh customer and supervisor confirmation.
 5. **Restart-Safe Commit:** Once V2 is approved, it commits once (`exchange requested`), and any post-commit crash or retry returns the original receipt without repeating the mutation.
 
-## No-Key Quickstart
+## No-Key Quickstart (Fresh Checkout)
 
-```bash
+### Windows (PowerShell)
+```powershell
 python -m venv .venv
-.venv\Scripts\activate
+.\.venv\Scripts\Activate.ps1
 pip install -e ".[dev]"
 
 # Run the deterministic gate (< 5 minutes, no API key required)
 pytest -v
 
-# Start the local supervisor queue UI & API
-uvicorn exchange_replay.api:app --port 8000
+# Disposable fresh replay (isolated temp data directory)
+$env:EXCHANGE_REPLAY_DATA_DIR = "$env:TEMP\exchange_replay_demo"
+uvicorn exchange_replay.api:app --host 127.0.0.1 --port 8000
 ```
 
-Open `http://127.0.0.1:8000/?case_id=case_0` to inspect the queue, trigger the demo stock fault, compare V1/V2 side by side, and view the redacted OpenTelemetry trace.
+### Linux / macOS (Bash)
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -e ".[dev]"
+
+# Run the deterministic gate (< 5 minutes, no API key required)
+pytest -v
+
+# Disposable fresh replay (isolated temp data directory)
+EXCHANGE_REPLAY_DATA_DIR=/tmp/exchange_replay_demo uvicorn exchange_replay.api:app --host 127.0.0.1 --port 8000
+```
+
+To restart against **persistent** data instead of a fresh replay, reuse the same `EXCHANGE_REPLAY_DATA_DIR` (or omit it to use `.local_data/`). Open `http://127.0.0.1:8000/?case_id=case_0` to inspect the queue, trigger the demo stock fault, compare V1/V2 side by side, and view the redacted OpenTelemetry trace.
 
 ## Repository Layout
 
 - `src/exchange_replay/domain/` — Deterministic order, proposal, approval, receipt, and audit store (`db.py`), canonical hashing (`models.py`), and isolated demo fault switch (`faults.py`).
-- `src/exchange_replay/mcp_server.py` — Read-only MCP server (`MCPServer`) with zero write or approval tools.
+- `src/exchange_replay/mcp_server.py` — Read-only MCP server (`MCPServer`) and typed runtime client (`ReadOnlyMCPClient`) with zero write or approval tools.
 - `src/exchange_replay/agent/` — Bounded LangGraph workflow with `SqliteSaver` checkpoints (`graph.py`) and plain ReAct baseline (`baseline.py`).
-- `src/exchange_replay/api.py` & `ui.py` — FastAPI endpoints with role separation and HTML supervisor queue.
-- `src/exchange_replay/tracing.py` — Redacted OpenTelemetry span exporter.
-- `tests/` — Deterministic write-guard gate, end-to-end no-key replay, and eval harness tests.
-- `evals/` — Pinned 8-case × 3-trial manifest (`manifest.json`), comparison runner (`runner.py`), and report (`report.md`, live model runs marked `NOT RUN (unauthorized)`).
+- `src/exchange_replay/api.py` & `ui.py` — FastAPI endpoints with distinct local capability tokens (`X-Capability-Token`), server-side read-only rollback (`EXCHANGE_REPLAY_READ_ONLY=1`), and HTML supervisor queue.
+- `src/exchange_replay/tracing.py` — SQLite-persisted redacted OpenTelemetry span exporter.
+- `tests/` — Deterministic write-guard gate, end-to-end no-key replay, HTTP capability boundary, and eval harness tests.
+- `evals/` — Pinned 8-case × 3-trial manifest (`manifest.json`), holdout fixtures (`fixtures.py`), comparison runner (`runner.py`), and report (`report.md`, live model runs marked `NOT RUN (unauthorized)`).
 - `docs/` — [Design & Invariants](docs/design.md), [Supervisor Runbook](docs/runbook.md), and [Reviewer Walkthrough](docs/walkthrough.md).
-- `compose.yaml` & `Dockerfile` — Reproducible container packaging.
+- `compose.yaml` & `Dockerfile` — Loopback-bound (`127.0.0.1:8000`) container packaging.

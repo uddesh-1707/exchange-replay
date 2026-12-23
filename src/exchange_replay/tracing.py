@@ -1,4 +1,4 @@
-"""Local OpenTelemetry tracing with redaction for Exchange Replay."""
+"""Local OpenTelemetry tracing with redaction and SQLite persistence across restarts."""
 
 from __future__ import annotations
 
@@ -8,7 +8,6 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any
 
-from opentelemetry import trace
 from opentelemetry.sdk.trace import ReadableSpan, TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor, SpanExporter, SpanExportResult
 
@@ -29,71 +28,57 @@ def redact_value(key: str, value: Any) -> Any:
     return value
 
 
-@dataclass
-class RedactedSpanRecord:
-    name: str
-    trace_id: str
-    span_id: str
-    parent_span_id: str | None
-    start_time_ns: int
-    end_time_ns: int
-    attributes: dict[str, Any]
-    status: str
+class PersistentRedactedExporter(SpanExporter):
+    """Persists redacted spans into ExchangeStore so traces survive process restarts."""
 
-
-class InMemoryRedactedExporter(SpanExporter):
-    """Collects redacted spans in memory for case-level trace inspection and JSON export."""
-
-    def __init__(self) -> None:
-        self.spans: list[RedactedSpanRecord] = []
+    def __init__(self, store: Any | None = None) -> None:
+        self.store = store
+        self.spans: list[dict[str, Any]] = []
 
     def export(self, spans: list[ReadableSpan]) -> SpanExportResult:  # type: ignore[override]
         for span in spans:
             ctx = span.get_span_context()
             parent = span.parent
-            attrs = {
-                k: redact_value(k, v)
-                for k, v in (span.attributes or {}).items()
+            attrs = {k: redact_value(k, v) for k, v in (span.attributes or {}).items()}
+            record = {
+                "name": span.name,
+                "trace_id": format(ctx.trace_id, "032x"),
+                "span_id": format(ctx.span_id, "016x"),
+                "parent_span_id": format(parent.span_id, "016x") if parent else None,
+                "duration_ms": round(((span.end_time or 0) - (span.start_time or 0)) / 1_000_000, 3),
+                "attributes": attrs,
+                "status": span.status.status_code.name,
             }
-            self.spans.append(
-                RedactedSpanRecord(
-                    name=span.name,
-                    trace_id=format(ctx.trace_id, "032x"),
-                    span_id=format(ctx.span_id, "016x"),
-                    parent_span_id=format(parent.span_id, "016x") if parent else None,
-                    start_time_ns=span.start_time or 0,
-                    end_time_ns=span.end_time or 0,
-                    attributes=attrs,
-                    status=span.status.status_code.name,
+            self.spans.append(record)
+            case_id = attrs.get("case_id")
+            if self.store is not None and isinstance(case_id, str):
+                self.store.record_trace_span(
+                    span_id=record["span_id"],
+                    case_id=case_id,
+                    trace_id=record["trace_id"],
+                    parent_span_id=record["parent_span_id"],
+                    name=record["name"],
+                    duration_ms=record["duration_ms"],
+                    attributes_json=json.dumps(attrs, sort_keys=True),
+                    status=record["status"],
+                    created_at=datetime.now(timezone.utc).isoformat(),
                 )
-            )
         return SpanExportResult.SUCCESS
 
     def for_case(self, case_id: str) -> list[dict[str, Any]]:
-        return [
-            {
-                "name": s.name,
-                "trace_id": s.trace_id,
-                "span_id": s.span_id,
-                "parent_span_id": s.parent_span_id,
-                "duration_ms": round((s.end_time_ns - s.start_time_ns) / 1_000_000, 3),
-                "attributes": s.attributes,
-                "status": s.status,
-            }
-            for s in self.spans
-            if s.attributes.get("case_id") == case_id
-        ]
-
-    def clear(self) -> None:
-        self.spans.clear()
+        if self.store is not None:
+            return self.store.get_trace_spans(case_id)
+        return [s for s in self.spans if s["attributes"].get("case_id") == case_id]
 
 
 @dataclass
 class TraceManager:
+    store: Any | None = None
     provider: TracerProvider = field(default_factory=TracerProvider)
-    exporter: InMemoryRedactedExporter = field(default_factory=InMemoryRedactedExporter)
+    exporter: PersistentRedactedExporter = field(init=False)
 
     def __post_init__(self) -> None:
+        self.exporter = PersistentRedactedExporter(store=self.store)
         self.provider.add_span_processor(SimpleSpanProcessor(self.exporter))
         self.tracer = self.provider.get_tracer("exchange_replay")
 

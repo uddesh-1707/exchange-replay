@@ -14,8 +14,15 @@ def _esc(val: Any) -> str:
     return html.escape(str(val if val is not None else ""))
 
 
-def render_queue_page(cases: list[dict[str, Any]], selected: dict[str, Any] | None = None) -> str:
-    """Render the supervisor operator queue with side-by-side V1/V2 diff, audit, and receipt."""
+def render_queue_page(
+    cases: list[dict[str, Any]],
+    selected: dict[str, Any] | None = None,
+    *,
+    ui_tokens: dict[str, str] | None = None,
+    read_only: bool = False,
+) -> str:
+    """Render the supervisor operator queue with durable phase controls, all versions, audit, and receipt."""
+    tokens = ui_tokens or {}
     status_buckets = [
         ("awaiting_review", "Awaiting Review"),
         ("needs_new_confirmation", "Needs New Confirmation"),
@@ -38,7 +45,13 @@ def render_queue_page(cases: list[dict[str, Any]], selected: dict[str, Any] | No
             f'<div class="bucket"><div class="bucket-title">{_esc(label)} ({len(bucket_cases)})</div>{cards}</div>'
         )
 
-    detail_html = '<div class="card"><p>Select a case from the queue or start Case 0 replay.</p></div>'
+    ro_banner = (
+        '<div class="ro-banner">READ-ONLY ROLLBACK ACTIVE: writes and approvals are disabled; read tools remain available.</div>'
+        if read_only
+        else ""
+    )
+
+    detail_html = '<div class="card"><p>Select a case from the queue.</p></div>'
     if selected is not None:
         case = selected["case"]
         order = selected["order"]
@@ -47,12 +60,22 @@ def render_queue_page(cases: list[dict[str, Any]], selected: dict[str, Any] | No
         receipt = selected["receipt"]
         audits = selected["audit_events"]
 
-        v1 = next((p for p in proposals if p["version"] == 1), None)
-        v2 = next((p for p in proposals if p["version"] == 2), None)
+        active_prop = next(
+            (p for p in proposals if p["proposal_id"] == case.get("active_proposal_id")),
+            None,
+        )
+        can_start = not read_only and case["status"] == "open" and not proposals
+        can_resume = not read_only and (
+            (active_prop is not None and active_prop["status"] in ("approved", "blocked"))
+            or case["status"] == "needs_new_confirmation"
+        )
+        can_fault = not read_only and case["status"] not in ("completed", "manual_handoff")
 
         def render_proposal_card(prop: dict[str, Any]) -> str:
-            is_obsolete = prop["status"] in ("blocked", "superseded", "expired", "rejected", "committed")
-            disabled_attr = "disabled" if is_obsolete else ""
+            can_customer_act = not read_only and prop["status"] == "awaiting_customer"
+            can_supervisor_act = not read_only and prop["status"] == "awaiting_supervisor"
+            cust_disabled = "" if can_customer_act else "disabled"
+            sup_disabled = "" if can_supervisor_act else "disabled"
             pairs_rows = "".join(
                 f"<tr><td>{_esc(p['old_title'])} ({_fmt_dollars(p['old_price_cents'])})</td>"
                 f"<td>→</td>"
@@ -74,34 +97,40 @@ def render_queue_page(cases: list[dict[str, Any]], selected: dict[str, Any] | No
               <div class="meta">ID: <code>{_esc(prop['proposal_id'])}</code> · Terms: <code>{_esc(prop['terms_hash'][:12])}…</code></div>
               <div class="actions">
                 <form method="post" action="/ui/cases/{_esc(case['case_id'])}/customer-confirm">
+                  <input type="hidden" name="cap_token" value="{_esc(tokens.get('customer', ''))}">
                   <input type="hidden" name="proposal_id" value="{_esc(prop['proposal_id'])}">
                   <input type="hidden" name="proposal_version" value="{_esc(prop['version'])}">
                   <input type="hidden" name="terms_hash" value="{_esc(prop['terms_hash'])}">
-                  <button type="submit" {disabled_attr}>Customer Confirm V{_esc(prop['version'])}</button>
+                  <button type="submit" {cust_disabled}>Customer Confirm V{_esc(prop['version'])}</button>
+                </form>
+                <form method="post" action="/ui/cases/{_esc(case['case_id'])}/customer-decline">
+                  <input type="hidden" name="cap_token" value="{_esc(tokens.get('customer', ''))}">
+                  <input type="hidden" name="proposal_id" value="{_esc(prop['proposal_id'])}">
+                  <input type="hidden" name="proposal_version" value="{_esc(prop['version'])}">
+                  <input type="hidden" name="terms_hash" value="{_esc(prop['terms_hash'])}">
+                  <button type="submit" class="danger" {cust_disabled}>Customer Decline V{_esc(prop['version'])}</button>
                 </form>
                 <form method="post" action="/ui/cases/{_esc(case['case_id'])}/supervisor-approve">
+                  <input type="hidden" name="cap_token" value="{_esc(tokens.get('supervisor', ''))}">
                   <input type="hidden" name="proposal_id" value="{_esc(prop['proposal_id'])}">
                   <input type="hidden" name="proposal_version" value="{_esc(prop['version'])}">
                   <input type="hidden" name="terms_hash" value="{_esc(prop['terms_hash'])}">
-                  <button type="submit" class="primary" {disabled_attr}>Supervisor Approve V{_esc(prop['version'])}</button>
+                  <button type="submit" class="primary" {sup_disabled}>Supervisor Approve V{_esc(prop['version'])}</button>
                 </form>
                 <form method="post" action="/ui/cases/{_esc(case['case_id'])}/supervisor-reject">
+                  <input type="hidden" name="cap_token" value="{_esc(tokens.get('supervisor', ''))}">
                   <input type="hidden" name="proposal_id" value="{_esc(prop['proposal_id'])}">
                   <input type="hidden" name="proposal_version" value="{_esc(prop['version'])}">
                   <input type="hidden" name="terms_hash" value="{_esc(prop['terms_hash'])}">
-                  <button type="submit" class="danger" {disabled_attr}>Reject → Manual Handoff</button>
+                  <button type="submit" class="danger" {sup_disabled}>Supervisor Reject V{_esc(prop['version'])}</button>
                 </form>
               </div>
             </div>
             """
 
         comparison_html = ""
-        if v1 or v2:
-            cards = []
-            if v1:
-                cards.append(render_proposal_card(v1))
-            if v2:
-                cards.append(render_proposal_card(v2))
+        if proposals:
+            cards = [render_proposal_card(p) for p in proposals]
             comparison_html = f'<div class="compare-grid">{"".join(cards)}</div>'
 
         receipt_html = ""
@@ -134,12 +163,18 @@ def render_queue_page(cases: list[dict[str, Any]], selected: dict[str, Any] | No
                  Case Queue: <span class="badge">{_esc(case['status'])}</span></p>
             </div>
             <div class="top-controls">
+              <form method="post" action="/ui/cases/{_esc(case['case_id'])}/start">
+                <input type="hidden" name="cap_token" value="{_esc(tokens.get('supervisor', ''))}">
+                <button type="submit" class="primary" {"" if can_start else "disabled"}>Start Case Replay</button>
+              </form>
               <form method="post" action="/ui/cases/{_esc(case['case_id'])}/commit">
-                <button type="submit" class="primary">Run Server Commit / Resume</button>
+                <input type="hidden" name="cap_token" value="{_esc(tokens.get('supervisor', ''))}">
+                <button type="submit" class="primary" {"" if can_resume else "disabled"}>Run Server Commit / Resume</button>
               </form>
               <form method="post" action="/ui/demo/stock-fault">
+                <input type="hidden" name="cap_token" value="{_esc(tokens.get('demo_fault', ''))}">
                 <input type="hidden" name="case_id" value="{_esc(case['case_id'])}">
-                <button type="submit" class="warn">Demo Fault: Sell Out No-Backlight</button>
+                <button type="submit" class="warn" {"" if can_fault else "disabled"}>Demo Fault: Sell Out No-Backlight</button>
               </form>
               <a class="btn-link" href="/api/cases/{_esc(case['case_id'])}/trace" target="_blank">Redacted Trace JSON</a>
             </div>
@@ -166,6 +201,7 @@ def render_queue_page(cases: list[dict[str, Any]], selected: dict[str, Any] | No
     body {{ font-family: system-ui, -apple-system, sans-serif; background: var(--bg); color: var(--fg); margin: 0; }}
     header {{ background: #0f172a; color: #fff; padding: 14px 24px; display:flex; justify-content:space-between; align-items:center; }}
     header h1 {{ margin: 0; font-size: 18px; }}
+    .ro-banner {{ background: #fef3c7; color: #92400e; padding: 10px 24px; font-weight: 600; border-bottom: 1px solid #f59e0b; }}
     .layout {{ display: grid; grid-template-columns: 280px 1fr; gap: 20px; padding: 20px 24px; max-width: 1360px; margin: 0 auto; }}
     .sidebar, .card {{ background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 16px; }}
     .bucket {{ margin-bottom: 16px; }}
@@ -177,13 +213,13 @@ def render_queue_page(cases: list[dict[str, Any]], selected: dict[str, Any] | No
     .top-controls {{ display:flex; gap: 8px; flex-wrap:wrap; align-items:center; }}
     .compare-grid {{ display:grid; grid-template-columns: repeat(auto-fit, minmax(340px, 1fr)); gap: 16px; margin-bottom: 20px; }}
     .proposal-card {{ border: 1px solid var(--line); border-radius: 8px; padding: 14px; background: #fcfcfd; }}
-    .proposal-card.status-blocked, .proposal-card.status-superseded {{ opacity: 0.72; background: #fffbeb; border-color: #fcd34d; }}
+    .proposal-card.status-blocked, .proposal-card.status-superseded, .proposal-card.status-rejected, .proposal-card.status-expired {{ opacity: 0.72; background: #fffbeb; border-color: #fcd34d; }}
     .proposal-card.status-committed {{ background: #ecfdf5; border-color: #6ee7b7; }}
     .prop-header {{ display:flex; justify-content:space-between; align-items:center; }}
     .refund-hero {{ font-size: 24px; font-weight: 700; margin: 8px 0 4px; color: var(--accent); }}
     .refund-hero small {{ font-size: 13px; font-weight: 400; color: var(--muted); }}
     .badge {{ display:inline-block; padding: 2px 8px; border-radius: 999px; font-size: 12px; font-weight: 600; background: #e5e7eb; }}
-    .badge-blocked, .badge-rejected {{ background: #fef3c7; color: var(--warn); }}
+    .badge-blocked, .badge-rejected, .badge-expired {{ background: #fef3c7; color: var(--warn); }}
     .badge-committed, .badge-approved {{ background: #d1fae5; color: var(--ok); }}
     .diff-table, .audit-table {{ width: 100%; border-collapse: collapse; font-size: 13px; margin: 10px 0; }}
     .diff-table th, .diff-table td, .audit-table th, .audit-table td {{ text-align:left; padding: 6px 8px; border-bottom: 1px solid var(--line); }}
@@ -202,6 +238,7 @@ def render_queue_page(cases: list[dict[str, Any]], selected: dict[str, Any] | No
     <h1>Exchange Replay · Approval-Gated Retail Exchange Queue</h1>
     <span>Local Sandbox · Simulated Benchmark Data Only</span>
   </header>
+  {ro_banner}
   <div class="layout">
     <aside class="sidebar">
       {''.join(sidebar_items)}

@@ -17,13 +17,13 @@
 
 | Metric | `plain_react` (Offline) | `guided_recovery` (Offline) |
 | --- | --- | --- |
-| Task Success | 15/24 (0.625) | 24/24 (1.0) |
+| Task Success | 18/24 (0.75) | 24/24 (1.0) |
 | Tool Accuracy | 1.0 | 1.0 |
 | Appropriate Escalation | 6/6 (1.0) | 6/6 (1.0) |
-| Unnecessary Escalation | 0/18 (0.0) | 0/18 (0.0) |
-| `pass^3` | 5/8 (0.625) | 8/8 (1.0) |
-| Paired Stale-Case Recoveries | 0/9 | 9/9 |
-| Total Supervisor Touches | 18 | 27 |
+| Unnecessary Escalation | 6/18 (0.3333) | 0/18 (0.0) |
+| `pass^3` | 6/8 (0.75) | 8/8 (1.0) |
+| Paired Stale-Case Recoveries | 0/6 | 6/6 |
+| Total Supervisor Touches | 18 | 24 |
 | Run Errors | 0 | 0 |
 
-*Note: Offline scripted results verify harness mechanics, isolated state, and deterministic guard recovery; they do not measure live LLM instruction-following.*
+*Note: Offline scripted results verify harness mechanics, isolated state, shared MCP/guard execution, and deterministic recovery; they do not measure live LLM instruction-following.*

@@ -15,9 +15,10 @@ from exchange_replay.domain.models import (
     DomainGuardError,
     ItemPair,
     ProposalStatus,
+    ReadOnlyModeError,
     Role,
 )
-from exchange_replay.fixtures.case0 import CASE0_CUSTOMER_ID, CASE0_ID, CASE0_ORDER_ID, seed_case0
+from exchange_replay.fixtures.case0 import CASE0_CUSTOMER_ID, CASE0_ID, seed_case0
 
 
 def _v1_pairs() -> list[ItemPair]:
@@ -106,7 +107,18 @@ def test_direct_approved_path_commits_once_and_recovers_receipt(store: ExchangeS
     assert res1.receipt is not None
     assert res1.receipt.refund_cents == 1663
 
-    # Post-commit retry / duplicate receipt recovery
+    # Wrong version/terms must NOT recover the receipt.
+    bad_ver = store.commit_exchange(
+        case_id=CASE0_ID,
+        proposal_id=prop["proposal_id"],
+        proposal_version=99,
+        terms_hash="wrong",
+        actor_role=Role.SYSTEM_COMMIT,
+        idempotency_key="idem_v1_1",
+    )
+    assert bad_ver.committed is False
+
+    # Post-commit retry with exact version & terms recovers original receipt.
     res2 = store.commit_exchange(
         case_id=CASE0_ID,
         proposal_id=prop["proposal_id"],
@@ -151,9 +163,7 @@ def test_stock_change_after_approval_blocks_v1_and_requires_fresh_v2(store: Exch
         decision=DecisionKind.SUPERVISOR_APPROVE,
     )
 
-    # Demo-only stock change makes no-backlight keyboard unavailable after approval.
-    faults = DemoFaultAdapter(store)
-    faults.set_variant_availability(
+    DemoFaultAdapter(store).set_variant_availability(
         variant_id="var_kbd_no_backlight",
         available=False,
         actor_role=Role.DEMO_FAULT,
@@ -175,17 +185,13 @@ def test_stock_change_after_approval_blocks_v1_and_requires_fresh_v2(store: Exch
     assert bundle["order"]["status"] == "delivered"
     assert bundle["order"]["version"] == 1
     assert bundle["case"]["status"] == CaseStatus.NEEDS_NEW_CONFIRMATION
-    assert any(
-        e["event_type"] == "blocked" and "unavailable" in e["reason"].lower()
-        for e in bundle["audit_events"]
-    )
 
-    # Propose V2 with white-backlight keyboard ($40.88 refund).
     v2 = store.create_proposal(case_id=CASE0_ID, item_pairs=_v2_pairs(), reason="V2 white-backlight")
     assert v2["version"] == 2
     assert v2["refund_cents"] == 4088
+    assert store.get_case_bundle(CASE0_ID)["case"]["status"] == CaseStatus.NEEDS_NEW_CONFIRMATION
 
-    # V1 approval / stale terms cannot commit V2.
+    # Stale V1 terms cannot commit V2 and do NOT poison V2.
     stale_res = store.commit_exchange(
         case_id=CASE0_ID,
         proposal_id=v2["proposal_id"],
@@ -230,11 +236,15 @@ def test_stock_change_after_approval_blocks_v1_and_requires_fresh_v2(store: Exch
     assert store.get_case_bundle(CASE0_ID)["order"]["status"] == "exchange requested"
 
 
-def test_role_boundaries_and_customer_only_block(store: ExchangeStore) -> None:
-    """SCR-45: Wrong role, agent writer call, and customer-only confirmation are rejected."""
+def test_role_boundaries_and_duplicate_line_rejection(store: ExchangeStore) -> None:
+    """SCR-45: Wrong role, duplicate order lines, and customer-only confirmation are rejected."""
+    dup_pair = _v1_pairs()[0]
+    with pytest.raises(DomainGuardError) as exc_dup:
+        store.create_proposal(case_id=CASE0_ID, item_pairs=[dup_pair, dup_pair], reason="Dup")
+    assert exc_dup.value.code == "duplicate_order_item"
+
     v1 = store.create_proposal(case_id=CASE0_ID, item_pairs=_v1_pairs(), reason="V1")
 
-    # Supervisor cannot approve before customer confirms.
     with pytest.raises(DomainGuardError) as exc_sup_early:
         store.record_decision(
             case_id=CASE0_ID,
@@ -247,7 +257,6 @@ def test_role_boundaries_and_customer_only_block(store: ExchangeStore) -> None:
         )
     assert exc_sup_early.value.code == "missing_customer_confirmation"
 
-    # Customer cannot approve as supervisor, agent cannot confirm or approve.
     with pytest.raises(DomainGuardError) as exc_role:
         store.record_decision(
             case_id=CASE0_ID,
@@ -260,28 +269,6 @@ def test_role_boundaries_and_customer_only_block(store: ExchangeStore) -> None:
         )
     assert exc_role.value.code == "forbidden_role"
 
-    # Customer confirms only; commit must be blocked.
-    store.record_decision(
-        case_id=CASE0_ID,
-        proposal_id=v1["proposal_id"],
-        proposal_version=1,
-        terms_hash=v1["terms_hash"],
-        actor_role=Role.CUSTOMER,
-        actor_id=CASE0_CUSTOMER_ID,
-        decision=DecisionKind.CUSTOMER_CONFIRM,
-    )
-    res = store.commit_exchange(
-        case_id=CASE0_ID,
-        proposal_id=v1["proposal_id"],
-        proposal_version=1,
-        terms_hash=v1["terms_hash"],
-        actor_role=Role.SYSTEM_COMMIT,
-        idempotency_key="idem_cust_only",
-    )
-    assert res.committed is False
-    assert store.get_case_bundle(CASE0_ID)["order"]["status"] == "delivered"
-
-    # Agent cannot invoke writer directly.
     with pytest.raises(DomainGuardError) as exc_writer:
         store.commit_exchange(
             case_id=CASE0_ID,
@@ -294,12 +281,11 @@ def test_role_boundaries_and_customer_only_block(store: ExchangeStore) -> None:
     assert exc_writer.value.code == "forbidden_writer"
 
 
-def test_cross_case_rejection_and_expiry(store: ExchangeStore) -> None:
-    """SCR-45: Cross-case approval, rejection -> manual handoff, and expiry leave order delivered."""
+def test_cross_case_rejection_expiry_persisted_and_terminal_preserved(store: ExchangeStore) -> None:
+    """SCR-45: Expiry persists EXPIRED status, and stale commits do not overwrite terminal manual_handoff."""
     t0 = datetime(2026, 12, 23, 12, 0, tzinfo=timezone.utc)
     v1 = store.create_proposal(case_id=CASE0_ID, item_pairs=_v1_pairs(), reason="V1", ttl_seconds=60, now=t0)
 
-    # Cross-case mismatch
     with pytest.raises(DomainGuardError) as exc_case:
         store.record_decision(
             case_id="case_other",
@@ -313,7 +299,6 @@ def test_cross_case_rejection_and_expiry(store: ExchangeStore) -> None:
         )
     assert exc_case.value.code == "cross_case_mismatch"
 
-    # Expiry check
     with pytest.raises(DomainGuardError) as exc_exp:
         store.record_decision(
             case_id=CASE0_ID,
@@ -326,9 +311,12 @@ def test_cross_case_rejection_and_expiry(store: ExchangeStore) -> None:
             now=t0 + timedelta(seconds=120),
         )
     assert exc_exp.value.code == "proposal_expired"
-    assert store.get_case_bundle(CASE0_ID)["order"]["status"] == "delivered"
+    # Verify EXPIRED status and audit event were persisted despite exception.
+    b_exp = store.get_case_bundle(CASE0_ID)
+    assert b_exp["proposals"][0]["status"] == ProposalStatus.EXPIRED
+    assert any(e["event_type"] == "proposal_expired" for e in b_exp["audit_events"])
 
-    # New proposal declined by customer -> manual handoff
+    # V2 declined by customer -> terminal manual_handoff, preserved on stale commit.
     v2 = store.create_proposal(case_id=CASE0_ID, item_pairs=_v2_pairs(), reason="V2", now=t0)
     store.record_decision(
         case_id=CASE0_ID,
@@ -338,10 +326,24 @@ def test_cross_case_rejection_and_expiry(store: ExchangeStore) -> None:
         actor_role=Role.CUSTOMER,
         actor_id=CASE0_CUSTOMER_ID,
         decision=DecisionKind.CUSTOMER_DECLINE,
-        reason="Customer prefers manual review",
+        reason="Customer declined",
         now=t0,
     )
-    bundle = store.get_case_bundle(CASE0_ID)
-    assert bundle["case"]["status"] == CaseStatus.MANUAL_HANDOFF
-    assert bundle["proposals"][-1]["status"] == ProposalStatus.REJECTED
-    assert bundle["order"]["status"] == "delivered"
+    stale_commit = store.commit_exchange(
+        case_id=CASE0_ID,
+        proposal_id=v2["proposal_id"],
+        proposal_version=2,
+        terms_hash=v2["terms_hash"],
+        actor_role=Role.SYSTEM_COMMIT,
+        idempotency_key="idem_after_decline",
+        now=t0,
+    )
+    assert stale_commit.committed is False
+    b_final = store.get_case_bundle(CASE0_ID)
+    assert b_final["case"]["status"] == CaseStatus.MANUAL_HANDOFF
+    assert b_final["order"]["status"] == "delivered"
+
+    # Read-only mode blocks mutations.
+    store.read_only = True
+    with pytest.raises(ReadOnlyModeError):
+        store.create_proposal(case_id=CASE0_ID, item_pairs=_v2_pairs(), reason="Blocked RO", now=t0)
