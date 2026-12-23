@@ -1,0 +1,22 @@
+# Exchange Replay — Design & Invariants
+
+## Architecture
+
+Exchange Replay separates **agent reasoning & read adapters** from the **authoritative order & approval domain**:
+
+1. **Read-Only MCP Server (`src/exchange_replay/mcp_server.py`)**: Exposes `find_customer`, `get_order`, `search_catalog`, `get_variant_availability`, and `get_policy_rules`. It has zero write or approval tools.
+2. **Bounded LangGraph Workflow (`src/exchange_replay/agent/graph.py`)**: Uses `SqliteSaver` durable checkpoints and a step budget (`max_steps=8`). The `await_approvals` node calls `interrupt()` with **no side effects**; on resume, the graph reads authoritative state from SQLite.
+3. **Transactional Order Writer (`src/exchange_replay/domain/db.py`)**: Executes `BEGIN IMMEDIATE` in SQLite to atomically revalidate every invariant and write the order mutation, decision consumption, `committed` audit event, and unique `receipt` once.
+4. **Demo-Only Fault Adapter (`src/exchange_replay/domain/faults.py`)**: Isolated behind `Role.DEMO_FAULT` to toggle variant availability after V1 approval.
+
+## State Transitions & Invariant Table
+
+| Invariant | Enforcement Layer | Behavior on Violation |
+| --- | --- | --- |
+| Agent cannot approve or write | MCP tool surface + `Role` check | `403 forbidden_role` / `forbidden_writer` |
+| Customer confirms before supervisor | `record_decision` | `409 missing_customer_confirmation` |
+| Cross-case isolation | `record_decision` & `commit_exchange` | `403 cross_case_mismatch` |
+| Immutable expiring proposal | `version` + `terms_hash` + `expires_at` | `409 stale_proposal_version` / `proposal_expired` |
+| Stock & price revalidation at commit | `commit_exchange` inside `BEGIN IMMEDIATE` | 0 order writes, `blocked` audit event, case moves to `needs_new_confirmation` |
+| Post-commit restart & retry safety | `receipts(proposal_id, idempotency_key)` + `SqliteSaver` | Returns stored receipt (`idempotent_replay=True`), 0 extra writes |
+| Decline or unresolved case | `CUSTOMER_DECLINE` / `SUPERVISOR_REJECT` / budget cap | Order stays `delivered`, case moves to `manual_handoff` |

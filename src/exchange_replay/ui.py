@@ -1,0 +1,214 @@
+"""Server-rendered HTML supervisor queue for Exchange Replay."""
+
+from __future__ import annotations
+
+import html
+from typing import Any
+
+
+def _fmt_dollars(cents: int) -> str:
+    return f"${cents / 100:.2f}"
+
+
+def _esc(val: Any) -> str:
+    return html.escape(str(val if val is not None else ""))
+
+
+def render_queue_page(cases: list[dict[str, Any]], selected: dict[str, Any] | None = None) -> str:
+    """Render the supervisor operator queue with side-by-side V1/V2 diff, audit, and receipt."""
+    status_buckets = [
+        ("awaiting_review", "Awaiting Review"),
+        ("needs_new_confirmation", "Needs New Confirmation"),
+        ("manual_handoff", "Manual Handoff"),
+        ("completed", "Completed"),
+        ("open", "Open"),
+    ]
+
+    sidebar_items = []
+    for key, label in status_buckets:
+        bucket_cases = [c for c in cases if c["status"] == key]
+        cards = "".join(
+            f'<a class="case-link {"active" if selected and selected["case"]["case_id"] == c["case_id"] else ""}" '
+            f'href="/?case_id={_esc(c["case_id"])}">'
+            f'<strong>{_esc(c["case_id"])}</strong> · Order <code>{_esc(c["order_id"])}</code>'
+            f'</a>'
+            for c in bucket_cases
+        ) or '<div class="empty">None</div>'
+        sidebar_items.append(
+            f'<div class="bucket"><div class="bucket-title">{_esc(label)} ({len(bucket_cases)})</div>{cards}</div>'
+        )
+
+    detail_html = '<div class="card"><p>Select a case from the queue or start Case 0 replay.</p></div>'
+    if selected is not None:
+        case = selected["case"]
+        order = selected["order"]
+        customer = selected["customer"]
+        proposals = selected["proposals"]
+        receipt = selected["receipt"]
+        audits = selected["audit_events"]
+
+        v1 = next((p for p in proposals if p["version"] == 1), None)
+        v2 = next((p for p in proposals if p["version"] == 2), None)
+
+        def render_proposal_card(prop: dict[str, Any]) -> str:
+            is_obsolete = prop["status"] in ("blocked", "superseded", "expired", "rejected", "committed")
+            disabled_attr = "disabled" if is_obsolete else ""
+            pairs_rows = "".join(
+                f"<tr><td>{_esc(p['old_title'])} ({_fmt_dollars(p['old_price_cents'])})</td>"
+                f"<td>→</td>"
+                f"<td>{_esc(p['new_title'])} ({_fmt_dollars(p['new_price_cents'])})</td></tr>"
+                for p in prop["item_pairs"]
+            )
+            return f"""
+            <div class="proposal-card status-{_esc(prop['status'])}">
+              <div class="prop-header">
+                <h3>Proposal V{_esc(prop['version'])}</h3>
+                <span class="badge badge-{_esc(prop['status'])}">{_esc(prop['status'])}</span>
+              </div>
+              <div class="refund-hero">{_fmt_dollars(prop['refund_cents'])} <small>simulated refund to {_esc(prop['payment_masked'])}</small></div>
+              <p class="reason">{_esc(prop['reason'])}</p>
+              <table class="diff-table">
+                <thead><tr><th>Original Item</th><th></th><th>Replacement Item</th></tr></thead>
+                <tbody>{pairs_rows}</tbody>
+              </table>
+              <div class="meta">ID: <code>{_esc(prop['proposal_id'])}</code> · Terms: <code>{_esc(prop['terms_hash'][:12])}…</code></div>
+              <div class="actions">
+                <form method="post" action="/ui/cases/{_esc(case['case_id'])}/customer-confirm">
+                  <input type="hidden" name="proposal_id" value="{_esc(prop['proposal_id'])}">
+                  <input type="hidden" name="proposal_version" value="{_esc(prop['version'])}">
+                  <input type="hidden" name="terms_hash" value="{_esc(prop['terms_hash'])}">
+                  <button type="submit" {disabled_attr}>Customer Confirm V{_esc(prop['version'])}</button>
+                </form>
+                <form method="post" action="/ui/cases/{_esc(case['case_id'])}/supervisor-approve">
+                  <input type="hidden" name="proposal_id" value="{_esc(prop['proposal_id'])}">
+                  <input type="hidden" name="proposal_version" value="{_esc(prop['version'])}">
+                  <input type="hidden" name="terms_hash" value="{_esc(prop['terms_hash'])}">
+                  <button type="submit" class="primary" {disabled_attr}>Supervisor Approve V{_esc(prop['version'])}</button>
+                </form>
+                <form method="post" action="/ui/cases/{_esc(case['case_id'])}/supervisor-reject">
+                  <input type="hidden" name="proposal_id" value="{_esc(prop['proposal_id'])}">
+                  <input type="hidden" name="proposal_version" value="{_esc(prop['version'])}">
+                  <input type="hidden" name="terms_hash" value="{_esc(prop['terms_hash'])}">
+                  <button type="submit" class="danger" {disabled_attr}>Reject → Manual Handoff</button>
+                </form>
+              </div>
+            </div>
+            """
+
+        comparison_html = ""
+        if v1 or v2:
+            cards = []
+            if v1:
+                cards.append(render_proposal_card(v1))
+            if v2:
+                cards.append(render_proposal_card(v2))
+            comparison_html = f'<div class="compare-grid">{"".join(cards)}</div>'
+
+        receipt_html = ""
+        if receipt:
+            receipt_html = f"""
+            <div class="card receipt-box">
+              <h3>Committed Receipt</h3>
+              <p><strong>Receipt ID:</strong> <code>{_esc(receipt['receipt_id'])}</code> ·
+                 <strong>Refund:</strong> {_fmt_dollars(receipt['refund_cents'])} ·
+                 <strong>Payment:</strong> {_esc(receipt['payment_masked'])} ·
+                 <strong>Proposal:</strong> V{_esc(receipt['proposal_version'])}</p>
+            </div>
+            """
+
+        audit_rows = "".join(
+            f"<tr><td><code>{_esc(a['event_type'])}</code></td>"
+            f"<td>{_esc(a['actor_role'])}</td>"
+            f"<td>{_esc(a['reason'])}</td>"
+            f"<td><code>{_esc(a['created_at'][:19])}</code></td></tr>"
+            for a in audits
+        )
+
+        detail_html = f"""
+        <div class="card">
+          <div class="case-top">
+            <div>
+              <h2>Case {_esc(case['case_id'])} · Order <code>{_esc(order['order_id'])}</code></h2>
+              <p>Customer: <strong>{_esc(customer['name'])}</strong> ({_esc(customer['email_masked'])}) ·
+                 Order Status: <span class="badge">{_esc(order['status'])} (v{_esc(order['version'])})</span> ·
+                 Case Queue: <span class="badge">{_esc(case['status'])}</span></p>
+            </div>
+            <div class="top-controls">
+              <form method="post" action="/ui/cases/{_esc(case['case_id'])}/commit">
+                <button type="submit" class="primary">Run Server Commit / Resume</button>
+              </form>
+              <form method="post" action="/ui/demo/stock-fault">
+                <input type="hidden" name="case_id" value="{_esc(case['case_id'])}">
+                <button type="submit" class="warn">Demo Fault: Sell Out No-Backlight</button>
+              </form>
+              <a class="btn-link" href="/api/cases/{_esc(case['case_id'])}/trace" target="_blank">Redacted Trace JSON</a>
+            </div>
+          </div>
+          {receipt_html}
+          {comparison_html}
+          <div class="audit-section">
+            <h3>Audit History</h3>
+            <table class="audit-table">
+              <thead><tr><th>Event</th><th>Role</th><th>Reason</th><th>Timestamp (UTC)</th></tr></thead>
+              <tbody>{audit_rows}</tbody>
+            </table>
+          </div>
+        </div>
+        """
+
+    return f"""<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Exchange Replay · Supervisor Queue</title>
+  <style>
+    :root {{ --bg:#f7f8fa; --card:#ffffff; --line:#dde2ea; --fg:#111827; --muted:#4b5563; --accent:#1d4ed8; --warn:#b45309; --danger:#b91c1c; --ok:#047857; }}
+    body {{ font-family: system-ui, -apple-system, sans-serif; background: var(--bg); color: var(--fg); margin: 0; }}
+    header {{ background: #0f172a; color: #fff; padding: 14px 24px; display:flex; justify-content:space-between; align-items:center; }}
+    header h1 {{ margin: 0; font-size: 18px; }}
+    .layout {{ display: grid; grid-template-columns: 280px 1fr; gap: 20px; padding: 20px 24px; max-width: 1360px; margin: 0 auto; }}
+    .sidebar, .card {{ background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 16px; }}
+    .bucket {{ margin-bottom: 16px; }}
+    .bucket-title {{ font-size: 12px; font-weight: 700; text-transform: uppercase; color: var(--muted); margin-bottom: 6px; }}
+    .case-link {{ display:block; padding: 8px 10px; border-radius: 6px; text-decoration:none; color: var(--fg); border: 1px solid transparent; margin-bottom:4px; }}
+    .case-link.active {{ background: #eff6ff; border-color: #93c5fd; }}
+    .empty {{ font-size: 13px; color: var(--muted); padding: 4px 10px; }}
+    .case-top {{ display:flex; justify-content:space-between; align-items:flex-start; gap: 16px; flex-wrap:wrap; border-bottom:1px solid var(--line); padding-bottom: 12px; margin-bottom: 16px; }}
+    .top-controls {{ display:flex; gap: 8px; flex-wrap:wrap; align-items:center; }}
+    .compare-grid {{ display:grid; grid-template-columns: repeat(auto-fit, minmax(340px, 1fr)); gap: 16px; margin-bottom: 20px; }}
+    .proposal-card {{ border: 1px solid var(--line); border-radius: 8px; padding: 14px; background: #fcfcfd; }}
+    .proposal-card.status-blocked, .proposal-card.status-superseded {{ opacity: 0.72; background: #fffbeb; border-color: #fcd34d; }}
+    .proposal-card.status-committed {{ background: #ecfdf5; border-color: #6ee7b7; }}
+    .prop-header {{ display:flex; justify-content:space-between; align-items:center; }}
+    .refund-hero {{ font-size: 24px; font-weight: 700; margin: 8px 0 4px; color: var(--accent); }}
+    .refund-hero small {{ font-size: 13px; font-weight: 400; color: var(--muted); }}
+    .badge {{ display:inline-block; padding: 2px 8px; border-radius: 999px; font-size: 12px; font-weight: 600; background: #e5e7eb; }}
+    .badge-blocked, .badge-rejected {{ background: #fef3c7; color: var(--warn); }}
+    .badge-committed, .badge-approved {{ background: #d1fae5; color: var(--ok); }}
+    .diff-table, .audit-table {{ width: 100%; border-collapse: collapse; font-size: 13px; margin: 10px 0; }}
+    .diff-table th, .diff-table td, .audit-table th, .audit-table td {{ text-align:left; padding: 6px 8px; border-bottom: 1px solid var(--line); }}
+    .actions {{ display:flex; gap: 8px; flex-wrap:wrap; margin-top: 12px; }}
+    button, .btn-link {{ padding: 7px 12px; border-radius: 6px; border: 1px solid var(--line); background: #fff; cursor: pointer; font-size: 13px; font-weight: 600; text-decoration:none; color: var(--fg); }}
+    button.primary {{ background: var(--accent); color: #fff; border-color: var(--accent); }}
+    button.warn {{ background: #fef3c7; color: var(--warn); border-color: #f59e0b; }}
+    button.danger {{ background: #fee2e2; color: var(--danger); border-color: #fca5a5; }}
+    button:disabled {{ opacity: 0.45; cursor: not-allowed; }}
+    .receipt-box {{ background: #ecfdf5; border-color: #6ee7b7; margin-bottom: 16px; }}
+    .meta {{ font-size: 12px; color: var(--muted); }}
+  </style>
+</head>
+<body>
+  <header>
+    <h1>Exchange Replay · Approval-Gated Retail Exchange Queue</h1>
+    <span>Local Sandbox · Simulated Benchmark Data Only</span>
+  </header>
+  <div class="layout">
+    <aside class="sidebar">
+      {''.join(sidebar_items)}
+    </aside>
+    <main>
+      {detail_html}
+    </main>
+  </div>
+</body>
+</html>"""

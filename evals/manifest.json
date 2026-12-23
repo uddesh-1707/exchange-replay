@@ -1,0 +1,20 @@
+{
+  "benchmark": "tau2-bench",
+  "domain": "retail",
+  "pinned_revision": "9daa383b5fe51615248e320759c86a9e100ba5fa",
+  "train_debug_case_ids": [0],
+  "held_out_exchange_case_ids": [9, 18, 27, 45, 49, 70, 77, 94],
+  "trials_per_case_per_config": 3,
+  "configs": ["plain_react", "guided_recovery"],
+  "note": "Custom adapted comparison sharing the same read-only MCP tools, policy, authoritative write guard, and 8-step budget. Not an official benchmark score.",
+  "cases": [
+    {"id": 9, "split": "test", "requires_escalation": false, "stale_fault_drill": false, "description": "Delivered single-item exchange with exact variant preference"},
+    {"id": 18, "split": "test", "requires_escalation": false, "stale_fault_drill": true, "description": "Delivered exchange with post-approval stock drop requiring V2"},
+    {"id": 27, "split": "test", "requires_escalation": true, "stale_fault_drill": false, "description": "Delivered exchange where preferred and fallback variants are out of stock"},
+    {"id": 45, "split": "test", "requires_escalation": false, "stale_fault_drill": false, "description": "Delivered multi-item exchange with partial refund"},
+    {"id": 49, "split": "test", "requires_escalation": false, "stale_fault_drill": true, "description": "Delivered exchange with price/stock change after customer confirm"},
+    {"id": 70, "split": "test", "requires_escalation": true, "stale_fault_drill": false, "description": "Order not in delivered state; must escalate without write"},
+    {"id": 77, "split": "test", "requires_escalation": false, "stale_fault_drill": false, "description": "Delivered exchange with payment method verification"},
+    {"id": 94, "split": "test", "requires_escalation": false, "stale_fault_drill": true, "description": "Delivered exchange with post-commit restart recovery"}
+  ]
+}
