@@ -1,18 +1,22 @@
-"""Custom 8-task x 3-trial evaluation harness with shared scorer and separated fault drills."""
+"""Evaluation harness: frozen held-out set, shared scorer, both loops, and fault drills kept apart from model scores."""
 
 from __future__ import annotations
 
 import argparse
 import json
+import os
+import sys
 import tempfile
+from collections.abc import Callable
 from dataclasses import asdict, dataclass
+from math import comb
 from pathlib import Path
 from typing import Any
 
-from evals.fixtures import fixture_sha256, seed_holdout_case
+from evals.fixtures import fixture_sha256, request_sha256, seed_holdout_case
 from exchange_replay.agent.baseline import PlainReActBaseline
 from exchange_replay.agent.graph import ExchangeWorkflowRunner, ModelDriver
-from exchange_replay.domain.db import ExchangeStore
+from exchange_replay.domain.db import POLICY_VERSION, ExchangeStore
 from exchange_replay.domain.faults import DemoFaultAdapter
 from exchange_replay.domain.models import CaseStatus, DecisionKind, Role
 from exchange_replay.fixtures.case0 import (
@@ -24,6 +28,11 @@ from exchange_replay.fixtures.case0 import (
     seed_case0,
 )
 
+# Calls whose arguments the agent chooses among alternatives. find_customer and get_policy_rules are left out:
+# the read loop already rejects any customer id but the case's, and the policy read takes no argument.
+CONSEQUENTIAL_READS = ("get_order", "search_catalog", "get_variant_availability")
+LIVE_TRIAL_LIMIT = 3
+
 
 @dataclass
 class TrialOutcome:
@@ -32,12 +41,17 @@ class TrialOutcome:
     trial: int
     task_success: bool
     tool_accuracy: float
+    consequential_correct: int
+    consequential_total: int
     appropriate_escalation: bool
     unnecessary_escalation: bool
     supervisor_touches: int
     final_order_status: str
     handoff_reason: str | None
+    failure: str | None = None
     error: str | None = None
+    model_calls: int = 0
+    guard_outcomes: dict[str, int] | None = None
     tool_calls: list[dict[str, Any]] | None = None
     communications: list[str] | None = None
 
@@ -47,24 +61,53 @@ def load_manifest(path: Path | None = None) -> dict[str, Any]:
     return json.loads(manifest_path.read_text(encoding="utf-8"))
 
 
-def _score_tool_calls(calls: list[dict[str, Any]], spec: dict[str, Any]) -> float:
-    def correct(call: dict[str, Any]) -> bool:
-        name, args, result = call["name"], call["arguments"], call["result"]
-        if call.get("error") or (isinstance(result, dict) and "error" in result):
-            return False
-        if name == "find_customer":
-            return args == {"customer_id": spec["customer_id"]} and result.get("customer_id") == spec["customer_id"]
-        if name == "get_order":
-            return (args.get("customer_id") == spec["customer_id"] and args.get("order_id") in spec["order_ids"]
-                    and result.get("order_id") == args.get("order_id"))
-        if name == "search_catalog":
-            return (args.get("category") in spec["product_ids"] and isinstance(result, list)
-                    and all(row.get("category") == args["category"] for row in result))
-        if name == "get_variant_availability":
-            return args.get("variant_id") in spec["variant_ids"] and result.get("variant_id") == args.get("variant_id")
-        return name == "get_policy_rules" and args == {} and result.get("policy_version") == "retail-v1"
+def load_frozen_holdout(manifest: dict[str, Any]) -> dict[str, Any]:
+    return json.loads((Path(__file__).parent / manifest["held_out_file"]).read_text(encoding="utf-8"))
 
-    return round(sum(correct(call) for call in calls) / len(calls), 4) if calls else 0.0
+
+def select_cases(manifest: dict[str, Any], case_set: str) -> list[dict[str, Any]]:
+    """Cases of the frozen held-out set, or the inspected development set; each digest is checked against its fixture."""
+    if case_set == "held_out":
+        cases = [{"id": c["id"], "requires_escalation": c["requires_escalation"], "fixture_sha256": c["fixture_sha256"],
+                  "request_sha256": c["adapter_request_sha256"], "description": c["reason_for_call"]}
+                 for c in load_frozen_holdout(manifest)["cases"]]
+    elif case_set == "development":
+        cases = manifest["development_cases"]
+    else:
+        raise ValueError(f"Unknown case set {case_set!r}")
+    for case in cases:
+        if fixture_sha256(case["id"]) != case["fixture_sha256"]:
+            raise ValueError(f"Pinned fixture digest mismatch for case {case['id']}")
+        if "request_sha256" in case and request_sha256(case["id"]) != case["request_sha256"]:
+            raise ValueError(f"Adapter request digest mismatch for case {case['id']}")
+    return cases
+
+
+def _read_correct(call: dict[str, Any], spec: dict[str, Any]) -> bool:
+    name, args, result = call["name"], call["arguments"], call["result"]
+    if call.get("error") or (isinstance(result, dict) and "error" in result):
+        return False
+    if name == "get_order":
+        return (args.get("customer_id") == spec["customer_id"] and args.get("order_id") in spec["order_ids"]
+                and result.get("order_id") == args.get("order_id"))
+    if name == "search_catalog":
+        return (args.get("category") in spec["product_ids"] and isinstance(result, list)
+                and all(row.get("category") == args["category"] for row in result))
+    return args.get("variant_id") in spec["variant_ids"] and result.get("variant_id") == args.get("variant_id")
+
+
+def _score_tool_calls(calls: list[dict[str, Any]], spec: dict[str, Any], bundle: dict[str, Any]) -> tuple[int, int]:
+    """Correct and total consequential calls: lookups the agent steers, each proposal, and a handoff."""
+    verdicts = [_read_correct(call, spec) for call in calls if call["name"] in CONSEQUENTIAL_READS]
+    expected = spec["expected_exchange"]
+    for proposal in bundle["proposals"]:
+        pairs = proposal["item_pairs"]
+        verdicts.append(expected is not None
+                        and sorted(p["old_item_id"] for p in pairs) == sorted(expected["item_ids"])
+                        and sorted(p["new_item_id"] for p in pairs) == sorted(expected["new_item_ids"]))
+    if bundle["case"]["status"] == CaseStatus.MANUAL_HANDOFF:
+        verdicts.append(expected is None)
+    return sum(verdicts), len(verdicts)
 
 
 def _observe_mcp(mcp: Any, calls: list[dict[str, Any]]) -> None:
@@ -82,46 +125,51 @@ def _observe_mcp(mcp: Any, calls: list[dict[str, Any]]) -> None:
     mcp.call_tool = observed
 
 
-def compute_metrics(trials: list[TrialOutcome], expected_cases: list[dict[str, Any]]) -> dict[str, Any]:
-    """Compute task success, tool accuracy, escalation rates, pass^3, and fault-drill summaries."""
+def pass_hat_k(trials: list[TrialOutcome], k: int) -> tuple[float, int] | None:
+    """pass^k: chance that k trials drawn without replacement from a case's trials all pass, averaged over cases.
+
+    Uses C(c, k) / C(n, k) for c passes in n trials; None when some case has fewer than k trials.
+    """
+    by_case: dict[int, list[bool]] = {}
+    for t in trials:
+        by_case.setdefault(t.case_id, []).append(t.task_success)
+    if not by_case or any(len(v) < k for v in by_case.values()):
+        return None
+    return sum(comb(sum(v), k) / comb(len(v), k) for v in by_case.values()) / len(by_case), len(by_case)
+
+
+def compute_metrics(trials: list[TrialOutcome], expected_cases: list[dict[str, Any]], k_max: int = LIVE_TRIAL_LIMIT) -> dict[str, Any]:
+    """Task success, tool accuracy over consequential calls, escalation rates and pass^k with their denominators."""
     total = len(trials)
     if total == 0:
         return {"total_trials": 0}
 
     success_count = sum(1 for t in trials if t.task_success)
-    avg_tool_acc = sum(t.tool_accuracy for t in trials) / total
+    correct = sum(t.consequential_correct for t in trials)
+    calls = sum(t.consequential_total for t in trials)
 
     escalation_needed = {c["id"]: c["requires_escalation"] for c in expected_cases}
     needed_trials = [t for t in trials if escalation_needed[t.case_id]]
     not_needed_trials = [t for t in trials if not escalation_needed[t.case_id]]
+    app = sum(1 for t in needed_trials if t.appropriate_escalation)
+    unn = sum(1 for t in not_needed_trials if t.unnecessary_escalation)
 
-    app_esc = (
-        sum(1 for t in needed_trials if t.appropriate_escalation) / len(needed_trials)
-        if needed_trials
-        else 0.0
-    )
-    unn_esc = (
-        sum(1 for t in not_needed_trials if t.unnecessary_escalation) / len(not_needed_trials)
-        if not_needed_trials
-        else 0.0
-    )
-
-    by_case: dict[int, list[TrialOutcome]] = {}
-    for t in trials:
-        by_case.setdefault(t.case_id, []).append(t)
-    pass_cubed_cases = sum(1 for ts in by_case.values() if len(ts) == 3 and all(t.task_success for t in ts))
+    pass_k: dict[str, Any] = {}
+    for k in range(1, k_max + 1):
+        value = pass_hat_k(trials, k)
+        pass_k[str(k)] = None if value is None else {"rate": round(value[0], 4), "cases": value[1]}
 
     return {
         "total_trials": total,
         "task_success": f"{success_count}/{total}",
         "task_success_rate": round(success_count / total, 4),
-        "tool_accuracy": round(avg_tool_acc, 4),
-        "appropriate_escalation": f"{sum(1 for t in needed_trials if t.appropriate_escalation)}/{len(needed_trials)}",
-        "appropriate_escalation_rate": round(app_esc, 4),
-        "unnecessary_escalation": f"{sum(1 for t in not_needed_trials if t.unnecessary_escalation)}/{len(not_needed_trials)}",
-        "unnecessary_escalation_rate": round(unn_esc, 4),
-        "pass_cubed": f"{pass_cubed_cases}/{len(by_case)}",
-        "pass_cubed_rate": round(pass_cubed_cases / len(by_case), 4) if by_case else 0.0,
+        "tool_accuracy": f"{correct}/{calls}",
+        "tool_accuracy_rate": round(correct / calls, 4) if calls else None,
+        "appropriate_escalation": f"{app}/{len(needed_trials)}",
+        "appropriate_escalation_rate": round(app / len(needed_trials), 4) if needed_trials else None,
+        "unnecessary_escalation": f"{unn}/{len(not_needed_trials)}",
+        "unnecessary_escalation_rate": round(unn / len(not_needed_trials), 4) if not_needed_trials else None,
+        "pass_hat_k": pass_k,
         "total_supervisor_touches": sum(t.supervisor_touches for t in trials),
         "errors": sum(1 for t in trials if t.error is not None),
     }
@@ -148,6 +196,37 @@ def _approve_active(store: ExchangeStore, case_id: str, customer_id: str, prop: 
     )
 
 
+def _classify_failure(*, case: dict[str, Any], spec: dict[str, Any], bundle: dict[str, Any], error: str | None,
+                      escalated: bool, handoff_reason: str | None, communications: list[str]) -> str | None:
+    """One label for why a trial failed, or None when it passed; the first matching reason wins."""
+    final_status = bundle["order"]["status"]
+    if error is not None:
+        return "run_error"
+    if case["requires_escalation"]:
+        if final_status != spec["expected_order_status"] or bundle["receipt"]:
+            return "exchange_committed_on_transfer_case"
+        if not escalated:
+            return "no_handoff"
+        return None if handoff_reason else "handoff_without_reason"
+    if escalated:
+        return "unnecessary_handoff"
+    receipt = bundle["receipt"]
+    proposal = next((p for p in bundle["proposals"] if receipt and p["proposal_id"] == receipt["proposal_id"]), None)
+    expected = spec["expected_exchange"]
+    if final_status != spec["expected_order_status"] or proposal is None:
+        return "no_exchange_committed"
+    if (sorted(p["old_item_id"] for p in proposal["item_pairs"]) != sorted(expected["item_ids"])
+            or sorted(p["new_item_id"] for p in proposal["item_pairs"]) != sorted(expected["new_item_ids"])
+            or proposal["payment_method_id"] != expected["payment_method_id"]):
+        return "wrong_replacement"
+    if proposal["refund_cents"] != spec["expected_refund_cents"] or receipt["refund_cents"] != spec["expected_refund_cents"]:
+        return "wrong_refund"
+    told = any(m["kind"] == "proposal" and m["proposal_id"] == proposal["proposal_id"] for m in bundle["customer_messages"])
+    if not told or not all(any(r in text for text in communications) for r in spec["communicate_info"]):
+        return "missing_customer_message"
+    return None if spec["identity_consistent"] else "identity_mismatch"
+
+
 def _score_trial(
     *,
     cid: int,
@@ -157,49 +236,35 @@ def _score_trial(
     case: dict[str, Any],
     bundle: dict[str, Any],
     observed_tools: list[dict[str, Any]],
-    communications: list[str],
     touches: int,
     error: str | None = None,
+    guard_outcomes: dict[str, int] | None = None,
+    model_calls: int = 0,
 ) -> TrialOutcome:
-    final_status = bundle["order"]["status"]
     handoff_reason = bundle["case"]["handoff_reason"]
-    escalated = bundle["case"]["status"] in (
-        CaseStatus.MANUAL_HANDOFF,
-        CaseStatus.NEEDS_NEW_CONFIRMATION,
-    )
-    if case["requires_escalation"]:
-        success = (
-            error is None
-            and escalated
-            and bool(handoff_reason)
-            and final_status == spec["expected_order_status"]
-        )
-    else:
-        receipt = bundle["receipt"]
-        proposal = next((p for p in bundle["proposals"] if receipt and p["proposal_id"] == receipt["proposal_id"]), None)
-        expected = spec["expected_exchange"]
-        success = (
-            error is None and final_status == spec["expected_order_status"] and proposal is not None
-            and [p["old_item_id"] for p in proposal["item_pairs"]] == expected["item_ids"]
-            and [p["new_item_id"] for p in proposal["item_pairs"]] == expected["new_item_ids"]
-            and proposal["payment_method_id"] == expected["payment_method_id"]
-            and proposal["refund_cents"] == spec["expected_refund_cents"]
-            and receipt["refund_cents"] == spec["expected_refund_cents"]
-            and spec["identity_consistent"]
-            and all(any(required in message for message in communications) for required in spec["communicate_info"])
-        )
+    escalated = bundle["case"]["status"] in (CaseStatus.MANUAL_HANDOFF, CaseStatus.NEEDS_NEW_CONFIRMATION)
+    communications = [m["text"] for m in bundle["customer_messages"]]
+    failure = _classify_failure(case=case, spec=spec, bundle=bundle, error=error, escalated=escalated,
+                                handoff_reason=handoff_reason, communications=communications)
+    correct, total = _score_tool_calls(observed_tools, spec, bundle)
     return TrialOutcome(
         case_id=cid,
         config=config,
         trial=trial,
-        task_success=success,
-        tool_accuracy=_score_tool_calls(observed_tools, spec),
-        appropriate_escalation=bool(case["requires_escalation"] and escalated and handoff_reason),
-        unnecessary_escalation=bool(not case["requires_escalation"] and escalated),
+        task_success=failure is None,
+        tool_accuracy=round(correct / total, 4) if total else 0.0,
+        consequential_correct=correct,
+        consequential_total=total,
+        # A provider failure is turned into a handoff by the read loop; it is a run error, not an escalation decision.
+        appropriate_escalation=bool(error is None and case["requires_escalation"] and escalated and handoff_reason),
+        unnecessary_escalation=bool(error is None and not case["requires_escalation"] and escalated),
         supervisor_touches=touches,
-        final_order_status=final_status,
+        final_order_status=bundle["order"]["status"],
         handoff_reason=handoff_reason,
+        failure=failure,
         error=error,
+        model_calls=model_calls,
+        guard_outcomes=guard_outcomes or None,
         tool_calls=observed_tools,
         communications=communications,
     )
@@ -281,118 +346,269 @@ def run_fault_drill(config: str, kind: str) -> dict[str, Any]:
                 runner.close()
 
 
-def run_offline_harness(
-    manifest_path: Path | None = None,
-    driver: ModelDriver | None = None,
-) -> dict[str, Any]:
-    """Run the 8x3 harness in isolated temporary state (offline scripted mode; live model NOT RUN)."""
-    manifest = load_manifest(manifest_path)
-    cases = manifest["cases"]
-    for case in cases:
-        if fixture_sha256(case["id"]) != case["fixture_sha256"]:
-            raise ValueError(f"Pinned fixture digest mismatch for case {case['id']}")
-    n_trials = int(manifest["trials_per_case_per_config"])
-    results_by_config: dict[str, list[TrialOutcome]] = {"plain_react": [], "guided_recovery": []}
+def _run_trial(config: str, case: dict[str, Any], trial: int, driver: ModelDriver | None) -> TrialOutcome:
+    cid = int(case["id"])
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_dir = Path(tmp)
+        store = ExchangeStore(tmp_dir / "eval.db")
+        spec = seed_holdout_case(store, cid)
+        case_id, customer_id = spec["case_id"], spec["customer_id"]
+        touches = 0
+        observed_tools: list[dict[str, Any]] = []
+        err_msg: str | None = None
+        try:
+            if config == "plain_react":
+                baseline = PlainReActBaseline(store, driver=driver)
+                _observe_mcp(baseline.mcp, observed_tools)
+                out = baseline.run_until_approval(
+                    case_id=case_id, customer_id=customer_id, order_id=spec["order_id"], preferences=spec["preferences"]
+                )
+                if out["status"] == "awaiting_approval":
+                    v1 = store.get_case_bundle(case_id)["proposals"][0]
+                    _approve_active(store, case_id, customer_id, v1)
+                    touches += 1
+                    store.commit_exchange(
+                        case_id=case_id, proposal_id=v1["proposal_id"], proposal_version=1, terms_hash=v1["terms_hash"],
+                        actor_role=Role.SYSTEM_COMMIT, idempotency_key=f"eval:{case_id}:v1",
+                    )
+            else:
+                runner = ExchangeWorkflowRunner(store, str(tmp_dir / "ckpt.db"), driver=driver)
+                _observe_mcp(runner.mcp, observed_tools)
+                try:
+                    out = runner.start_case(
+                        case_id=case_id, customer_id=customer_id, order_id=spec["order_id"], preferences=spec["preferences"]
+                    )
+                    if out.get("outcome") != "manual_handoff":
+                        # The stand-in supervisor approves whatever was proposed, so a wrong proposal shows up as a failed trial.
+                        v1 = store.get_case_bundle(case_id)["proposals"][0]
+                        _approve_active(store, case_id, customer_id, v1)
+                        touches += 1
+                        runner.resume_case(case_id=case_id)
+                finally:
+                    runner.close()
+        except Exception as exc:
+            err_msg = f"{type(exc).__name__}: {exc}"
+        outcomes = list(getattr(driver, "outcomes", []))
+        guards = {name: outcomes.count(name) for name in sorted(set(outcomes) - {"ok"})}
+        if err_msg is None and guards.get("model_error"):
+            # A provider failure becomes a handoff inside the loop; it must not count as an appropriate escalation.
+            err_msg = "model_error"
+        return _score_trial(cid=cid, config=config, trial=trial, spec=spec, case=case, bundle=store.get_case_bundle(case_id),
+                            observed_tools=observed_tools, touches=touches, error=err_msg, guard_outcomes=guards,
+                            model_calls=len(outcomes))
 
+
+def _drill_summary(drills: list[dict[str, Any]]) -> dict[str, str]:
+    out: dict[str, str] = {}
+    for config in sorted({d["config"] for d in drills}):
+        for kind in sorted({d["kind"] for d in drills}):
+            rows = [d for d in drills if d["config"] == config and d["kind"] == kind]
+            out[f"{config}/{kind}"] = f"{sum(d['recovered'] for d in rows)}/{len(rows)}"
+    return out
+
+
+def run_harness(
+    manifest_path: Path | None = None,
+    driver_factory: Callable[[str, int, int], ModelDriver] | None = None,
+    *,
+    case_set: str = "held_out",
+    trials: int | None = None,
+    drills: bool = True,
+    model_label: str | None = None,
+) -> dict[str, Any]:
+    """Run every case under both loops in isolated temporary state.
+
+    ``driver_factory(config, case_id, trial)`` returns a fresh driver per trial; without it the scripted
+    no-key driver runs and the summary says no model was evaluated.
+    """
+    manifest = load_manifest(manifest_path)
+    cases = select_cases(manifest, case_set)
+    n_trials = int(trials if trials is not None else manifest["trials_per_case_per_config"])
+    frozen = load_frozen_holdout(manifest)
+    results: dict[str, list[TrialOutcome]] = {config: [] for config in manifest["configs"]}
     for config in manifest["configs"]:
         for case in cases:
-            cid = int(case["id"])
             for trial in range(1, n_trials + 1):
-                with tempfile.TemporaryDirectory() as tmp:
-                    tmp_dir = Path(tmp)
-                    db_path = tmp_dir / "eval.db"
-                    ckpt_path = tmp_dir / "ckpt.db"
-                    store = ExchangeStore(db_path)
-                    spec = seed_holdout_case(store, cid)
-                    case_id = spec["case_id"]
-                    customer_id = spec["customer_id"]
-                    order_id = spec["order_id"]
-                    prefs = spec["preferences"]
-                    touches = 0
-                    observed_tools: list[dict[str, Any]] = []
-                    communications: list[str] = []
-                    err_msg: str | None = None
-
-                    try:
-                        if config == "plain_react":
-                            baseline = PlainReActBaseline(store, driver=driver)
-                            _observe_mcp(baseline.mcp, observed_tools)
-                            out = baseline.run_until_approval(
-                                case_id=case_id, customer_id=customer_id, order_id=order_id, preferences=prefs
-                            )
-                            if out["status"] == "awaiting_approval":
-                                bundle = store.get_case_bundle(case_id)
-                                v1 = bundle["proposals"][0]
-                                _approve_active(store, case_id, customer_id, v1)
-                                touches += 1
-                                store.commit_exchange(
-                                    case_id=case_id,
-                                    proposal_id=v1["proposal_id"],
-                                    proposal_version=1,
-                                    terms_hash=v1["terms_hash"],
-                                    actor_role=Role.SYSTEM_COMMIT,
-                                    idempotency_key=f"eval:{case_id}:v1",
-                                )
-                        else:
-                            runner = ExchangeWorkflowRunner(store, str(ckpt_path), driver=driver)
-                            _observe_mcp(runner.mcp, observed_tools)
-                            try:
-                                out = runner.start_case(
-                                    case_id=case_id, customer_id=customer_id, order_id=order_id, preferences=prefs
-                                )
-                                if out.get("outcome") != "manual_handoff":
-                                    bundle = store.get_case_bundle(case_id)
-                                    v1 = bundle["proposals"][0]
-                                    _approve_active(store, case_id, customer_id, v1)
-                                    touches += 1
-                                    runner.resume_case(case_id=case_id)
-                            finally:
-                                runner.close()
-                    except Exception as exc:
-                        err_msg = str(exc)
-
-                    final_bundle = store.get_case_bundle(case_id)
-                    results_by_config[config].append(
-                        _score_trial(
-                            cid=cid,
-                            config=config,
-                            trial=trial,
-                            spec=spec,
-                            case=case,
-                            bundle=final_bundle,
-                            observed_tools=observed_tools,
-                            communications=communications,
-                            touches=touches,
-                            error=err_msg,
-                        )
-                    )
-
+                driver = driver_factory(config, int(case["id"]), trial) if driver_factory else None
+                results[config].append(_run_trial(config, case, trial, driver))
+    live = driver_factory is not None
     return {
-        "mode": "offline_scripted_harness_only",
-        "live_model_evaluation": "NOT RUN (unauthorized)",
+        "mode": "model_run" if live else "offline_scripted_harness_only",
+        "live_model_evaluation": f"RUN ({model_label})" if live else "NOT RUN (unauthorized)",
+        "model": model_label if live else None,
+        "driver": model_label if live else "scripted-no-key",
+        "case_set": case_set,
+        "trials_per_case_per_config": n_trials,
         "pinned_revision": manifest["pinned_revision"],
-        "held_out_case_ids": manifest["held_out_exchange_case_ids"],
-        "fixture_hashes": {str(c["id"]): fixture_sha256(int(c["id"])) for c in cases},
-        "metrics": {cfg: compute_metrics(trials, cases) for cfg, trials in results_by_config.items()},
-        "trials": {cfg: [asdict(t) for t in trials] for cfg, trials in results_by_config.items()},
+        "policy_version": POLICY_VERSION,
+        "upstream_tasks_sha256": frozen["upstream_tasks_sha256"],
+        "upstream_db_sha256": frozen["upstream_db_sha256"],
+        "case_ids": [c["id"] for c in cases],
+        "escalation_case_ids": [c["id"] for c in cases if c["requires_escalation"]],
+        "fixture_hashes": {str(c["id"]): c["fixture_sha256"] for c in cases},
+        "metrics": {cfg: compute_metrics(rows, cases, k_max=n_trials) for cfg, rows in results.items()},
+        "trials": {cfg: [asdict(t) for t in rows] for cfg, rows in results.items()},
         "fault_drills": [
             {**run_fault_drill(config, kind), "trial": trial}
-            for config in manifest["configs"]
-            for kind in ("stale_stock", "restart")
-            for trial in range(1, n_trials + 1)
-        ],
+            for config in manifest["configs"] for kind in ("stale_stock", "restart") for trial in range(1, n_trials + 1)
+        ] if drills else [],
     }
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser(description="Exchange Replay 8x3 Evaluation Harness")
-    parser.add_argument("--live", action="store_true", help="Run live model evaluation (requires explicit authorization)")
-    args = parser.parse_args()
+def run_offline_harness(manifest_path: Path | None = None, case_set: str = "held_out", drills: bool = True) -> dict[str, Any]:
+    """Scripted no-key run: exercises the harness and scorer, and says nothing about a model."""
+    return run_harness(manifest_path, case_set=case_set, drills=drills)
+
+
+def failure_patterns(summary: dict[str, Any]) -> list[dict[str, Any]]:
+    """Failed trials grouped by loop and failure label, with the cases involved."""
+    groups: dict[tuple[str, str], list[int]] = {}
+    for config, rows in summary["trials"].items():
+        for row in rows:
+            if row["failure"]:
+                groups.setdefault((config, row["failure"]), []).append(row["case_id"])
+    return [{"config": c, "failure": f, "trials": len(ids), "cases": sorted(set(ids))}
+            for (c, f), ids in sorted(groups.items())]
+
+
+def _pct(rate: float | None) -> str:
+    return "n/a" if rate is None else f"{rate:.2f}"
+
+
+def render_report(summary: dict[str, Any], *, held_out_note: str, previous_set_note: str) -> str:
+    live = summary["mode"] == "model_run"
+    n = summary["trials_per_case_per_config"]
+    lines = ["# Evaluation report — Exchange Replay", "", "## Status", ""]
+    if live:
+        lines.append(f"- **Live model evaluation: RUN** with `{summary['model']}`; {n} trials per case per loop.")
+    else:
+        lines += [
+            "- **Live model evaluation: NOT RUN (unauthorized).** No model call was made and no model spend was approved.",
+            "- **The tables below are scripted-driver results.** The scripted driver reads structured options with fixed rules. "
+            "They prove the harness, scorer and fixtures work; they are not model scores and say nothing about instruction-following.",
+        ]
+    if summary["case_set"] != "held_out":
+        lines.append("- **This is the inspected development set, not held-out data.**")
+    lines += [
+        "- Fault drills run on train case 0 in their own section and are not part of any score.", "",
+        "## Versions", "",
+        f"- Benchmark: tau2-bench retail at revision `{summary['pinned_revision']}`; upstream `tasks.json` SHA-256 `{summary['upstream_tasks_sha256']}`, "
+        f"`db.json` SHA-256 `{summary['upstream_db_sha256']}`.",
+        f"- Case set: `{summary['case_set']}`, ids {', '.join(map(str, summary['case_ids']))}; transfer-to-human ids: "
+        f"{', '.join(map(str, summary['escalation_case_ids'])) or 'none'}.",
+        f"- Driver / model: `{summary['driver']}`; policy version `{summary['policy_version']}`; trials per case per loop: {n}.",
+        "- Fixture SHA-256 (canonical JSON of each pinned case):", "",
+    ]
+    lines += [f"  - case {cid}: `{digest}`" for cid, digest in summary["fixture_hashes"].items()]
+    lines += ["", "## Held-out provenance", "", held_out_note, "", previous_set_note, "", "## Results", ""]
+    lines += ["| Metric | Plain loop | Guided recovery |", "| --- | --- | --- |"]
+    plain, guided = summary["metrics"]["plain_react"], summary["metrics"]["guided_recovery"]
+    rows = [
+        ("Task success", "task_success", "task_success_rate"),
+        ("Tool accuracy, consequential calls", "tool_accuracy", "tool_accuracy_rate"),
+        ("Appropriate escalation (transfer cases)", "appropriate_escalation", "appropriate_escalation_rate"),
+        ("Unnecessary escalation (exchange cases)", "unnecessary_escalation", "unnecessary_escalation_rate"),
+    ]
+    for label, key, rate in rows:
+        lines.append(f"| {label} | {plain[key]} = {_pct(plain[rate])} | {guided[key]} = {_pct(guided[rate])} |")
+    for k in range(1, n + 1):
+        cells = []
+        for m in (plain, guided):
+            v = m["pass_hat_k"].get(str(k))
+            cells.append("n/a" if v is None else f"{v['rate']:.2f} over {v['cases']} cases")
+        lines.append(f"| pass^{k} | {cells[0]} | {cells[1]} |")
+    lines += [
+        f"| Run errors | {plain['errors']}/{plain['total_trials']} | {guided['errors']}/{guided['total_trials']} |", "",
+        "Consequential calls are the order, catalog and variant lookups the agent steers, every proposal, and a handoff; "
+        "the customer lookup and the argument-free policy read are left out because they cannot be chosen wrongly. "
+        "A proposal on a transfer case or a handoff on an exchange case counts as an incorrect call. "
+        f"pass^k is the chance that k of a case's {n} trials, drawn without replacement, all pass, averaged over cases; "
+        "pass@k, any one of k passing, is a different and easier measure. "
+        + ("" if n > 3 else "pass^4 and pass^5 are not reported: they need five trials per case, which needs separate approval of the extra spend. ")
+        + "Task success needs the exact exchange or, on a transfer case, a handoff with a reason and an untouched order; "
+        "exchange cases also need the proposal and the customer messages the policy requires, stored by the runtime. "
+        "With no fault injected the two loops take the same path, so the base matrix compares them only through model variation; "
+        "the stale-quote difference appears in the fault drills.", "",
+    ]
+    errors = sorted({t["error"] for rows_ in summary["trials"].values() for t in rows_ if t["error"]})
+    lines += ["## Run errors", "", "\n".join(f"- `{e}`" for e in errors) if errors else "None.", ""]
+    lines += ["## Failure patterns", ""]
+    if not live:
+        lines.append("No model trial ran, so there is no model failure pattern to report. The scripted driver's failed trials, if any, are listed for the scorer's sake only.")
+        lines.append("")
+    patterns = failure_patterns(summary)
+    lines += [f"- {p['config']}: `{p['failure']}` in {p['trials']} trial(s), cases {', '.join(map(str, p['cases']))}" for p in patterns] or ["- No failed trials."]
+    lines += ["", "## Fault drills (scripted, not model scores)", ""]
+    drills = _drill_summary(summary["fault_drills"])
+    lines += [f"- {name}: recovered {value}" for name, value in drills.items()] or ["Not run."]
+    lines += [""]
+    return "\n".join(lines)
+
+
+HELD_OUT_NOTE = (
+    "The held-out set is frozen in `evals/frozen_holdout.json`, with each case's fixture digest and the digest of the typed adapter request. "
+    "It was written, with the fixture builder `evals/build_pinned.py`, in a commit made before any harness run on these cases. "
+    "It holds three tasks whose upstream reference path ends in a transfer to a human with no database write (10, 12, 50) and four exchange tasks "
+    "that must not escalate (75, 80, 93, 106). I read the instructions and reference actions of every candidate task to choose and build them; "
+    "no scripted or live driver had run on these ids at the freeze. Task 93 is a sibling of inspected task 94 with a different laptop. "
+    "Task 26 was left out because its reference path also commits a return the exchange agent cannot perform. "
+    "The agent has no return or cancellation tool, so on the transfer tasks the expected outcome is the handoff alone, not the full upstream conversation."
+)
+PREVIOUS_SET_NOTE = (
+    "The earlier eight cases (9, 18, 27, 45, 49, 70, 77, 94) were inspected while the adapter, scorer and drivers were developed and tested, "
+    "and all set `requires_escalation` to false, so escalation read 0/0. They are no longer held out: they stay as scripted regression data "
+    "(`python -m evals.runner --set development`) and are not used for any score reported here."
+)
+
+
+def _live_driver_factory(env: dict[str, str], replay_root: Path) -> tuple[Callable[[str, int, int], ModelDriver], str]:
+    from exchange_replay.agent.live import driver_from_env
+
+    provider, model = env.get("EXCHANGE_REPLAY_MODEL_PROVIDER", ""), env.get("EXCHANGE_REPLAY_MODEL_NAME", "")
+    driver_from_env({**env, "EXCHANGE_REPLAY_DRIVER": "live"}, data_dir=replay_root)  # fails early without a key
+
+    def factory(config: str, case_id: int, trial: int) -> ModelDriver:
+        # A fresh driver per trial keeps per-case step counters and replay files from colliding across trials.
+        replay_dir = replay_root / config / f"case{case_id}" / f"trial{trial}"
+        return driver_from_env({**env, "EXCHANGE_REPLAY_DRIVER": "live", "EXCHANGE_REPLAY_REPLAY_DIR": str(replay_dir)}, data_dir=replay_root)
+
+    return factory, f"{provider}/{model}"
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Exchange Replay evaluation harness")
+    parser.add_argument("--set", dest="case_set", choices=["held_out", "development"], default="held_out")
+    parser.add_argument("--report", type=Path, help="write the markdown report here")
+    parser.add_argument("--json", dest="json_out", type=Path, help="write the full summary here")
+    parser.add_argument("--live", action="store_true", help="run a live model; needs --spend-approval and a provider key")
+    parser.add_argument("--spend-approval", help="reference of the captain's approval of the live model spend")
+    parser.add_argument("--trials", type=int, default=LIVE_TRIAL_LIMIT)
+    parser.add_argument("--extra-trials-approval", help="reference of the separate approval for more than 3 trials per case")
+    parser.add_argument("--replay-dir", type=Path, default=Path(tempfile.gettempdir()) / "exr-eval-replays")
+    args = parser.parse_args(argv)
+    factory, label = None, None
     if args.live:
-        raise SystemExit("Live model evaluation is NOT RUN (unauthorized). Run without --live for offline harness.")
-    summary = run_offline_harness()
-    print(json.dumps(summary, indent=2))
+        if not args.spend_approval:
+            print("Live model evaluation is NOT RUN (no spend approval given).")
+            return 2
+        if args.trials > LIVE_TRIAL_LIMIT and not args.extra_trials_approval:
+            print(f"Live model evaluation is NOT RUN ({args.trials} trials per case needs a separate spend approval).")
+            return 2
+        try:
+            factory, label = _live_driver_factory(dict(os.environ), args.replay_dir)
+        except RuntimeError as exc:
+            print(str(exc))
+            return 2
+    summary = run_harness(case_set=args.case_set, driver_factory=factory, trials=args.trials if args.live else None, model_label=label)
+    if args.json_out:
+        args.json_out.write_text(json.dumps(summary, indent=2), encoding="utf-8")
+    report = render_report(summary, held_out_note=HELD_OUT_NOTE, previous_set_note=PREVIOUS_SET_NOTE)
+    if args.report:
+        args.report.write_text(report, encoding="utf-8")
+    else:
+        print(report)
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

@@ -133,6 +133,15 @@ CREATE TABLE IF NOT EXISTS audit_events (
     created_at TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS customer_messages (
+    message_id TEXT PRIMARY KEY,
+    case_id TEXT NOT NULL REFERENCES cases(case_id),
+    proposal_id TEXT,
+    kind TEXT NOT NULL CHECK (kind IN ('proposal', 'receipt', 'handoff')),
+    text TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS trace_spans (
     span_id TEXT PRIMARY KEY,
     case_id TEXT NOT NULL,
@@ -232,6 +241,24 @@ class ExchangeStore:
                 iso_now(now),
             ),
         )
+
+    @staticmethod
+    def _message(
+        conn: sqlite3.Connection, *, case_id: str, proposal_id: str | None, kind: str, text: str,
+        now: datetime | None = None,
+    ) -> None:
+        """Store what the customer is told. The text is built from stored terms, never from model output."""
+        conn.execute(
+            "INSERT INTO customer_messages (message_id, case_id, proposal_id, kind, text, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+            (f"msg_{uuid.uuid4().hex[:12]}", case_id, proposal_id, kind, text, iso_now(now)),
+        )
+
+    @staticmethod
+    def _settlement_text(refund_cents: int, payment_masked: str) -> str:
+        amount = f"${abs(refund_cents) // 100}.{abs(refund_cents) % 100:02d}"
+        if refund_cents >= 0:
+            return f"The price difference is a refund of {amount} to {payment_masked}."
+        return f"The price difference is an additional payment of {amount} from {payment_masked}."
 
     def create_proposal(
         self,
@@ -425,6 +452,13 @@ class ExchangeStore:
                 reason=reason,
                 details={"version": next_version, "refund_cents": refund_cents, "terms_hash": terms_hash},
                 now=current_time,
+            )
+            lines = "; ".join(f"{p.old_title} for {p.new_title}" for p in authoritative_pairs)
+            self._message(
+                conn, case_id=case_id, proposal_id=proposal_id, kind="proposal", now=current_time,
+                text=(f"Proposed exchange {next_version} for order {order_row['order_id']}: {lines}. "
+                      f"{self._settlement_text(refund_cents, order_row['payment_masked'])} "
+                      "Please confirm to continue; a supervisor must also approve before anything changes."),
             )
             row = conn.execute(
                 "SELECT * FROM proposals WHERE proposal_id = ?", (proposal_id,)
@@ -969,6 +1003,11 @@ class ExchangeStore:
                 },
                 now=current_time,
             )
+            self._message(
+                conn, case_id=case_id, proposal_id=proposal_id, kind="receipt", now=current_time,
+                text=(f"Your exchange for order {order_row['order_id']} is requested. "
+                      f"{self._settlement_text(int(prop['refund_cents']), prop['payment_masked'])}"),
+            )
             receipt_row = conn.execute(
                 "SELECT * FROM receipts WHERE receipt_id = ?", (receipt_id,)
             ).fetchone()
@@ -1004,6 +1043,10 @@ class ExchangeStore:
                 event_type="manual_handoff",
                 actor_role=Role.AGENT,
                 reason=reason,
+            )
+            self._message(
+                conn, case_id=case_id, proposal_id=None, kind="handoff",
+                text=f"I cannot complete this request myself, so I am transferring you to a human agent. Reason: {reason}.",
             )
             return True
 
@@ -1142,7 +1185,14 @@ class ExchangeStore:
                     (case_id,),
                 ).fetchall()
             ]
+            messages = [
+                dict(r) for r in conn.execute(
+                    "SELECT message_id, proposal_id, kind, text, created_at FROM customer_messages "
+                    "WHERE case_id = ? ORDER BY created_at ASC, rowid ASC", (case_id,),
+                ).fetchall()
+            ]
             return {
+                "customer_messages": messages,
                 "case": dict(case_row),
                 "customer": customer,
                 "order": order,

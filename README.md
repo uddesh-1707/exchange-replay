@@ -66,14 +66,14 @@ To restart against **persistent** data instead of a fresh replay, reuse the same
 
 ## Repository Layout
 
-- `src/exchange_replay/domain/` — Deterministic order, proposal, approval, receipt, and audit store (`db.py`), canonical hashing (`models.py`), and isolated demo fault switch (`faults.py`).
+- `src/exchange_replay/domain/` — Deterministic order, proposal, approval, receipt, customer-message and audit store (`db.py`), canonical hashing (`models.py`), and isolated demo fault switch (`faults.py`).
 - `src/exchange_replay/mcp_server.py` — Read-only MCP server (`MCPServer`) and typed runtime client (`ReadOnlyMCPClient`) with zero write or approval tools.
 - `src/exchange_replay/agent/` — Bounded LangGraph workflow with `SqliteSaver` checkpoints (`graph.py`) and plain ReAct baseline (`baseline.py`).
 - `src/exchange_replay/agent/live.py` — Optional live tool-calling model driver, redacted replay recorder and no-key replay driver (default driver stays scripted; see `docs/design.md`).
 - `src/exchange_replay/api.py` & `ui.py` — FastAPI endpoints with distinct local capability tokens (`X-Capability-Token` / `HttpOnly` cookie), server-side read-only rollback (`EXCHANGE_REPLAY_READ_ONLY=1`), and HTML supervisor queue.
 - `src/exchange_replay/tracing.py` — SQLite-persisted allowlisted OpenTelemetry span exporter, plus optional redacted OTLP forwarding to Phoenix. `timeline.py` builds the queue's trace timeline.
 - `tests/` — Deterministic write-guard gate, end-to-end no-key replay, HTTP capability boundary, and eval harness tests.
-- `evals/` — Pinned 8-case × 3-trial manifest (`manifest.json`), holdout fixtures (`fixtures.py`), comparison runner (`runner.py`), and report (`report.md`, live model runs marked `NOT RUN` until a key and spend are authorized).
+- `evals/` — Manifest (`manifest.json`), the frozen held-out set with fixture and request digests (`frozen_holdout.json`: seven tau2 retail tasks, three of which must end in a transfer to a human), the fixture builder (`build_pinned.py`), comparison runner (`runner.py`) and report (`report.md`; live model runs are marked `NOT RUN` until a key and spend are approved). Run `python -m evals.runner --report evals/report.md` for the scripted no-key run.
 - `docs/` — [Design & Invariants](docs/design.md), [Supervisor Runbook](docs/runbook.md), and [Reviewer Walkthrough](docs/walkthrough.md).
 - `src/exchange_replay/public_demo.py` — Public demo host: one disposable scripted-replay sandbox per visitor, role buttons, reset and rate limits.
 - `compose.yaml` & `Dockerfile` — Loopback-bound (`127.0.0.1:8000`) container packaging.

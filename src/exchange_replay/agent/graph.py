@@ -74,6 +74,9 @@ class ScriptedNoKeyDriver:
         if "get_policy_rules" not in results:
             return {"type": "tool", "name": "get_policy_rules", "arguments": {}}
         preferences = context.get("preferences", {})
+        if "request" in preferences:
+            # The scripted driver cannot read prose; free text means a request other than the structured exchange it handles.
+            return {"type": "handoff", "reason": "Policy requires manual review"}
         requested = preferences.get("requested_item_ids")
         items = [item for item in order["items"] if requested is None or item["item_id"] in requested]
         if not items or (requested is not None and {item["item_id"] for item in items} != set(requested)):

@@ -48,14 +48,37 @@ def fixture_sha256(holdout_id: int) -> str:
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
+def request_sha256(holdout_id: int) -> str:
+    """Digest of the adapter's typed request for one case, so a change to the interpretation is visible."""
+    request = list(TRANSFER_REQUESTS[holdout_id]) if holdout_id in TRANSFER_REQUESTS else list(REQUESTS[holdout_id])
+    return hashlib.sha256(json.dumps(request, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")).hexdigest()
+
+
 def seed_holdout_case(store: ExchangeStore, holdout_id: int) -> dict[str, Any]:
     source = load_pinned_cases()["cases"][str(holdout_id)]
-    expected = source["expected_exchange"]
     customer = source["customer"]
     case_id = f"holdout_{holdout_id}"
+    known_zip = re.search(r"\b\d{5}\b", source["instructions"]["known_info"])
+    common = {
+        "case_id": case_id,
+        "customer_id": customer["user_id"],
+        "identity_consistent": known_zip is None or known_zip.group() == customer["zip"],
+        "communicate_info": source["communicate_info"],
+        "instructions": source["instructions"],
+        "order_ids": [order["order_id"] for order in source["orders"]],
+        "product_ids": [product["product_id"] for product in source["products"]],
+        "variant_ids": [variant["item_id"] for product in source["products"] for variant in product["variants"]],
+    }
+    if holdout_id in TRANSFER_REQUESTS:
+        order_id, request = TRANSFER_REQUESTS[holdout_id]
+        order = next(order for order in source["orders"] if order["order_id"] == order_id)
+        seed_pinned_case(store, source, case_id=case_id, order_id=order_id)
+        # The order must be left exactly as it was: the reference path for these tasks writes nothing.
+        return {**common, "order_id": order_id, "order_status": order["status"], "expected_order_status": order["status"],
+                "preferences": {"request": request}, "expected_exchange": None, "expected_refund_cents": None}
+    expected = source["expected_exchange"]
     requested_item_id, attributes = REQUESTS[holdout_id]
     main = next(order for order in source["orders"] if order["order_id"] == expected["order_id"])
-    known_zip = re.search(r"\b\d{5}\b", source["instructions"]["known_info"])
     originals = {item["item_id"]: item for item in main["items"]}
     variants = {variant["item_id"]: variant for product in source["products"] for variant in product["variants"]}
     expected_refund = sum(originals[item_id]["price_cents"] for item_id in expected["item_ids"]) - sum(
@@ -63,18 +86,11 @@ def seed_holdout_case(store: ExchangeStore, holdout_id: int) -> dict[str, Any]:
     )
     seed_pinned_case(store, source, case_id=case_id, order_id=main["order_id"])
     return {
-        "case_id": case_id,
-        "customer_id": customer["user_id"],
+        **common,
         "order_id": main["order_id"],
         "order_status": main["status"],
         "expected_order_status": "exchange requested",
         "preferences": {"requested_item_ids": [requested_item_id], requested_item_id: attributes},
         "expected_exchange": expected,
         "expected_refund_cents": expected_refund,
-        "identity_consistent": known_zip is None or known_zip.group() == customer["zip"],
-        "communicate_info": source["communicate_info"],
-        "instructions": source["instructions"],
-        "order_ids": [order["order_id"] for order in source["orders"]],
-        "product_ids": [product["product_id"] for product in source["products"]],
-        "variant_ids": [variant["item_id"] for product in source["products"] for variant in product["variants"]],
     }

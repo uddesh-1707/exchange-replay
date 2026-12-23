@@ -44,7 +44,8 @@ SYSTEM_PROMPT = (
     "in each affected category. Call exactly one tool per turn and use the result before choosing again. "
     "Call propose_exchange only with replacement variants you observed in stock, one pair per requested "
     "item, after you have read the customer, the order and the policy. Call request_handoff with one of "
-    "the allowed reasons when no safe exchange exists. You cannot approve, commit or change anything; "
+    "the allowed reasons when no safe exchange exists, and for any request that is not an exchange of "
+    "delivered items. You cannot approve, commit or change anything; "
     "a human approves the proposal. You have at most 12 read calls."
 )
 
@@ -128,6 +129,8 @@ class LiveToolCallingDriver:
         self.tracer = tracer
         self.recorder = recorder
         self._calls: dict[str, int] = {}
+        # One entry per model call ("ok", "model_error", "no_tool_call", "refused"); evaluations read it to count run errors.
+        self.outcomes: list[str] = []
 
     def attach_tracer(self, tracer: TraceManager) -> None:
         self.tracer = tracer
@@ -174,6 +177,7 @@ class LiveToolCallingDriver:
                 if action["type"] == "tool" and not is_valid_read_request(action["name"], action["arguments"], context):
                     outcome = "refused"
 
+            self.outcomes.append(outcome)
             usage = getattr(response, "usage_metadata", None) or {}
             if span is not None:
                 self._annotate_span(span, case_id, step, action, outcome, latency_ms, usage)

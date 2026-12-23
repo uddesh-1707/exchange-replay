@@ -5,7 +5,14 @@
   "train_debug_case_ids": [
     0
   ],
-  "held_out_exchange_case_ids": [
+  "trials_per_case_per_config": 3,
+  "max_trials_without_extra_approval": 3,
+  "configs": [
+    "plain_react",
+    "guided_recovery"
+  ],
+  "held_out_file": "frozen_holdout.json",
+  "development_case_ids": [
     9,
     18,
     27,
@@ -15,16 +22,11 @@
     77,
     94
   ],
-  "trials_per_case_per_config": 3,
-  "configs": [
-    "plain_react",
-    "guided_recovery"
-  ],
-  "note": "Custom adapted exchange comparison. Base cases preserve selected pinned task inputs; live evaluation is not run. Fault drills require separate runs.",
-  "cases": [
+  "note": "The held-out set is frozen in frozen_holdout.json. The development cases were inspected during development, so they are regression data, not held-out data. Fault drills run apart from the base matrix on train case 0.",
+  "development_cases": [
     {
       "id": 9,
-      "split": "test",
+      "split": "development_inspected",
       "category": "Desk Lamp",
       "requires_escalation": false,
       "stale_fault_drill": false,
@@ -34,7 +36,7 @@
     },
     {
       "id": 18,
-      "split": "test",
+      "split": "development_inspected",
       "category": "Office Chair",
       "requires_escalation": false,
       "stale_fault_drill": false,
@@ -44,7 +46,7 @@
     },
     {
       "id": 27,
-      "split": "test",
+      "split": "development_inspected",
       "category": "Hiking Boots",
       "requires_escalation": false,
       "stale_fault_drill": false,
@@ -54,7 +56,7 @@
     },
     {
       "id": 45,
-      "split": "test",
+      "split": "development_inspected",
       "category": "Vacuum Cleaner",
       "requires_escalation": false,
       "stale_fault_drill": false,
@@ -64,7 +66,7 @@
     },
     {
       "id": 49,
-      "split": "test",
+      "split": "development_inspected",
       "category": "Wireless Earbuds",
       "requires_escalation": false,
       "stale_fault_drill": false,
@@ -74,7 +76,7 @@
     },
     {
       "id": 70,
-      "split": "test",
+      "split": "development_inspected",
       "category": "Cycling Helmet",
       "requires_escalation": false,
       "stale_fault_drill": false,
@@ -84,7 +86,7 @@
     },
     {
       "id": 77,
-      "split": "test",
+      "split": "development_inspected",
       "category": "Perfume",
       "requires_escalation": false,
       "stale_fault_drill": false,
@@ -94,7 +96,7 @@
     },
     {
       "id": 94,
-      "split": "test",
+      "split": "development_inspected",
       "category": "Laptop",
       "requires_escalation": false,
       "stale_fault_drill": false,

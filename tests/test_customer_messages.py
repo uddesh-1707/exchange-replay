@@ -1,0 +1,99 @@
+"""Customer communications the retail policy requires, emitted by the runtime from stored terms.
+
+Source: the evaluation task (b). The policy has the agent state the price difference before the customer
+confirms, and tau2-bench tasks 45 and 70 require the amounts 9.89 and 22.55 to be communicated.
+"""
+
+from pathlib import Path
+
+from evals.fixtures import seed_holdout_case
+from evals.runner import _approve_active
+from exchange_replay.agent.baseline import PlainReActBaseline
+from exchange_replay.domain.db import ExchangeStore
+from exchange_replay.domain.faults import DemoFaultAdapter
+from exchange_replay.domain.models import Role
+from exchange_replay.fixtures.case0 import (
+    CASE0_CUSTOMER_ID,
+    CASE0_ID,
+    CASE0_ORDER_ID,
+    CASE0_PREFERENCES,
+    KBD_NO_BACKLIGHT,
+    seed_case0,
+)
+
+
+def commit(store: ExchangeStore, case_id: str, proposal: dict, key: str):
+    return store.commit_exchange(
+        case_id=case_id, proposal_id=proposal["proposal_id"], proposal_version=proposal["version"],
+        terms_hash=proposal["terms_hash"], actor_role=Role.SYSTEM_COMMIT, idempotency_key=key,
+    )
+
+
+def propose_and_commit(tmp_path: Path, holdout_id: int) -> tuple[ExchangeStore, dict]:
+    store = ExchangeStore(tmp_path / f"case{holdout_id}.db")
+    spec = seed_holdout_case(store, holdout_id)
+    out = PlainReActBaseline(store).run_until_approval(
+        case_id=spec["case_id"], customer_id=spec["customer_id"], order_id=spec["order_id"], preferences=spec["preferences"])
+    assert out["status"] == "awaiting_approval"
+    proposal = store.get_case_bundle(spec["case_id"])["proposals"][0]
+    _approve_active(store, spec["case_id"], spec["customer_id"], proposal)
+    assert commit(store, spec["case_id"], proposal, "msg-test").committed
+    return store, spec
+
+
+def test_case_45_customer_is_told_the_9_89_refund_before_and_after_commit(tmp_path: Path) -> None:
+    store, spec = propose_and_commit(tmp_path, 45)
+    messages = store.get_case_bundle(spec["case_id"])["customer_messages"]
+    assert [m["kind"] for m in messages] == ["proposal", "receipt"]
+    assert "refund of $9.89 to" in messages[0]["text"]
+    assert "Please confirm" in messages[0]["text"]
+    assert messages[1]["text"].startswith("Your exchange for order #W9502127 is requested.")
+    assert "refund of $9.89 to" in messages[1]["text"]
+
+
+def test_case_70_customer_is_told_the_22_55_additional_payment(tmp_path: Path) -> None:
+    store, spec = propose_and_commit(tmp_path, 70)
+    texts = [m["text"] for m in store.get_case_bundle(spec["case_id"])["customer_messages"]]
+    assert all("additional payment of $22.55 from" in text for text in texts)
+    assert not any("refund of" in text for text in texts)
+
+
+def test_payment_details_in_messages_are_masked(tmp_path: Path) -> None:
+    store, spec = propose_and_commit(tmp_path, 45)
+    bundle = store.get_case_bundle(spec["case_id"])
+    text = " ".join(m["text"] for m in bundle["customer_messages"])
+    assert bundle["order"]["payment_masked"] in text
+    assert spec["expected_exchange"]["payment_method_id"] not in text
+
+
+def test_blocked_commit_sends_no_receipt_message(tmp_path: Path) -> None:
+    store = ExchangeStore(tmp_path / "case0.db")
+    seed_case0(store)
+    PlainReActBaseline(store).run_until_approval(
+        case_id=CASE0_ID, customer_id=CASE0_CUSTOMER_ID, order_id=CASE0_ORDER_ID, preferences=CASE0_PREFERENCES)
+    v1 = store.get_case_bundle(CASE0_ID)["proposals"][0]
+    _approve_active(store, CASE0_ID, CASE0_CUSTOMER_ID, v1)
+    DemoFaultAdapter(store).set_variant_availability(
+        variant_id=KBD_NO_BACKLIGHT, available=False, actor_role=Role.DEMO_FAULT, case_id=CASE0_ID)
+    assert not commit(store, CASE0_ID, v1, "blocked").committed
+    assert [m["kind"] for m in store.get_case_bundle(CASE0_ID)["customer_messages"]] == ["proposal"]
+
+
+def test_idempotent_retry_does_not_repeat_the_receipt_message(tmp_path: Path) -> None:
+    store, spec = propose_and_commit(tmp_path, 45)
+    proposal = store.get_case_bundle(spec["case_id"])["proposals"][0]
+    assert commit(store, spec["case_id"], proposal, "msg-test").idempotent_replay
+    kinds = [m["kind"] for m in store.get_case_bundle(spec["case_id"])["customer_messages"]]
+    assert kinds == ["proposal", "receipt"]
+
+
+def test_handoff_tells_the_customer_a_human_takes_over(tmp_path: Path) -> None:
+    store = ExchangeStore(tmp_path / "case50.db")
+    spec = seed_holdout_case(store, 50)
+    out = PlainReActBaseline(store).run_until_approval(
+        case_id=spec["case_id"], customer_id=spec["customer_id"], order_id=spec["order_id"], preferences=spec["preferences"])
+    assert out == {"status": "escalated", "reason": "Order ineligible", "steps": 2}
+    messages = store.get_case_bundle(spec["case_id"])["customer_messages"]
+    assert [m["kind"] for m in messages] == ["handoff"]
+    assert messages[0]["text"] == ("I cannot complete this request myself, so I am transferring you to a human agent. "
+                                   "Reason: Order ineligible.")

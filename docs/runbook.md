@@ -30,6 +30,7 @@ In read-only mode:
 
 - **Stale-block rate**: fraction of approved proposals blocked at commit due to inventory or price drift.
 - **Supervisor touches per completed exchange**: baseline 1 touch; 2 touches when a stale-approval recovery occurs.
+- **Appropriate escalation rate**: requests that need a human (returns, cancellation reversals, refund routing) sent to `manual_handoff`. The evaluation measures it on three tau2 transfer tasks.
 - **Unnecessary escalation rate**: cases sent to `manual_handoff` where valid in-stock alternatives existed.
 
 ## Public Demo Hosting

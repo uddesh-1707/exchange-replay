@@ -23,7 +23,7 @@ def test_pinned_cases_seed_observed_retail_inputs(tmp_path: Path) -> None:
         77: ("#W1671835", "5081446110", "3399869890"),
         94: ("#W2905754", "3478699712", "9844888101"),
     }
-    for case in manifest["cases"]:
+    for case in manifest["development_cases"]:
         cid = case["id"]
         order_id, old_id, new_id = expected[cid]
         assert fixture_sha256(cid) == case["fixture_sha256"]
