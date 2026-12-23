@@ -183,6 +183,7 @@ def create_app(
             session_customer_id=principal.allowed_customer_id if principal else None,
             read_only=store.read_only,
             public_demo=public_demo,
+            spans=store.get_trace_spans(selected["case"]["case_id"]) if selected else None,
         )
 
     @app.post("/ui/session")

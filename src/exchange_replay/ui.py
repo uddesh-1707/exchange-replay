@@ -5,6 +5,8 @@ from __future__ import annotations
 import html
 from typing import Any
 
+from exchange_replay.timeline import render_timeline
+
 
 def _fmt_dollars(cents: int) -> str:
     return f"${cents / 100:.2f}"
@@ -60,6 +62,7 @@ def render_queue_page(
     session_customer_id: str | None = None,
     read_only: bool = False,
     public_demo: bool = False,
+    spans: list[dict[str, Any]] | None = None,
 ) -> str:
     """Render the supervisor operator queue without embedding any capability tokens in HTML."""
     status_buckets = [
@@ -218,6 +221,7 @@ def render_queue_page(
           </div>
           {receipt_html}
           {comparison_html}
+          {render_timeline(spans or [])}
           <div class="audit-section">
             <h3>Audit History</h3>
             <table class="audit-table">
@@ -292,6 +296,17 @@ def render_queue_page(
     button:disabled {{ opacity: 0.45; cursor: not-allowed; }}
     .receipt-box {{ background: #ecfdf5; border-color: #6ee7b7; margin-bottom: 16px; }}
     .meta {{ font-size: 12px; color: var(--muted); }}
+    .timeline-section {{ margin: 16px 0; }}
+    .tl-row {{ display:grid; grid-template-columns: 110px minmax(160px, 1.2fr) 2fr 80px auto; gap: 8px; align-items:center; font-size: 13px; padding: 3px 0; border-bottom: 1px solid var(--line); }}
+    .tl-kind {{ font-size: 11px; font-weight: 700; text-transform: uppercase; color: var(--muted); }}
+    .tl-track {{ background: #eef1f6; border-radius: 4px; height: 12px; display:block; }}
+    .tl-bar {{ display:block; height: 12px; border-radius: 4px; background: var(--accent); }}
+    .tl-tool .tl-bar {{ background: #0e7490; }} .tl-guard .tl-bar {{ background: #6d28d9; }} .tl-approval .tl-bar {{ background: var(--ok); }} .tl-agent .tl-bar {{ background: #64748b; }}
+    .tl-problem {{ background: #fef2f2; }} .tl-problem .tl-bar {{ background: var(--danger); }}
+    .tl-slowest .tl-bar {{ outline: 2px solid var(--warn); }}
+    .tl-ms {{ text-align:right; font-variant-numeric: tabular-nums; }}
+    .tl-flag {{ font-size: 11px; font-weight: 700; padding: 1px 6px; border-radius: 999px; }}
+    .tl-flag-problem {{ background: #fee2e2; color: var(--danger); }} .tl-flag-slowest {{ background: #fef3c7; color: var(--warn); }}
   </style>
 </head>
 <body>

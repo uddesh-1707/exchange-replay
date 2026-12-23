@@ -5,8 +5,23 @@ services:
       - "127.0.0.1:8000:8000"
     environment:
       - EXCHANGE_REPLAY_DATA_DIR=/data
+      # Empty by default (SQLite only). With the tracing profile, set it to http://phoenix:6006/v1/traces.
+      - EXCHANGE_REPLAY_OTLP_ENDPOINT=${EXCHANGE_REPLAY_OTLP_ENDPOINT:-}
     volumes:
       - exchange_replay_data:/data
 
+  # Local Arize Phoenix trace viewer: `docker compose --profile tracing up`. UI and OTLP/HTTP share port 6006,
+  # bound to loopback only; traces are kept in the phoenix_data volume, not in Git.
+  phoenix:
+    image: arizephoenix/phoenix:latest
+    profiles: ["tracing"]
+    ports:
+      - "127.0.0.1:6006:6006"
+    environment:
+      - PHOENIX_WORKING_DIR=/data
+    volumes:
+      - phoenix_data:/data
+
 volumes:
   exchange_replay_data:
+  phoenix_data:
