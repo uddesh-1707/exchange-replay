@@ -20,11 +20,11 @@ Open `http://127.0.0.1:8000/?case_id=case_0`, set your local capability token in
 
 ## 2. V1 ($16.63) Approved, Then Stock Changes
 
-- The agent invokes read-only MCP tools (`mcp.find_customer`, `mcp.get_order`, `mcp.get_policy_rules`, `mcp.search_catalog`) to inspect `cust_case0_mei` and delivered order `W2611340` ($272.33 keyboard + $262.47 thermostat).
-- Preferred RGB keyboard is out of stock; the agent proposes **V1** (no-backlight keyboard $269.16 + Google Home thermostat $249.01 = **$16.63** simulated refund).
+- The agent invokes read-only MCP tools (`mcp.find_customer`, `mcp.get_order`, `mcp.get_policy_rules`, `mcp.search_catalog`) to inspect customer `yusuf_rossi_9620` and delivered order `#W2378156` (five lines; the exchanged lines are keyboard `1151293680` at $272.33 and thermostat `4983901480` at $262.47). The start request carries the task's stated items and preferences.
+- Preferred clicky full-size RGB keyboard `9025753381` is out of stock upstream; the agent proposes **V1** (no-backlight keyboard `7706410293` $269.16 + Google Assistant thermostat `7747408585` $249.01 = **$16.63** simulated refund).
 - Confirm V1 as customer (`cap_customer_local`) and approve V1 as supervisor (`cap_supervisor_local`).
 - Trigger **Demo Fault: Sell Out No-Backlight** (`cap_demo_fault_local`) to simulate inventory dropping after approval.
-- Click **Run Server Commit / Resume**. The server revalidates stock inside SQLite `BEGIN IMMEDIATE`, **blocks V1** with zero writes (`order.status == "delivered"`), records a `blocked` audit event naming `var_kbd_no_backlight`, and proposes **V2** ($40.88 refund).
+- Click **Run Server Commit / Resume**. The server revalidates stock inside SQLite `BEGIN IMMEDIATE`, **blocks V1** with zero writes (`order.status == "delivered"`), records a `blocked` audit event naming keyboard `7706410293`, and proposes **V2** ($40.88 refund).
 
 ## 3. Isolated V2 Decline Branch vs. Restart & Fresh V2 Commit
 
@@ -34,4 +34,4 @@ Open `http://127.0.0.1:8000/?case_id=case_0`, set your local capability token in
 
 ## 4. Redacted Trace Continuity
 
-Fetch `GET /api/cases/case_0/trace` to inspect persisted OpenTelemetry spans (`agent.gather_facts`, `mcp.*`, `agent.prepare_proposal`, `server.commit_exchange` for both `blocked` and `committed` outcomes) across restarts, with allowlisted attributes and masked payment references (`Visa •••• 4242`).
+Fetch `GET /api/cases/case_0/trace` to inspect persisted OpenTelemetry spans (`agent.gather_facts`, `mcp.*`, `agent.prepare_proposal`, `server.commit_exchange` for both `blocked` and `committed` outcomes) across restarts, with allowlisted attributes and simulated payment references.

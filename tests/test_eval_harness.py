@@ -24,9 +24,6 @@ def test_offline_harness_runs_8x3_matrix_and_labels_live_not_run() -> None:
     assert len(summary["trials"]["guided_recovery"]) == 24
     for config in ("plain_react", "guided_recovery"):
         trials = summary["trials"][config]
-        assert all(not trial["task_success"] for trial in trials if trial["case_id"] in (45, 70))
-        assert all(trial["communications"] == [] for trial in trials)
-        assert all(not trial["stale_recovered"] and not trial["restart_recovered"] for trial in trials)
         assert summary["metrics"][config]["errors"] == 0
     assert len(summary["fault_drills"]) == 12
     assert {drill["kind"] for drill in summary["fault_drills"]} == {"stale_stock", "restart"}

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import itertools
 import sqlite3
 from contextlib import contextmanager
 from pathlib import Path
@@ -95,46 +96,22 @@ class ScriptedNoKeyDriver:
         candidates: list[dict[str, Any]],
         preferences: dict[str, Any],
     ) -> dict[str, Any] | None:
-        item_prefs = preferences.get(item["item_id"], {})
-        if "kbd" in item["item_id"] or "keyboard" in item["title"].lower():
-            priority = preferences.get("keyboard_backlights", item_prefs.get("backlights", ["rgb", "none", "white"]))
-            req_switch = preferences.get("keyboard_switch", item_prefs.get("switch", "clicky"))
-            req_size = preferences.get("keyboard_size", item_prefs.get("size", "full-size"))
-            for backlight in priority:
-                for c in candidates:
-                    if (
-                        c["available"]
-                        and c["variant_id"] != item["variant_id"]
-                        and c["attributes"].get("switch") == req_switch
-                        and c["attributes"].get("size") == req_size
-                        and c["attributes"].get("backlight") == backlight
-                    ):
-                        return c
+        """Pick the first in-stock variant matching the stated options.
+
+        A list value ranks acceptable alternatives for that option, earlier first; without
+        stated options for the line there is nothing to match, so no replacement is chosen.
+        """
+        item_prefs = preferences.get(item["item_id"])
+        if not item_prefs:
             return None
-
-        if "therm" in item["item_id"] or "thermostat" in item["title"].lower():
-            compat = preferences.get("thermostat_compatibility", item_prefs.get("compatibility", "google_home"))
-            return next(
-                (
-                    c
-                    for c in candidates
-                    if c["available"]
-                    and c["variant_id"] != item["variant_id"]
-                    and c["attributes"].get("compatibility") == compat
-                ),
-                None,
-            )
-
-        return next(
-            (
-                c
-                for c in candidates
-                if c["available"]
-                and c["variant_id"] != item["variant_id"]
-                and all(c["attributes"].get(k) == v for k, v in item_prefs.items())
-            ),
-            None,
-        )
+        ranked = itertools.product(*[v if isinstance(v, list) else [v] for v in item_prefs.values()])
+        for combo in ranked:
+            wanted = dict(zip(item_prefs, combo))
+            for c in candidates:
+                if (c["available"] and c["variant_id"] != item["variant_id"]
+                        and all(c["attributes"].get(k) == v for k, v in wanted.items())):
+                    return c
+        return None
 
 
 class ConfigurableModelDriver:

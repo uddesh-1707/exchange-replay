@@ -8,8 +8,8 @@ import re
 from pathlib import Path
 from typing import Any
 
-from exchange_replay.domain.db import ExchangeStore, iso_now
-from exchange_replay.domain.models import CaseStatus
+from exchange_replay.domain.db import ExchangeStore
+from exchange_replay.fixtures.pinned import seed_pinned_case
 
 PINNED_PATH = Path(__file__).with_name("pinned_cases.json")
 
@@ -49,42 +49,7 @@ def seed_holdout_case(store: ExchangeStore, holdout_id: int) -> dict[str, Any]:
     expected_refund = sum(originals[item_id]["price_cents"] for item_id in expected["item_ids"]) - sum(
         variants[item_id]["price_cents"] for item_id in expected["new_item_ids"]
     )
-    now = iso_now()
-    with store._tx(immediate=True) as conn:
-        conn.execute(
-            "INSERT INTO customers (customer_id, name, email_masked, zip_code) VALUES (?, ?, ?, ?)",
-            (customer["user_id"], f"{customer['name']['first_name']} {customer['name']['last_name']}", "masked", customer["zip"]),
-        )
-        for order in source["orders"]:
-            for item in order["items"]:
-                conn.execute(
-                    "INSERT OR IGNORE INTO catalog_variants VALUES (?, ?, ?, ?, ?, ?, ?)",
-                    (item["item_id"], item["product_id"], item["product_id"], item["name"], json.dumps(item["options"]), item["price_cents"], 0),
-                )
-        for product in source["products"]:
-            for variant in product["variants"]:
-                conn.execute(
-                    "INSERT OR REPLACE INTO catalog_variants VALUES (?, ?, ?, ?, ?, ?, ?)",
-                    (variant["item_id"], product["product_id"], product["product_id"], product["name"], json.dumps(variant["options"]), variant["price_cents"], int(variant["available"])),
-                )
-        for order in source["orders"]:
-            conn.execute(
-                "INSERT INTO orders VALUES (?, ?, ?, 1, ?, 'Simulated payment', ?)",
-                (order["order_id"], customer["user_id"], order["status"], order["payment_method_id"], now),
-            )
-            counts: dict[str, int] = {}
-            for item in order["items"]:
-                variant_id = item["item_id"]
-                counts[variant_id] = counts.get(variant_id, 0) + 1
-                line_id = variant_id if counts[variant_id] == 1 else f"{variant_id}:{counts[variant_id]}"
-                conn.execute(
-                    "INSERT INTO order_items VALUES (?, ?, ?, ?, ?)",
-                    (order["order_id"], line_id, variant_id, item["name"], item["price_cents"]),
-                )
-        conn.execute(
-            "INSERT INTO cases VALUES (?, ?, ?, ?, NULL, NULL, ?, ?)",
-            (case_id, customer["user_id"], main["order_id"], CaseStatus.OPEN, now, now),
-        )
+    seed_pinned_case(store, source, case_id=case_id, order_id=main["order_id"])
     return {
         "case_id": case_id,
         "customer_id": customer["user_id"],

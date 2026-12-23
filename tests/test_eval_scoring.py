@@ -28,6 +28,9 @@ def test_scoring_observes_calls_terms_and_missing_communication(tmp_path: Path) 
     baseline.mcp.call_tool("find_customer", {"customer_id": "not-the-customer"})
     assert _score_tool_calls(calls, spec) == 0.8
     case = next(case for case in load_manifest()["cases"] if case["id"] == 45)
-    score = _score_trial(cid=45, config="plain_react", trial=1, spec=spec, case=case, bundle=store.get_case_bundle(spec["case_id"]), observed_tools=calls, communications=[], touches=1, stale_ok=False, restart_ok=False)
-    assert not score.task_success
-    assert score.communications == []
+    kwargs = dict(cid=45, config="plain_react", trial=1, spec=spec, case=case, bundle=store.get_case_bundle(spec["case_id"]), observed_tools=calls, touches=1)
+    missing = _score_trial(communications=[], **kwargs)
+    assert not missing.task_success
+    said = _score_trial(communications=[f"Your refund is {amount}" for amount in spec["communicate_info"]], **kwargs)
+    assert spec["communicate_info"] == ["9.89"]
+    assert said.task_success

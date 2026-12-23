@@ -10,7 +10,17 @@ import pytest
 from exchange_replay.agent.graph import ExchangeWorkflowRunner, ScriptedNoKeyDriver
 from exchange_replay.domain.db import ExchangeStore
 from exchange_replay.domain.models import DecisionKind, DomainGuardError, ItemPair, Role
-from exchange_replay.fixtures.case0 import CASE0_CUSTOMER_ID, CASE0_ID, CASE0_ORDER_ID, seed_case0
+from exchange_replay.fixtures.case0 import (
+    CASE0_CUSTOMER_ID,
+    CASE0_ID,
+    CASE0_ORDER_ID,
+    CASE0_PREFERENCES,
+    KBD_NO_BACKLIGHT,
+    KBD_ORIGINAL,
+    THERM_GOOGLE,
+    THERM_ORIGINAL,
+    seed_case0,
+)
 
 
 def test_competing_starts_preserve_one_active_quote(tmp_path: Path) -> None:
@@ -18,8 +28,8 @@ def test_competing_starts_preserve_one_active_quote(tmp_path: Path) -> None:
     store = ExchangeStore(tmp_path / "ex.db")
     seed_case0(store)
     pairs = [
-        ItemPair("item_kbd_1", "var_kbd_no_backlight", "Mechanical Keyboard (Original)", "Clicky Full-Size Keyboard (No Backlight)", 27233, 26916),
-        ItemPair("item_therm_1", "var_therm_google", "Smart Thermostat (Original)", "Smart Thermostat (Google Home Compatible)", 26247, 24901),
+        ItemPair(KBD_ORIGINAL, KBD_NO_BACKLIGHT, "Mechanical Keyboard", "Mechanical Keyboard", 27233, 26916),
+        ItemPair(THERM_ORIGINAL, THERM_GOOGLE, "Smart Thermostat", "Smart Thermostat", 26247, 24901),
     ]
     barrier = Barrier(2)
 
@@ -68,12 +78,12 @@ def test_overlapping_workflow_starts_keep_resumable_checkpoint(tmp_path: Path) -
                     contender.execute("BEGIN IMMEDIATE")
 
         def first_start():
-            return runners[0].start_case(case_id=CASE0_ID, customer_id=CASE0_CUSTOMER_ID, order_id=CASE0_ORDER_ID)
+            return runners[0].start_case(case_id=CASE0_ID, customer_id=CASE0_CUSTOMER_ID, order_id=CASE0_ORDER_ID, preferences=CASE0_PREFERENCES)
 
         def second_start():
             assert entered.wait(timeout=10)
             attempted.set()
-            return runners[1].start_case(case_id=CASE0_ID, customer_id=CASE0_CUSTOMER_ID, order_id=CASE0_ORDER_ID)
+            return runners[1].start_case(case_id=CASE0_ID, customer_id=CASE0_CUSTOMER_ID, order_id=CASE0_ORDER_ID, preferences=CASE0_PREFERENCES)
 
         with ThreadPoolExecutor(max_workers=2) as pool:
             first, second = pool.submit(first_start), pool.submit(second_start)

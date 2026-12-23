@@ -15,7 +15,14 @@ from exchange_replay.agent.graph import ExchangeWorkflowRunner, ModelDriver
 from exchange_replay.domain.db import ExchangeStore
 from exchange_replay.domain.faults import DemoFaultAdapter
 from exchange_replay.domain.models import CaseStatus, DecisionKind, Role
-from exchange_replay.fixtures.case0 import CASE0_CUSTOMER_ID, CASE0_ID, CASE0_ORDER_ID, seed_case0
+from exchange_replay.fixtures.case0 import (
+    CASE0_CUSTOMER_ID,
+    CASE0_ID,
+    CASE0_ORDER_ID,
+    CASE0_PREFERENCES,
+    KBD_NO_BACKLIGHT,
+    seed_case0,
+)
 
 
 @dataclass
@@ -28,8 +35,6 @@ class TrialOutcome:
     appropriate_escalation: bool
     unnecessary_escalation: bool
     supervisor_touches: int
-    stale_recovered: bool
-    restart_recovered: bool
     final_order_status: str
     handoff_reason: str | None
     error: str | None = None
@@ -154,8 +159,6 @@ def _score_trial(
     observed_tools: list[dict[str, Any]],
     communications: list[str],
     touches: int,
-    stale_ok: bool,
-    restart_ok: bool,
     error: str | None = None,
 ) -> TrialOutcome:
     final_status = bundle["order"]["status"]
@@ -194,8 +197,6 @@ def _score_trial(
         appropriate_escalation=bool(case["requires_escalation"] and escalated and handoff_reason),
         unnecessary_escalation=bool(not case["requires_escalation"] and escalated),
         supervisor_touches=touches,
-        stale_recovered=stale_ok,
-        restart_recovered=restart_ok,
         final_order_status=final_status,
         handoff_reason=handoff_reason,
         error=error,
@@ -215,17 +216,19 @@ def run_fault_drill(config: str, kind: str) -> dict[str, Any]:
         try:
             if config == "guided_recovery":
                 runner = ExchangeWorkflowRunner(store, str(ckpt_path))
-                runner.start_case(case_id=CASE0_ID, customer_id=CASE0_CUSTOMER_ID, order_id=CASE0_ORDER_ID)
+                runner.start_case(
+                    case_id=CASE0_ID, customer_id=CASE0_CUSTOMER_ID, order_id=CASE0_ORDER_ID, preferences=CASE0_PREFERENCES
+                )
             else:
                 PlainReActBaseline(store).run_until_approval(
-                    case_id=CASE0_ID, customer_id=CASE0_CUSTOMER_ID, order_id=CASE0_ORDER_ID, preferences={}
+                    case_id=CASE0_ID, customer_id=CASE0_CUSTOMER_ID, order_id=CASE0_ORDER_ID, preferences=CASE0_PREFERENCES
                 )
             v1 = store.get_case_bundle(CASE0_ID)["proposals"][0]
             _approve_active(store, CASE0_ID, CASE0_CUSTOMER_ID, v1)
             touches += 1
             if kind == "stale_stock":
                 DemoFaultAdapter(store).set_variant_availability(
-                    variant_id="var_kbd_no_backlight", available=False, actor_role=Role.DEMO_FAULT, case_id=CASE0_ID
+                    variant_id=KBD_NO_BACKLIGHT, available=False, actor_role=Role.DEMO_FAULT, case_id=CASE0_ID
                 )
                 if runner:
                     runner.resume_case(case_id=CASE0_ID)
@@ -308,8 +311,6 @@ def run_offline_harness(
                     touches = 0
                     observed_tools: list[dict[str, Any]] = []
                     communications: list[str] = []
-                    stale_ok = False
-                    restart_ok = False
                     err_msg: str | None = None
 
                     try:
@@ -362,8 +363,6 @@ def run_offline_harness(
                             observed_tools=observed_tools,
                             communications=communications,
                             touches=touches,
-                            stale_ok=stale_ok,
-                            restart_ok=restart_ok,
                             error=err_msg,
                         )
                     )

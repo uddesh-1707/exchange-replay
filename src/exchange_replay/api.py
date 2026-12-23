@@ -16,7 +16,13 @@ from exchange_replay.agent.graph import ExchangeWorkflowRunner, ModelDriver
 from exchange_replay.domain.db import ExchangeStore
 from exchange_replay.domain.faults import DemoFaultAdapter
 from exchange_replay.domain.models import DecisionKind, DomainGuardError, Role
-from exchange_replay.fixtures.case0 import CASE0_CUSTOMER_ID, CASE0_ID, seed_case0
+from exchange_replay.fixtures.case0 import (
+    CASE0_CUSTOMER_ID,
+    CASE0_ID,
+    CASE0_PREFERENCES,
+    KBD_NO_BACKLIGHT,
+    seed_case0,
+)
 from exchange_replay.tracing import TraceManager
 from exchange_replay.ui import render_queue_page
 
@@ -43,8 +49,12 @@ class CommitRequest(BaseModel):
     idempotency_key: str
 
 
+# The demo case states its requested items and preferences up front; other cases carry none.
+_CASE_PREFERENCES = {CASE0_ID: CASE0_PREFERENCES}
+
+
 class StockFaultRequest(BaseModel):
-    variant_id: str = "var_kbd_no_backlight"
+    variant_id: str = KBD_NO_BACKLIGHT
     available: bool = False
     case_id: str | None = CASE0_ID
 
@@ -200,6 +210,7 @@ def create_app(
                 case_id=case_id,
                 customer_id=bundle["case"]["customer_id"],
                 order_id=bundle["case"]["order_id"],
+                preferences=_CASE_PREFERENCES.get(case_id),
             )
             return {"case_id": case_id, "graph_state": {k: v for k, v in result.items() if k != "__interrupt__"}}
         except DomainGuardError as exc:
@@ -369,6 +380,7 @@ def create_app(
                 case_id=case_id,
                 customer_id=bundle["case"]["customer_id"],
                 order_id=bundle["case"]["order_id"],
+                preferences=_CASE_PREFERENCES.get(case_id),
             )
         except DomainGuardError as exc:
             raise _handle_domain_error(exc)
@@ -501,7 +513,7 @@ def create_app(
         principal = _require_principal(cap_token or exr_cap_token, {Role.DEMO_FAULT})
         try:
             faults.set_variant_availability(
-                variant_id="var_kbd_no_backlight",
+                variant_id=KBD_NO_BACKLIGHT,
                 available=False,
                 actor_role=principal.role,
                 case_id=case_id,

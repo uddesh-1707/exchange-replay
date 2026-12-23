@@ -18,24 +18,33 @@ from exchange_replay.domain.models import (
     ReadOnlyModeError,
     Role,
 )
-from exchange_replay.fixtures.case0 import CASE0_CUSTOMER_ID, CASE0_ID, seed_case0
+from exchange_replay.fixtures.case0 import (
+    CASE0_CUSTOMER_ID,
+    CASE0_ID,
+    KBD_NO_BACKLIGHT,
+    KBD_ORIGINAL,
+    KBD_WHITE_BACKLIGHT,
+    THERM_GOOGLE,
+    THERM_ORIGINAL,
+    seed_case0,
+)
 
 
 def _v1_pairs() -> list[ItemPair]:
     return [
         ItemPair(
-            old_item_id="item_kbd_1",
-            new_item_id="var_kbd_no_backlight",
-            old_title="Mechanical Keyboard (Original)",
-            new_title="Clicky Full-Size Keyboard (No Backlight)",
+            old_item_id=KBD_ORIGINAL,
+            new_item_id=KBD_NO_BACKLIGHT,
+            old_title="Mechanical Keyboard",
+            new_title="Mechanical Keyboard",
             old_price_cents=27233,
             new_price_cents=26916,
         ),
         ItemPair(
-            old_item_id="item_therm_1",
-            new_item_id="var_therm_google",
-            old_title="Smart Thermostat (Original)",
-            new_title="Smart Thermostat (Google Home Compatible)",
+            old_item_id=THERM_ORIGINAL,
+            new_item_id=THERM_GOOGLE,
+            old_title="Smart Thermostat",
+            new_title="Smart Thermostat",
             old_price_cents=26247,
             new_price_cents=24901,
         ),
@@ -45,18 +54,18 @@ def _v1_pairs() -> list[ItemPair]:
 def _v2_pairs() -> list[ItemPair]:
     return [
         ItemPair(
-            old_item_id="item_kbd_1",
-            new_item_id="var_kbd_white_backlight",
-            old_title="Mechanical Keyboard (Original)",
-            new_title="Clicky Full-Size Keyboard (White Backlight)",
+            old_item_id=KBD_ORIGINAL,
+            new_item_id=KBD_WHITE_BACKLIGHT,
+            old_title="Mechanical Keyboard",
+            new_title="Mechanical Keyboard",
             old_price_cents=27233,
             new_price_cents=24491,
         ),
         ItemPair(
-            old_item_id="item_therm_1",
-            new_item_id="var_therm_google",
-            old_title="Smart Thermostat (Original)",
-            new_title="Smart Thermostat (Google Home Compatible)",
+            old_item_id=THERM_ORIGINAL,
+            new_item_id=THERM_GOOGLE,
+            old_title="Smart Thermostat",
+            new_title="Smart Thermostat",
             old_price_cents=26247,
             new_price_cents=24901,
         ),
@@ -161,7 +170,7 @@ def test_stock_change_after_approval_blocks_v1_and_requires_fresh_v2(store: Exch
     )
 
     DemoFaultAdapter(store).set_variant_availability(
-        variant_id="var_kbd_no_backlight",
+        variant_id=KBD_NO_BACKLIGHT,
         available=False,
         actor_role=Role.DEMO_FAULT,
         case_id=CASE0_ID,

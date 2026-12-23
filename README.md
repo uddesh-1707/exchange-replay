@@ -6,8 +6,8 @@
 
 In multi-step support workflows, inventory or prices can change *after* a customer and supervisor approve an exchange but *before* the order mutation commits.
 
-In pinned `tau2-bench` retail case `0` (revision `9daa383b5fe51615248e320759c86a9e100ba5fa`):
-1. **V1 ($16.63 simulated refund):** Customer wants a clicky full-size RGB keyboard (out of stock) and a Google Home-compatible thermostat. The agent proposes the no-backlight fallback (`$269.16`) + thermostat (`$249.01`) for a `$16.63` refund. Customer confirms and supervisor approves.
+In pinned `tau2-bench` retail train case `0` (revision `9daa383b5fe51615248e320759c86a9e100ba5fa`; customer `yusuf_rossi_9620`, delivered order `#W2378156` with five lines, of which the keyboard and thermostat are exchanged; upstream row IDs and digests are kept in `src/exchange_replay/fixtures/case0_pinned.json`):
+1. **V1 ($16.63 simulated refund):** Customer wants a clicky full-size RGB keyboard (out of stock) and a Google-compatible thermostat instead of Apple HomeKit. The agent proposes the no-backlight fallback (`$269.16`) + thermostat (`$249.01`) for a `$16.63` refund. Customer confirms and supervisor approves.
 2. **Post-Approval Stock Change:** A demo-only fault marks the no-backlight keyboard unavailable before commit.
 3. **Zero Stale Writes:** The server-side SQLite transaction revalidates stock, blocks V1, records a `blocked` audit event, and leaves the order `delivered`.
 4. **V2 ($40.88 simulated refund):** The agent proposes the in-stock white-backlight keyboard (`$244.91`) for a `$40.88` refund. Even though the refund is larger, V2 requires fresh customer and supervisor confirmation.

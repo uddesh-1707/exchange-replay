@@ -9,7 +9,7 @@ from evals.runner import _observe_mcp
 from exchange_replay.agent.baseline import PlainReActBaseline
 from exchange_replay.agent.graph import ConfigurableModelDriver, ExchangeWorkflowRunner
 from exchange_replay.domain.db import ExchangeStore
-from exchange_replay.fixtures.case0 import CASE0_CUSTOMER_ID, CASE0_ID, CASE0_ORDER_ID, seed_case0
+from exchange_replay.fixtures.case0 import CASE0_CUSTOMER_ID, CASE0_ID, CASE0_ORDER_ID, CASE0_PREFERENCES, seed_case0
 
 
 @pytest.mark.parametrize("guided", [False, True])
@@ -31,7 +31,7 @@ def test_configured_local_driver_can_choose_a_read_then_handoff(tmp_path: Path, 
         worker.start_case(case_id=CASE0_ID, customer_id=CASE0_CUSTOMER_ID, order_id=CASE0_ORDER_ID)
         worker.close()
     else:
-        worker.run_until_approval(case_id=CASE0_ID, customer_id=CASE0_CUSTOMER_ID, order_id=CASE0_ORDER_ID, preferences={})
+        worker.run_until_approval(case_id=CASE0_ID, customer_id=CASE0_CUSTOMER_ID, order_id=CASE0_ORDER_ID, preferences=CASE0_PREFERENCES)
     assert [call["name"] for call in calls] == ["get_order"]
     assert calls[0]["result"]["order_id"] == CASE0_ORDER_ID
     bundle = store.get_case_bundle(CASE0_ID)
@@ -54,7 +54,7 @@ def test_budget_counts_actual_mcp_calls(tmp_path: Path, guided: bool) -> None:
         assert out["step_count"] == 2
         worker.close()
     else:
-        out = worker.run_until_approval(case_id=CASE0_ID, customer_id=CASE0_CUSTOMER_ID, order_id=CASE0_ORDER_ID, preferences={})
+        out = worker.run_until_approval(case_id=CASE0_ID, customer_id=CASE0_CUSTOMER_ID, order_id=CASE0_ORDER_ID, preferences=CASE0_PREFERENCES)
         assert out["status"] == "escalated"
         assert out["steps"] == 2
     assert [call["name"] for call in calls] == ["find_customer", "get_order"]

@@ -41,3 +41,24 @@ def test_pinned_cases_seed_observed_retail_inputs(tmp_path: Path) -> None:
     assert data["cases"]["9"]["instructions"]["reason_for_call"].startswith("You want to exchange the water bottle and the desk lamp.")
     assert data["cases"]["70"]["communicate_info"] == ["22.55"]
     assert data["cases"]["94"]["instructions"]["reason_for_call"].startswith("You received a laptop and you want to exchange it to i7 processor, 8GB")
+
+
+def test_case0_is_seeded_from_the_pinned_upstream_rows(tmp_path: Path) -> None:
+    """EXR-3 review: case 0 uses upstream customer, order and item IDs, and the agent reads them."""
+    from exchange_replay.agent.baseline import PlainReActBaseline
+    from exchange_replay.fixtures.case0 import (
+        CASE0_CUSTOMER_ID, CASE0_ID, CASE0_ORDER_ID, CASE0_PREFERENCES, TAU2_BENCH_REVISION, load_case0, seed_case0,
+    )
+
+    assert TAU2_BENCH_REVISION == "9daa383b5fe51615248e320759c86a9e100ba5fa"
+    assert load_case0()["source"]["tasks_sha256"] == load_pinned_cases()["source_tasks_sha256"]
+    assert (CASE0_CUSTOMER_ID, CASE0_ORDER_ID) == ("yusuf_rossi_9620", "#W2378156")
+    store = ExchangeStore(tmp_path / "case0.db")
+    seed_case0(store)
+    order = ReadOnlyCatalogAdapter(store).get_order(CASE0_ORDER_ID, CASE0_CUSTOMER_ID)
+    assert sorted(item["item_id"] for item in order["items"]) == ["1151293680", "4202497723", "4602305039", "4983901480", "9408160950"]
+    assert not ReadOnlyCatalogAdapter(store).get_variant_availability("9025753381")["available"]
+    PlainReActBaseline(store).run_until_approval(case_id=CASE0_ID, customer_id=CASE0_CUSTOMER_ID, order_id=CASE0_ORDER_ID, preferences=CASE0_PREFERENCES)
+    v1 = store.get_case_bundle(CASE0_ID)["proposals"][0]
+    assert [(p["old_item_id"], p["new_item_id"]) for p in v1["item_pairs"]] == [("1151293680", "7706410293"), ("4983901480", "7747408585")]
+    assert v1["refund_cents"] == 1663

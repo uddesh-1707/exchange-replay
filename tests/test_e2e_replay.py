@@ -9,7 +9,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from exchange_replay.api import create_app
-from exchange_replay.fixtures.case0 import CASE0_CUSTOMER_ID, CASE0_ID
+from exchange_replay.fixtures.case0 import CASE0_CUSTOMER_ID, CASE0_ID, KBD_NO_BACKLIGHT
 from exchange_replay.mcp_server import build_read_only_mcp_server
 
 CUST_TOK = "cap_customer_local"
@@ -163,7 +163,7 @@ def test_full_case0_no_key_replay_restart_awaiting_and_post_commit_recovery(tmp_
         client.post(
             "/api/demo/stock-fault",
             headers={"X-Capability-Token": FAULT_TOK},
-            json={"variant_id": "var_kbd_no_backlight", "available": False, "case_id": CASE0_ID},
+            json={"variant_id": KBD_NO_BACKLIGHT, "available": False, "case_id": CASE0_ID},
         ).status_code
         == 200
     )
