@@ -1,9 +1,9 @@
-# Render Blueprint for the public replay demo on the free web service plan.
+# The free Render web service that serves the public replay demo.
 services:
   - type: web
     name: exchange-replay
     runtime: docker
     plan: free
+    branch: demo
     dockerfilePath: ./Dockerfile.demo
     healthCheckPath: /health
-    autoDeploy: true

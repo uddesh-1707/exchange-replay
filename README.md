@@ -2,6 +2,12 @@
 
 **Approval-gated retail exchange agent that blocks stale approvals, requests fresh confirmation, and recovers safely after restarts.**
 
+## Public Replay Demo
+
+Try the scripted no-key replay in a browser: **[exchange-replay.onrender.com](https://exchange-replay.onrender.com/)**
+
+The hosted demo runs the scripted replay of pinned case `0` only; no live model runs and no model key is online. Pick **Customer**, **Supervisor** or **Demo fault** in the header, and press **Reset demo** to return your own sandbox to the start. It runs on a free plan that sleeps when idle, so the first visit can take about a minute. See [Public demo hosting](docs/runbook.md#public-demo-hosting) for how it is deployed and limited.
+
 ## The Failure It Solves
 
 In multi-step support workflows, inventory or prices can change *after* a customer and supervisor approve an exchange but *before* the order mutation commits.
