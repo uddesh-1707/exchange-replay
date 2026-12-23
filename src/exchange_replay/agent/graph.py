@@ -85,7 +85,7 @@ class ScriptedNoKeyDriver:
                 return {"type": "tool", "name": "search_catalog", "arguments": {"category": item["category"]}}
             chosen = self.select_replacement_for_item(item=item, candidates=catalogs[item["category"]], preferences=preferences)
             if chosen is None:
-                return {"type": "handoff", "reason": f"No in-stock replacement for {item['title']}"}
+                return {"type": "handoff", "reason": "No in-stock replacement"}
             pairs.append({"old_item_id": item["item_id"], "new_item_id": chosen["variant_id"]})
         return {"type": "propose", "pairs": pairs}
 
@@ -136,6 +136,17 @@ class ConfigurableModelDriver:
         return self.model_fn(context, observations)
 
 
+# Driver handoff text is model-controlled, so only these labels are stored; anything else is generic.
+HANDOFF_REASON_LABELS = frozenset({
+    "Customer not found",
+    "Order ineligible",
+    "Requested items not found",
+    "No in-stock replacement",
+    "Customer requested manual review",
+    "Policy requires manual review",
+})
+GENERIC_HANDOFF_REASON = "Driver requested handoff"
+
 TOOL_ARGUMENTS = {
     "find_customer": {"customer_id"},
     "get_order": {"customer_id", "order_id"},
@@ -156,7 +167,9 @@ def run_read_loop(
             return {"step_count": steps, "selected_pairs": [], "handoff_reason": "Invalid driver action"}
         kind = action.get("type")
         if kind == "handoff":
-            return {"step_count": steps, "selected_pairs": [], "handoff_reason": "Driver requested handoff"}
+            reason = action.get("reason")
+            label = reason if isinstance(reason, str) and reason in HANDOFF_REASON_LABELS else GENERIC_HANDOFF_REASON
+            return {"step_count": steps, "selected_pairs": [], "handoff_reason": label}
         if kind == "tool":
             name, args = action.get("name"), action.get("arguments")
             if (not isinstance(name, str) or name not in TOOL_ARGUMENTS or not isinstance(args, dict) or set(args) != TOOL_ARGUMENTS[name]
