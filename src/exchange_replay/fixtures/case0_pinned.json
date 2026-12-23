@@ -4,6 +4,12 @@
    "first_name": "Yusuf",
    "last_name": "Rossi"
   },
+  "payment_methods": {
+   "credit_card_9513926": {
+    "brand": "mastercard",
+    "last_four": "2478"
+   }
+  },
   "user_id": "yusuf_rossi_9620",
   "zip": "19122"
  },

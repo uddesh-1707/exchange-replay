@@ -259,6 +259,11 @@ def test_full_case0_no_key_replay_restart_awaiting_and_post_commit_recovery(tmp_
     assert "$16.63" in html_page
     assert "$40.88" in html_page
     assert pre_receipt_id in html_page
+    # Pinned upstream options tell the V1 and V2 keyboards apart; the card is the upstream Mastercard ending 2478.
+    assert "Mechanical Keyboard (none, full size, clicky)" in html_page
+    assert "Mechanical Keyboard (white, full size, clicky)" in html_page
+    assert "Mastercard \u2022\u2022\u2022\u2022 2478" in html_page
+    assert "Simulated payment" not in html_page
     assert "disabled>Supervisor Approve V1</button>" in html_page
 
     # Trace continuity across restarts: both blocked and committed outcomes persisted and redacted.
