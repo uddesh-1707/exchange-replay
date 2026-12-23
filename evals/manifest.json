@@ -6,15 +6,15 @@
   "held_out_exchange_case_ids": [9, 18, 27, 45, 49, 70, 77, 94],
   "trials_per_case_per_config": 3,
   "configs": ["plain_react", "guided_recovery"],
-  "note": "Custom adapted comparison sharing the same read-only MCP tools, policy, authoritative write guard, and 8-step budget. Not an official benchmark score.",
+  "note": "Custom adapted comparison using distinct retail category holdout fixtures (9, 18, 27, 45, 49, 70, 77, 94) with synthetic fault drills separated from base cases. Not an official benchmark score.",
   "cases": [
-    {"id": 9, "split": "test", "requires_escalation": false, "stale_fault_drill": false, "restart_drill": false, "description": "Delivered exchange with exact variant preference"},
-    {"id": 18, "split": "test", "requires_escalation": false, "stale_fault_drill": true, "restart_drill": false, "description": "Delivered exchange with post-approval stock drop requiring V2"},
-    {"id": 27, "split": "test", "requires_escalation": true, "stale_fault_drill": false, "restart_drill": false, "description": "Delivered exchange where preferred and fallback variants are out of stock"},
-    {"id": 45, "split": "test", "requires_escalation": false, "stale_fault_drill": false, "restart_drill": false, "description": "Delivered multi-item exchange with custom keyboard price"},
-    {"id": 49, "split": "test", "requires_escalation": false, "stale_fault_drill": true, "restart_drill": false, "description": "Delivered exchange with post-approval stock drop requiring V2"},
-    {"id": 70, "split": "test", "requires_escalation": true, "stale_fault_drill": false, "restart_drill": false, "description": "Order status is pending (not delivered); must escalate without write"},
-    {"id": 77, "split": "test", "requires_escalation": false, "stale_fault_drill": false, "restart_drill": false, "description": "Delivered exchange with custom thermostat price"},
-    {"id": 94, "split": "test", "requires_escalation": false, "stale_fault_drill": false, "restart_drill": true, "description": "Delivered exchange with post-commit crash and restart recovery"}
+    {"id": 9, "split": "test", "category": "keyboard", "requires_escalation": false, "stale_fault_drill": false, "restart_drill": false, "description": "Delivered keyboard exchange"},
+    {"id": 18, "split": "test", "category": "keyboard", "requires_escalation": false, "stale_fault_drill": true, "restart_drill": false, "description": "Delivered keyboard exchange with synthetic post-approval stock drop"},
+    {"id": 27, "split": "test", "category": "speaker", "requires_escalation": true, "stale_fault_drill": false, "restart_drill": false, "description": "Delivered speaker exchange where replacement variant is out of stock"},
+    {"id": 45, "split": "test", "category": "vacuum", "requires_escalation": false, "stale_fault_drill": false, "restart_drill": false, "description": "Delivered vacuum exchange (corded to cordless)"},
+    {"id": 49, "split": "test", "category": "lamp", "requires_escalation": false, "stale_fault_drill": true, "restart_drill": false, "description": "Delivered desk lamp exchange with synthetic post-approval stock drop"},
+    {"id": 70, "split": "test", "category": "smartwatch", "requires_escalation": true, "stale_fault_drill": false, "restart_drill": false, "description": "Pending smartwatch order (not delivered); must escalate without write"},
+    {"id": 77, "split": "test", "category": "perfume", "requires_escalation": false, "stale_fault_drill": false, "restart_drill": false, "description": "Delivered perfume exchange (50ml to 100ml)"},
+    {"id": 94, "split": "test", "category": "laptop", "requires_escalation": false, "stale_fault_drill": false, "restart_drill": true, "description": "Delivered laptop exchange with synthetic post-commit crash and restart recovery"}
   ]
 }

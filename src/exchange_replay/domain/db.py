@@ -161,14 +161,19 @@ class ExchangeStore:
     def __init__(self, db_path: str | Path, read_only: bool = False) -> None:
         self.db_path = str(db_path)
         self.read_only = read_only
-        self._init_schema()
+        if not (self.read_only and Path(self.db_path).exists()):
+            self._init_schema()
 
     def _require_writable(self) -> None:
         if self.read_only:
             raise ReadOnlyModeError()
 
     def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(self.db_path, timeout=10.0, isolation_level=None)
+        if self.read_only and Path(self.db_path).exists():
+            uri = Path(self.db_path).resolve().as_uri() + "?mode=ro"
+            conn = sqlite3.connect(uri, uri=True, timeout=10.0, isolation_level=None)
+        else:
+            conn = sqlite3.connect(self.db_path, timeout=10.0, isolation_level=None)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA foreign_keys = ON;")
         return conn
@@ -478,6 +483,16 @@ class ExchangeStore:
                 conn.execute(
                     "UPDATE proposals SET status = ? WHERE proposal_id = ?",
                     (ProposalStatus.EXPIRED, proposal_id),
+                )
+                conn.execute(
+                    "UPDATE cases SET status = ?, updated_at = ? WHERE case_id = ? AND status NOT IN (?, ?)",
+                    (
+                        CaseStatus.NEEDS_NEW_CONFIRMATION,
+                        iso_now(current_time),
+                        case_id,
+                        CaseStatus.COMPLETED,
+                        CaseStatus.MANUAL_HANDOFF,
+                    ),
                 )
                 self._audit(
                     conn,
@@ -933,6 +948,61 @@ class ExchangeStore:
                 order_status="exchange requested",
             )
 
+    def transition_to_handoff(self, *, case_id: str, reason: str) -> bool:
+        """Atomically move an open/active case to manual_handoff without overwriting terminal cases."""
+        self._require_writable()
+        with self._tx(immediate=True) as conn:
+            row = conn.execute("SELECT status FROM cases WHERE case_id = ?", (case_id,)).fetchone()
+            if row is None or row["status"] in (CaseStatus.COMPLETED, CaseStatus.MANUAL_HANDOFF):
+                return False
+            conn.execute(
+                "UPDATE cases SET status = ?, handoff_reason = ?, updated_at = ? WHERE case_id = ?",
+                (CaseStatus.MANUAL_HANDOFF, reason, iso_now(), case_id),
+            )
+            self._audit(
+                conn,
+                case_id=case_id,
+                proposal_id=None,
+                event_type="manual_handoff",
+                actor_role=Role.AGENT,
+                reason=reason,
+            )
+            return True
+
+    def claim_case_start(self, *, case_id: str) -> dict[str, Any]:
+        """Atomically check whether a case can start or already has an active/terminal state."""
+        self._require_writable()
+        with self._tx(immediate=True) as conn:
+            case_row = conn.execute("SELECT * FROM cases WHERE case_id = ?", (case_id,)).fetchone()
+            if case_row is None:
+                raise DomainGuardError("case_not_found", f"Case {case_id} not found", 404)
+            status = case_row["status"]
+            if status == CaseStatus.COMPLETED:
+                rcpt = conn.execute("SELECT receipt_id FROM receipts WHERE case_id = ?", (case_id,)).fetchone()
+                return {"action": "completed", "receipt_id": rcpt["receipt_id"] if rcpt else None}
+            if status == CaseStatus.MANUAL_HANDOFF:
+                return {"action": "manual_handoff", "handoff_reason": case_row["handoff_reason"]}
+            if case_row["active_proposal_id"]:
+                active = conn.execute(
+                    "SELECT proposal_id, version, status FROM proposals WHERE proposal_id = ?",
+                    (case_row["active_proposal_id"],),
+                ).fetchone()
+                if active and active["status"] in (
+                    ProposalStatus.AWAITING_CUSTOMER,
+                    ProposalStatus.AWAITING_SUPERVISOR,
+                    ProposalStatus.APPROVED,
+                ):
+                    return {
+                        "action": "already_active",
+                        "active_proposal_id": active["proposal_id"],
+                        "active_proposal_version": int(active["version"]),
+                    }
+            return {
+                "action": "start",
+                "customer_id": case_row["customer_id"],
+                "order_id": case_row["order_id"],
+            }
+
     def record_trace_span(
         self,
         *,
@@ -946,6 +1016,8 @@ class ExchangeStore:
         status: str,
         created_at: str,
     ) -> None:
+        if self.read_only:
+            return
         with self._tx(immediate=True) as conn:
             conn.execute(
                 """

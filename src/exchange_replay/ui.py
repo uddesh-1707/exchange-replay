@@ -18,11 +18,10 @@ def render_queue_page(
     cases: list[dict[str, Any]],
     selected: dict[str, Any] | None = None,
     *,
-    ui_tokens: dict[str, str] | None = None,
+    session_role: str | None = None,
     read_only: bool = False,
 ) -> str:
-    """Render the supervisor operator queue with durable phase controls, all versions, audit, and receipt."""
-    tokens = ui_tokens or {}
+    """Render the supervisor operator queue without embedding any capability tokens in HTML."""
     status_buckets = [
         ("awaiting_review", "Awaiting Review"),
         ("needs_new_confirmation", "Needs New Confirmation"),
@@ -65,9 +64,10 @@ def render_queue_page(
             None,
         )
         can_start = not read_only and case["status"] == "open" and not proposals
-        can_resume = not read_only and (
-            (active_prop is not None and active_prop["status"] in ("approved", "blocked"))
-            or case["status"] == "needs_new_confirmation"
+        can_resume = (
+            not read_only
+            and active_prop is not None
+            and active_prop["status"] in ("approved", "blocked", "expired")
         )
         can_fault = not read_only and case["status"] not in ("completed", "manual_handoff")
 
@@ -97,28 +97,24 @@ def render_queue_page(
               <div class="meta">ID: <code>{_esc(prop['proposal_id'])}</code> · Terms: <code>{_esc(prop['terms_hash'][:12])}…</code></div>
               <div class="actions">
                 <form method="post" action="/ui/cases/{_esc(case['case_id'])}/customer-confirm">
-                  <input type="hidden" name="cap_token" value="{_esc(tokens.get('customer', ''))}">
                   <input type="hidden" name="proposal_id" value="{_esc(prop['proposal_id'])}">
                   <input type="hidden" name="proposal_version" value="{_esc(prop['version'])}">
                   <input type="hidden" name="terms_hash" value="{_esc(prop['terms_hash'])}">
                   <button type="submit" {cust_disabled}>Customer Confirm V{_esc(prop['version'])}</button>
                 </form>
                 <form method="post" action="/ui/cases/{_esc(case['case_id'])}/customer-decline">
-                  <input type="hidden" name="cap_token" value="{_esc(tokens.get('customer', ''))}">
                   <input type="hidden" name="proposal_id" value="{_esc(prop['proposal_id'])}">
                   <input type="hidden" name="proposal_version" value="{_esc(prop['version'])}">
                   <input type="hidden" name="terms_hash" value="{_esc(prop['terms_hash'])}">
                   <button type="submit" class="danger" {cust_disabled}>Customer Decline V{_esc(prop['version'])}</button>
                 </form>
                 <form method="post" action="/ui/cases/{_esc(case['case_id'])}/supervisor-approve">
-                  <input type="hidden" name="cap_token" value="{_esc(tokens.get('supervisor', ''))}">
                   <input type="hidden" name="proposal_id" value="{_esc(prop['proposal_id'])}">
                   <input type="hidden" name="proposal_version" value="{_esc(prop['version'])}">
                   <input type="hidden" name="terms_hash" value="{_esc(prop['terms_hash'])}">
                   <button type="submit" class="primary" {sup_disabled}>Supervisor Approve V{_esc(prop['version'])}</button>
                 </form>
                 <form method="post" action="/ui/cases/{_esc(case['case_id'])}/supervisor-reject">
-                  <input type="hidden" name="cap_token" value="{_esc(tokens.get('supervisor', ''))}">
                   <input type="hidden" name="proposal_id" value="{_esc(prop['proposal_id'])}">
                   <input type="hidden" name="proposal_version" value="{_esc(prop['version'])}">
                   <input type="hidden" name="terms_hash" value="{_esc(prop['terms_hash'])}">
@@ -164,15 +160,12 @@ def render_queue_page(
             </div>
             <div class="top-controls">
               <form method="post" action="/ui/cases/{_esc(case['case_id'])}/start">
-                <input type="hidden" name="cap_token" value="{_esc(tokens.get('supervisor', ''))}">
                 <button type="submit" class="primary" {"" if can_start else "disabled"}>Start Case Replay</button>
               </form>
               <form method="post" action="/ui/cases/{_esc(case['case_id'])}/commit">
-                <input type="hidden" name="cap_token" value="{_esc(tokens.get('supervisor', ''))}">
                 <button type="submit" class="primary" {"" if can_resume else "disabled"}>Run Server Commit / Resume</button>
               </form>
               <form method="post" action="/ui/demo/stock-fault">
-                <input type="hidden" name="cap_token" value="{_esc(tokens.get('demo_fault', ''))}">
                 <input type="hidden" name="case_id" value="{_esc(case['case_id'])}">
                 <button type="submit" class="warn" {"" if can_fault else "disabled"}>Demo Fault: Sell Out No-Backlight</button>
               </form>
@@ -191,6 +184,9 @@ def render_queue_page(
         </div>
         """
 
+    session_label = _esc(session_role) if session_role else "unauthenticated (read-only view)"
+    case_q = _esc(selected["case"]["case_id"]) if selected else "case_0"
+
     return f"""<!doctype html>
 <html lang="en">
 <head>
@@ -199,8 +195,10 @@ def render_queue_page(
   <style>
     :root {{ --bg:#f7f8fa; --card:#ffffff; --line:#dde2ea; --fg:#111827; --muted:#4b5563; --accent:#1d4ed8; --warn:#b45309; --danger:#b91c1c; --ok:#047857; }}
     body {{ font-family: system-ui, -apple-system, sans-serif; background: var(--bg); color: var(--fg); margin: 0; }}
-    header {{ background: #0f172a; color: #fff; padding: 14px 24px; display:flex; justify-content:space-between; align-items:center; }}
+    header {{ background: #0f172a; color: #fff; padding: 14px 24px; display:flex; justify-content:space-between; align-items:center; gap: 16px; flex-wrap:wrap; }}
     header h1 {{ margin: 0; font-size: 18px; }}
+    .auth-bar {{ display:flex; align-items:center; gap:8px; font-size: 13px; }}
+    .auth-bar input {{ padding: 4px 8px; border-radius: 4px; border: 1px solid #475569; background: #1e293b; color: #fff; }}
     .ro-banner {{ background: #fef3c7; color: #92400e; padding: 10px 24px; font-weight: 600; border-bottom: 1px solid #f59e0b; }}
     .layout {{ display: grid; grid-template-columns: 280px 1fr; gap: 20px; padding: 20px 24px; max-width: 1360px; margin: 0 auto; }}
     .sidebar, .card {{ background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 16px; }}
@@ -236,7 +234,14 @@ def render_queue_page(
 <body>
   <header>
     <h1>Exchange Replay · Approval-Gated Retail Exchange Queue</h1>
-    <span>Local Sandbox · Simulated Benchmark Data Only</span>
+    <div class="auth-bar">
+      <span>Role: <strong>{session_label}</strong></span>
+      <form method="post" action="/ui/session">
+        <input type="hidden" name="case_id" value="{case_q}">
+        <input type="password" name="cap_token" placeholder="Local capability token">
+        <button type="submit">Set Role</button>
+      </form>
+    </div>
   </header>
   {ro_banner}
   <div class="layout">

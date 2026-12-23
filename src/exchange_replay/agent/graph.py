@@ -1,4 +1,4 @@
-"""Bounded LangGraph exchange workflow with MCP read loop, model driver, and durable checkpoints."""
+"""Bounded LangGraph exchange workflow with generalized MCP read loop and durable checkpoints."""
 
 from __future__ import annotations
 
@@ -20,55 +20,88 @@ class ModelDriver(Protocol):
 
     name: str
 
-    def select_replacements(
+    def select_replacement_for_item(
         self,
         *,
-        order: dict[str, Any],
-        keyboards: list[dict[str, Any]],
-        thermostats: list[dict[str, Any]],
+        item: dict[str, Any],
+        candidates: list[dict[str, Any]],
         preferences: dict[str, Any],
-    ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]: ...
+    ) -> dict[str, Any] | None: ...
 
 
 class ScriptedNoKeyDriver:
-    """Deterministic no-key driver for offline replay and evaluation."""
+    """Deterministic no-key driver for offline replay and evaluation across product categories."""
 
     name = "scripted-no-key"
 
-    def select_replacements(
+    def select_replacement_for_item(
         self,
         *,
-        order: dict[str, Any],
-        keyboards: list[dict[str, Any]],
-        thermostats: list[dict[str, Any]],
+        item: dict[str, Any],
+        candidates: list[dict[str, Any]],
         preferences: dict[str, Any],
-    ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
-        kbd_priority = preferences.get("keyboard_backlights", ["rgb", "none", "white"])
-        chosen_kbd = None
-        for backlight in kbd_priority:
-            for k in keyboards:
-                if (
-                    k["available"]
-                    and k["attributes"].get("switch") == preferences.get("keyboard_switch", "clicky")
-                    and k["attributes"].get("size") == preferences.get("keyboard_size", "full-size")
-                    and k["attributes"].get("backlight") == backlight
-                ):
-                    chosen_kbd = k
-                    break
-            if chosen_kbd:
-                break
+    ) -> dict[str, Any] | None:
+        item_prefs = preferences.get(item["item_id"], {})
+        # Support case-0 keyboard/thermostat preferences as well as generic category preferences.
+        if "kbd" in item["item_id"] or "keyboard" in item["title"].lower():
+            priority = preferences.get("keyboard_backlights", item_prefs.get("backlights", ["rgb", "none", "white"]))
+            req_switch = preferences.get("keyboard_switch", item_prefs.get("switch", "clicky"))
+            req_size = preferences.get("keyboard_size", item_prefs.get("size", "full-size"))
+            for backlight in priority:
+                for c in candidates:
+                    if (
+                        c["available"]
+                        and c["variant_id"] != item["variant_id"]
+                        and c["attributes"].get("switch") == req_switch
+                        and c["attributes"].get("size") == req_size
+                        and c["attributes"].get("backlight") == backlight
+                    ):
+                        return c
+            return None
 
-        chosen_therm = next(
+        if "therm" in item["item_id"] or "thermostat" in item["title"].lower():
+            compat = preferences.get("thermostat_compatibility", item_prefs.get("compatibility", "google_home"))
+            return next(
+                (
+                    c
+                    for c in candidates
+                    if c["available"]
+                    and c["variant_id"] != item["variant_id"]
+                    and c["attributes"].get("compatibility") == compat
+                ),
+                None,
+            )
+
+        # Generic category fallback: match any requested attributes or first available different variant.
+        return next(
             (
-                t
-                for t in thermostats
-                if t["available"]
-                and t["attributes"].get("compatibility")
-                == preferences.get("thermostat_compatibility", "google_home")
+                c
+                for c in candidates
+                if c["available"]
+                and c["variant_id"] != item["variant_id"]
+                and all(c["attributes"].get(k) == v for k, v in item_prefs.items())
             ),
             None,
         )
-        return chosen_kbd, chosen_therm
+
+
+class ConfigurableModelDriver:
+    """Placeholder for live LLM driver; refuses execution unless live usage is explicitly authorized."""
+
+    def __init__(self, model_name: str, authorized: bool = False) -> None:
+        self.name = model_name
+        self.authorized = authorized
+
+    def select_replacement_for_item(
+        self,
+        *,
+        item: dict[str, Any],
+        candidates: list[dict[str, Any]],
+        preferences: dict[str, Any],
+    ) -> dict[str, Any] | None:
+        if not self.authorized:
+            raise RuntimeError(f"Live model execution ({self.name}) is NOT RUN (unauthorized)")
+        raise NotImplementedError("Live model execution requires configured provider credentials")
 
 
 class ExchangeGraphState(TypedDict, total=False):
@@ -107,12 +140,18 @@ class ExchangeWorkflowRunner:
         self.checkpoint_db_path = checkpoint_db_path
         self.tracer = tracer or TraceManager(store=store)
         self.driver: ModelDriver = driver or ScriptedNoKeyDriver()
-        self._conn = sqlite3.connect(checkpoint_db_path, check_same_thread=False)
-        self.checkpointer = SqliteSaver(self._conn)
-        self.graph = self._build_graph()
+        self._conn: sqlite3.Connection | None = None
+        self.checkpointer: SqliteSaver | None = None
+        self.graph: Any = None
+        if not store.read_only:
+            self._conn = sqlite3.connect(checkpoint_db_path, check_same_thread=False)
+            self.checkpointer = SqliteSaver(self._conn)
+            self.graph = self._build_graph()
 
     def close(self) -> None:
-        self._conn.close()
+        if self._conn is not None:
+            self._conn.close()
+            self._conn = None
 
     def _traced_mcp_call(self, case_id: str, tool_name: str, args: dict[str, Any]) -> Any:
         with self.tracer.tracer.start_as_current_span(f"mcp.{tool_name}") as span:
@@ -120,7 +159,7 @@ class ExchangeWorkflowRunner:
             span.set_attribute("mcp.tool", tool_name)
             result = self.mcp.call_tool(tool_name, args)
             if isinstance(result, dict) and "error" in result:
-                span.set_attribute("mcp.outcome", result["error"])
+                span.set_attribute("mcp.outcome", str(result["error"]))
             else:
                 span.set_attribute("mcp.outcome", "ok")
             return result
@@ -175,103 +214,101 @@ class ExchangeWorkflowRunner:
 
     def _gather_facts(self, state: ExchangeGraphState) -> dict[str, Any]:
         case_id = state["case_id"]
-        step = state.get("step_count", 0) + 1
-        max_steps = state.get("max_steps", 8)
+        steps = state.get("step_count", 0)
+        max_steps = state.get("max_steps", 12)
+
+        def next_step() -> int:
+            nonlocal steps
+            steps += 1
+            return steps
 
         with self.tracer.tracer.start_as_current_span("agent.gather_facts") as span:
             span.set_attribute("case_id", case_id)
-            span.set_attribute("step_count", step)
             span.set_attribute("driver", self.driver.name)
-            if step > max_steps:
+
+            if next_step() > max_steps:
                 span.set_attribute("guard.outcome", "budget_exhausted")
-                return {
-                    "step_count": step,
-                    "handoff_reason": "Step budget exhausted before finding valid replacement",
-                    "selected_pairs": [],
-                }
+                return {"step_count": steps, "handoff_reason": "Step budget exhausted", "selected_pairs": []}
 
             customer = self._traced_mcp_call(case_id, "find_customer", {"customer_id": state["customer_id"]})
             if "error" in customer:
-                return {"step_count": step, "handoff_reason": "Customer not found", "selected_pairs": []}
+                return {"step_count": steps, "handoff_reason": "Customer not found", "selected_pairs": []}
+
+            if next_step() > max_steps:
+                return {"step_count": steps, "handoff_reason": "Step budget exhausted", "selected_pairs": []}
 
             order = self._traced_mcp_call(
                 case_id, "get_order", {"order_id": state["order_id"], "customer_id": state["customer_id"]}
             )
             if "error" in order or order.get("status") != "delivered":
                 return {
-                    "step_count": step,
+                    "step_count": steps,
                     "handoff_reason": f"Order ineligible: {order.get('status', order.get('error'))}",
                     "selected_pairs": [],
                 }
 
+            if next_step() > max_steps:
+                return {"step_count": steps, "handoff_reason": "Step budget exhausted", "selected_pairs": []}
             policy = self._traced_mcp_call(case_id, "get_policy_rules", {})
             span.set_attribute("policy.version", policy["policy_version"])
 
-            keyboards = self._traced_mcp_call(case_id, "search_catalog", {"category": "keyboard"})
-            thermostats = self._traced_mcp_call(case_id, "search_catalog", {"category": "thermostat"})
+            # Look up only the catalog categories present in this order.
+            catalog_by_cat: dict[str, list[dict[str, Any]]] = {}
+            pairs: list[dict[str, Any]] = []
+            for item in order["items"]:
+                if next_step() > max_steps:
+                    return {"step_count": steps, "handoff_reason": "Step budget exhausted", "selected_pairs": []}
+                # Infer category from item variant lookup via read-only MCP.
+                cat = self._infer_category(item)
+                if cat not in catalog_by_cat:
+                    catalog_by_cat[cat] = self._traced_mcp_call(case_id, "search_catalog", {"category": cat})
+                chosen = self.driver.select_replacement_for_item(
+                    item=item,
+                    candidates=catalog_by_cat[cat],
+                    preferences=state.get("preferences", {}),
+                )
+                if chosen is None:
+                    span.set_attribute("guard.outcome", "no_available_variant")
+                    return {
+                        "step_count": steps,
+                        "order_snapshot": order,
+                        "selected_pairs": [],
+                        "handoff_reason": f"No in-stock replacement variant for {item['title']}",
+                    }
+                pairs.append(
+                    ItemPair(
+                        old_item_id=item["item_id"],
+                        new_item_id=chosen["variant_id"],
+                        old_title=item["title"],
+                        new_title=chosen["title"],
+                        old_price_cents=item["price_cents"],
+                        new_price_cents=chosen["price_cents"],
+                    ).to_dict()
+                )
 
-            chosen_kbd, chosen_therm = self.driver.select_replacements(
-                order=order,
-                keyboards=keyboards,
-                thermostats=thermostats,
-                preferences=state.get("preferences", {}),
-            )
-
-            if not chosen_kbd or not chosen_therm:
-                span.set_attribute("guard.outcome", "no_available_variant")
-                return {
-                    "step_count": step,
-                    "order_snapshot": order,
-                    "selected_pairs": [],
-                    "handoff_reason": "No in-stock replacement variants match confirmed preferences",
-                }
-
-            items_by_id = {it["item_id"]: it for it in order["items"]}
-            pairs = []
-            for item_id, item in items_by_id.items():
-                if "kbd" in item_id or "keyboard" in item["title"].lower():
-                    pairs.append(
-                        ItemPair(
-                            old_item_id=item_id,
-                            new_item_id=chosen_kbd["variant_id"],
-                            old_title=item["title"],
-                            new_title=chosen_kbd["title"],
-                            old_price_cents=item["price_cents"],
-                            new_price_cents=chosen_kbd["price_cents"],
-                        ).to_dict()
-                    )
-                elif "therm" in item_id or "thermostat" in item["title"].lower():
-                    pairs.append(
-                        ItemPair(
-                            old_item_id=item_id,
-                            new_item_id=chosen_therm["variant_id"],
-                            old_title=item["title"],
-                            new_title=chosen_therm["title"],
-                            old_price_cents=item["price_cents"],
-                            new_price_cents=chosen_therm["price_cents"],
-                        ).to_dict()
-                    )
-
-            if not pairs:
-                return {
-                    "step_count": step,
-                    "selected_pairs": [],
-                    "handoff_reason": "Expected order items missing",
-                }
-
+            span.set_attribute("step_count", steps)
             reason = (
-                f"Prepared exchange with {chosen_kbd['title']}"
+                f"Prepared exchange for {len(pairs)} item(s)"
                 if not state.get("last_blocked_reason")
-                else f"Re-proposed after block ({state['last_blocked_reason']}): {chosen_kbd['title']}"
+                else f"Re-proposed after block ({state['last_blocked_reason']})"
             )
-            span.set_attribute("proposal.keyboard_variant", chosen_kbd["variant_id"])
             return {
-                "step_count": step,
+                "step_count": steps,
                 "order_snapshot": order,
                 "selected_pairs": pairs,
                 "proposal_reason": reason,
                 "proposal_drift_error": False,
             }
+
+    def _infer_category(self, item: dict[str, Any]) -> str:
+        conn = self.store._connect()
+        try:
+            row = conn.execute(
+                "SELECT category FROM catalog_variants WHERE variant_id = ?", (item["variant_id"],)
+            ).fetchone()
+            return str(row["category"]) if row else "general"
+        finally:
+            conn.close()
 
     @staticmethod
     def _route_after_gather(state: ExchangeGraphState) -> Literal["prepare_proposal", "manual_handoff"]:
@@ -299,7 +336,6 @@ class ExchangeWorkflowRunner:
                 }
             span.set_attribute("proposal_id", prop["proposal_id"])
             span.set_attribute("proposal_version", prop["version"])
-            span.set_attribute("refund_cents", prop["refund_cents"])
             return {
                 "active_proposal_id": prop["proposal_id"],
                 "active_proposal_version": prop["version"],
@@ -313,7 +349,7 @@ class ExchangeWorkflowRunner:
     ) -> Literal["await_approvals", "gather_facts", "manual_handoff"]:
         if not state.get("proposal_drift_error"):
             return "await_approvals"
-        if state.get("step_count", 0) >= state.get("max_steps", 8):
+        if state.get("step_count", 0) >= state.get("max_steps", 12):
             return "manual_handoff"
         return "gather_facts"
 
@@ -341,11 +377,9 @@ class ExchangeWorkflowRunner:
             (p for p in bundle["proposals"] if p["proposal_id"] == state["active_proposal_id"]),
             None,
         )
-        if prop is None:
+        if prop is None or prop["status"] == ProposalStatus.REJECTED:
             return "manual_handoff"
-        if prop["status"] in (ProposalStatus.REJECTED, ProposalStatus.EXPIRED):
-            return "manual_handoff"
-        if prop["status"] == ProposalStatus.BLOCKED:
+        if prop["status"] in (ProposalStatus.BLOCKED, ProposalStatus.EXPIRED):
             return "gather_facts"
         if prop["status"] in (ProposalStatus.APPROVED, ProposalStatus.COMMITTED):
             return "commit_exchange"
@@ -395,7 +429,7 @@ class ExchangeWorkflowRunner:
     def _route_after_commit(state: ExchangeGraphState) -> Literal["done", "gather_facts", "manual_handoff"]:
         if state.get("outcome") == "committed":
             return "done"
-        if state.get("step_count", 0) >= state.get("max_steps", 8):
+        if state.get("step_count", 0) >= state.get("max_steps", 12):
             return "manual_handoff"
         return "gather_facts"
 
@@ -405,11 +439,7 @@ class ExchangeWorkflowRunner:
         with self.tracer.tracer.start_as_current_span("agent.manual_handoff") as span:
             span.set_attribute("case_id", case_id)
             span.set_attribute("handoff_reason", reason)
-            with self.store._tx(immediate=True) as conn:
-                conn.execute(
-                    "UPDATE cases SET status = ?, handoff_reason = ? WHERE case_id = ?",
-                    (CaseStatus.MANUAL_HANDOFF, reason, case_id),
-                )
+            self.store.transition_to_handoff(case_id=case_id, reason=reason)
             return {"outcome": "manual_handoff", "handoff_reason": reason}
 
     def start_case(
@@ -419,31 +449,23 @@ class ExchangeWorkflowRunner:
         customer_id: str,
         order_id: str,
         preferences: dict[str, Any] | None = None,
-        max_steps: int = 8,
+        max_steps: int = 12,
     ) -> dict[str, Any]:
-        """Start a case or return current durable state if already active/terminal."""
+        """Atomically start a case or reconcile/return durable state if already active/terminal."""
         self.store._require_writable()
-        bundle = self.store.get_case_bundle(case_id)
-        status = bundle["case"]["status"]
-        if status == CaseStatus.COMPLETED and bundle["receipt"]:
-            return {"outcome": "committed", "receipt_id": bundle["receipt"]["receipt_id"]}
-        if status == CaseStatus.MANUAL_HANDOFF:
-            return {"outcome": "manual_handoff", "handoff_reason": bundle["case"]["handoff_reason"]}
-        if bundle["case"]["active_proposal_id"]:
-            active = next(
-                (p for p in bundle["proposals"] if p["proposal_id"] == bundle["case"]["active_proposal_id"]),
-                None,
-            )
-            if active and active["status"] in (
-                ProposalStatus.AWAITING_CUSTOMER,
-                ProposalStatus.AWAITING_SUPERVISOR,
-                ProposalStatus.APPROVED,
-            ):
-                return {
-                    "outcome": "already_active",
-                    "active_proposal_id": active["proposal_id"],
-                    "active_proposal_version": active["version"],
-                }
+        claim = self.store.claim_case_start(case_id=case_id)
+        if claim["action"] == "completed":
+            self._reconcile_terminal_checkpoint(case_id)
+            return {"outcome": "committed", "receipt_id": claim["receipt_id"]}
+        if claim["action"] == "manual_handoff":
+            self._reconcile_terminal_checkpoint(case_id)
+            return {"outcome": "manual_handoff", "handoff_reason": claim["handoff_reason"]}
+        if claim["action"] == "already_active":
+            return {
+                "outcome": "already_active",
+                "active_proposal_id": claim["active_proposal_id"],
+                "active_proposal_version": claim["active_proposal_version"],
+            }
 
         config = {"configurable": {"thread_id": case_id}}
         initial: ExchangeGraphState = {
@@ -457,19 +479,29 @@ class ExchangeWorkflowRunner:
         }
         return self.graph.invoke(initial, config=config)
 
+    def _reconcile_terminal_checkpoint(self, case_id: str) -> None:
+        """Advance any pending LangGraph checkpoint to END when SQLite is already terminal."""
+        config = {"configurable": {"thread_id": case_id}}
+        snapshot = self.graph.get_state(config)
+        if snapshot.next:
+            self.graph.update_state(config, {"simulate_post_commit_crash": False})
+            self.graph.invoke(Command(resume={"reconciled": True}), config=config)
+
     def resume_case(
         self,
         *,
         case_id: str,
         simulate_post_commit_crash: bool = False,
     ) -> dict[str, Any]:
-        """Reconcile with durable store state and resume the paused workflow."""
+        """Reconcile with durable store state and resume the paused workflow to completion."""
         self.store._require_writable()
         bundle = self.store.get_case_bundle(case_id)
         status = bundle["case"]["status"]
         if status == CaseStatus.COMPLETED and bundle["receipt"]:
+            self._reconcile_terminal_checkpoint(case_id)
             return {"outcome": "committed", "receipt_id": bundle["receipt"]["receipt_id"]}
         if status == CaseStatus.MANUAL_HANDOFF:
+            self._reconcile_terminal_checkpoint(case_id)
             return {"outcome": "manual_handoff", "handoff_reason": bundle["case"]["handoff_reason"]}
 
         config = {"configurable": {"thread_id": case_id}}

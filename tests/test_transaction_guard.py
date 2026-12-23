@@ -107,7 +107,6 @@ def test_direct_approved_path_commits_once_and_recovers_receipt(store: ExchangeS
     assert res1.receipt is not None
     assert res1.receipt.refund_cents == 1663
 
-    # Wrong version/terms must NOT recover the receipt.
     bad_ver = store.commit_exchange(
         case_id=CASE0_ID,
         proposal_id=prop["proposal_id"],
@@ -118,7 +117,6 @@ def test_direct_approved_path_commits_once_and_recovers_receipt(store: ExchangeS
     )
     assert bad_ver.committed is False
 
-    # Post-commit retry with exact version & terms recovers original receipt.
     res2 = store.commit_exchange(
         case_id=CASE0_ID,
         proposal_id=prop["proposal_id"],
@@ -135,12 +133,11 @@ def test_direct_approved_path_commits_once_and_recovers_receipt(store: ExchangeS
     bundle = store.get_case_bundle(CASE0_ID)
     assert bundle["order"]["status"] == "exchange requested"
     assert bundle["order"]["version"] == 2
-    committed_audits = [e for e in bundle["audit_events"] if e["event_type"] == "committed"]
-    assert len(committed_audits) == 1
+    assert len([e for e in bundle["audit_events"] if e["event_type"] == "committed"]) == 1
 
 
 def test_stock_change_after_approval_blocks_v1_and_requires_fresh_v2(store: ExchangeStore) -> None:
-    """SCR-45 centerpiece: stock change after V1 approval blocks V1 (0 writes) and V2 $40.88 requires fresh approvals."""
+    """SCR-45 centerpiece: stock change after V1 approval blocks V1 (0 writes, blocked audit) and V2 $40.88 requires fresh approvals."""
     v1 = store.create_proposal(case_id=CASE0_ID, item_pairs=_v1_pairs(), reason="V1 fallback")
     assert v1["refund_cents"] == 1663
 
@@ -185,13 +182,16 @@ def test_stock_change_after_approval_blocks_v1_and_requires_fresh_v2(store: Exch
     assert bundle["order"]["status"] == "delivered"
     assert bundle["order"]["version"] == 1
     assert bundle["case"]["status"] == CaseStatus.NEEDS_NEW_CONFIRMATION
+    assert any(
+        e["event_type"] == "blocked" and "unavailable" in e["reason"].lower()
+        for e in bundle["audit_events"]
+    )
 
     v2 = store.create_proposal(case_id=CASE0_ID, item_pairs=_v2_pairs(), reason="V2 white-backlight")
     assert v2["version"] == 2
     assert v2["refund_cents"] == 4088
     assert store.get_case_bundle(CASE0_ID)["case"]["status"] == CaseStatus.NEEDS_NEW_CONFIRMATION
 
-    # Stale V1 terms cannot commit V2 and do NOT poison V2.
     stale_res = store.commit_exchange(
         case_id=CASE0_ID,
         proposal_id=v2["proposal_id"],
@@ -203,7 +203,6 @@ def test_stock_change_after_approval_blocks_v1_and_requires_fresh_v2(store: Exch
     assert stale_res.committed is False
     assert store.get_case_bundle(CASE0_ID)["order"]["status"] == "delivered"
 
-    # Fresh customer and supervisor approvals allow V2 to commit once.
     store.record_decision(
         case_id=CASE0_ID,
         proposal_id=v2["proposal_id"],
@@ -236,8 +235,8 @@ def test_stock_change_after_approval_blocks_v1_and_requires_fresh_v2(store: Exch
     assert store.get_case_bundle(CASE0_ID)["order"]["status"] == "exchange requested"
 
 
-def test_role_boundaries_and_duplicate_line_rejection(store: ExchangeStore) -> None:
-    """SCR-45: Wrong role, duplicate order lines, and customer-only confirmation are rejected."""
+def test_role_boundaries_customer_only_and_duplicate_line_rejection(store: ExchangeStore) -> None:
+    """SCR-45: Wrong role, customer-only confirmation, duplicate order lines, and agent writer are rejected."""
     dup_pair = _v1_pairs()[0]
     with pytest.raises(DomainGuardError) as exc_dup:
         store.create_proposal(case_id=CASE0_ID, item_pairs=[dup_pair, dup_pair], reason="Dup")
@@ -269,6 +268,27 @@ def test_role_boundaries_and_duplicate_line_rejection(store: ExchangeStore) -> N
         )
     assert exc_role.value.code == "forbidden_role"
 
+    # Customer-only confirmation cannot commit.
+    store.record_decision(
+        case_id=CASE0_ID,
+        proposal_id=v1["proposal_id"],
+        proposal_version=1,
+        terms_hash=v1["terms_hash"],
+        actor_role=Role.CUSTOMER,
+        actor_id=CASE0_CUSTOMER_ID,
+        decision=DecisionKind.CUSTOMER_CONFIRM,
+    )
+    cust_only = store.commit_exchange(
+        case_id=CASE0_ID,
+        proposal_id=v1["proposal_id"],
+        proposal_version=1,
+        terms_hash=v1["terms_hash"],
+        actor_role=Role.SYSTEM_COMMIT,
+        idempotency_key="idem_cust_only",
+    )
+    assert cust_only.committed is False
+    assert store.get_case_bundle(CASE0_ID)["order"]["status"] == "delivered"
+
     with pytest.raises(DomainGuardError) as exc_writer:
         store.commit_exchange(
             case_id=CASE0_ID,
@@ -282,7 +302,7 @@ def test_role_boundaries_and_duplicate_line_rejection(store: ExchangeStore) -> N
 
 
 def test_cross_case_rejection_expiry_persisted_and_terminal_preserved(store: ExchangeStore) -> None:
-    """SCR-45: Expiry persists EXPIRED status, and stale commits do not overwrite terminal manual_handoff."""
+    """SCR-45: Expiry persists EXPIRED status & needs_new_confirmation, and stale commits preserve terminal manual_handoff."""
     t0 = datetime(2026, 12, 23, 12, 0, tzinfo=timezone.utc)
     v1 = store.create_proposal(case_id=CASE0_ID, item_pairs=_v1_pairs(), reason="V1", ttl_seconds=60, now=t0)
 
@@ -311,12 +331,11 @@ def test_cross_case_rejection_expiry_persisted_and_terminal_preserved(store: Exc
             now=t0 + timedelta(seconds=120),
         )
     assert exc_exp.value.code == "proposal_expired"
-    # Verify EXPIRED status and audit event were persisted despite exception.
     b_exp = store.get_case_bundle(CASE0_ID)
     assert b_exp["proposals"][0]["status"] == ProposalStatus.EXPIRED
+    assert b_exp["case"]["status"] == CaseStatus.NEEDS_NEW_CONFIRMATION
     assert any(e["event_type"] == "proposal_expired" for e in b_exp["audit_events"])
 
-    # V2 declined by customer -> terminal manual_handoff, preserved on stale commit.
     v2 = store.create_proposal(case_id=CASE0_ID, item_pairs=_v2_pairs(), reason="V2", now=t0)
     store.record_decision(
         case_id=CASE0_ID,
@@ -343,7 +362,10 @@ def test_cross_case_rejection_expiry_persisted_and_terminal_preserved(store: Exc
     assert b_final["case"]["status"] == CaseStatus.MANUAL_HANDOFF
     assert b_final["order"]["status"] == "delivered"
 
-    # Read-only mode blocks mutations.
+    # Terminal case cannot be overwritten by transition_to_handoff or claim_case_start.
+    assert store.transition_to_handoff(case_id=CASE0_ID, reason="Attempt overwrite") is False
+    assert store.claim_case_start(case_id=CASE0_ID)["action"] == "manual_handoff"
+
     store.read_only = True
     with pytest.raises(ReadOnlyModeError):
         store.create_proposal(case_id=CASE0_ID, item_pairs=_v2_pairs(), reason="Blocked RO", now=t0)

@@ -24,8 +24,8 @@ pip install -e ".[dev]"
 # Run the deterministic gate (< 5 minutes, no API key required)
 pytest -v
 
-# Disposable fresh replay (isolated temp data directory)
-$env:EXCHANGE_REPLAY_DATA_DIR = "$env:TEMP\exchange_replay_demo"
+# Disposable fresh replay (allocates a unique temp directory each run)
+$env:EXCHANGE_REPLAY_DATA_DIR = Join-Path $env:TEMP ("exr-" + [guid]::NewGuid().ToString("N").Substring(0,8))
 uvicorn exchange_replay.api:app --host 127.0.0.1 --port 8000
 ```
 
@@ -38,19 +38,19 @@ pip install -e ".[dev]"
 # Run the deterministic gate (< 5 minutes, no API key required)
 pytest -v
 
-# Disposable fresh replay (isolated temp data directory)
-EXCHANGE_REPLAY_DATA_DIR=/tmp/exchange_replay_demo uvicorn exchange_replay.api:app --host 127.0.0.1 --port 8000
+# Disposable fresh replay (allocates a unique temp directory each run)
+EXCHANGE_REPLAY_DATA_DIR="$(mktemp -d)" uvicorn exchange_replay.api:app --host 127.0.0.1 --port 8000
 ```
 
-To restart against **persistent** data instead of a fresh replay, reuse the same `EXCHANGE_REPLAY_DATA_DIR` (or omit it to use `.local_data/`). Open `http://127.0.0.1:8000/?case_id=case_0` to inspect the queue, trigger the demo stock fault, compare V1/V2 side by side, and view the redacted OpenTelemetry trace.
+To restart against **persistent** data instead of a fresh replay, reuse the same `EXCHANGE_REPLAY_DATA_DIR` path. Open `http://127.0.0.1:8000/?case_id=case_0` and authenticate in the header with a local capability token (`cap_supervisor_local`, `cap_customer_local`, or `cap_demo_fault_local` by default in local sandbox mode).
 
 ## Repository Layout
 
 - `src/exchange_replay/domain/` — Deterministic order, proposal, approval, receipt, and audit store (`db.py`), canonical hashing (`models.py`), and isolated demo fault switch (`faults.py`).
 - `src/exchange_replay/mcp_server.py` — Read-only MCP server (`MCPServer`) and typed runtime client (`ReadOnlyMCPClient`) with zero write or approval tools.
 - `src/exchange_replay/agent/` — Bounded LangGraph workflow with `SqliteSaver` checkpoints (`graph.py`) and plain ReAct baseline (`baseline.py`).
-- `src/exchange_replay/api.py` & `ui.py` — FastAPI endpoints with distinct local capability tokens (`X-Capability-Token`), server-side read-only rollback (`EXCHANGE_REPLAY_READ_ONLY=1`), and HTML supervisor queue.
-- `src/exchange_replay/tracing.py` — SQLite-persisted redacted OpenTelemetry span exporter.
+- `src/exchange_replay/api.py` & `ui.py` — FastAPI endpoints with distinct local capability tokens (`X-Capability-Token` / `HttpOnly` cookie), server-side read-only rollback (`EXCHANGE_REPLAY_READ_ONLY=1`), and HTML supervisor queue.
+- `src/exchange_replay/tracing.py` — SQLite-persisted allowlisted OpenTelemetry span exporter.
 - `tests/` — Deterministic write-guard gate, end-to-end no-key replay, HTTP capability boundary, and eval harness tests.
 - `evals/` — Pinned 8-case × 3-trial manifest (`manifest.json`), holdout fixtures (`fixtures.py`), comparison runner (`runner.py`), and report (`report.md`, live model runs marked `NOT RUN (unauthorized)`).
 - `docs/` — [Design & Invariants](docs/design.md), [Supervisor Runbook](docs/runbook.md), and [Reviewer Walkthrough](docs/walkthrough.md).

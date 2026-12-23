@@ -15,6 +15,7 @@ def test_manifest_pins_eight_held_out_cases_and_revision() -> None:
 def test_offline_harness_runs_8x3_matrix_and_labels_live_not_run() -> None:
     summary = run_offline_harness()
     assert summary["live_model_evaluation"] == "NOT RUN (unauthorized)"
+    assert len(summary["fixture_hashes"]) == 8
     plain = summary["metrics"]["plain_react"]
     guided = summary["metrics"]["guided_recovery"]
     assert plain["total_trials"] == 24
@@ -25,5 +26,6 @@ def test_offline_harness_runs_8x3_matrix_and_labels_live_not_run() -> None:
     assert plain["pass_cubed"] == "6/8"
     assert guided["paired_stale_recoveries"] == "6/6"
     assert plain["paired_stale_recoveries"] == "0/6"
+    assert guided["paired_restart_recoveries"] == "3/3"
     assert guided["errors"] == 0
     assert plain["errors"] == 0
