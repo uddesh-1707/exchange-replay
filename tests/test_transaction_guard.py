@@ -378,3 +378,43 @@ def test_cross_case_rejection_expiry_persisted_and_terminal_preserved(store: Exc
     store.read_only = True
     with pytest.raises(ReadOnlyModeError):
         store.create_proposal(case_id=CASE0_ID, item_pairs=_v2_pairs(), reason="Blocked RO", now=t0)
+
+
+def _approved_v1(store: ExchangeStore) -> dict:
+    v1 = store.create_proposal(case_id=CASE0_ID, item_pairs=_v1_pairs(), reason="V1")
+    for role, actor, decision in (
+        (Role.CUSTOMER, CASE0_CUSTOMER_ID, DecisionKind.CUSTOMER_CONFIRM),
+        (Role.SUPERVISOR, "sup_01", DecisionKind.SUPERVISOR_APPROVE),
+    ):
+        store.record_decision(
+            case_id=CASE0_ID, proposal_id=v1["proposal_id"], proposal_version=1, terms_hash=v1["terms_hash"],
+            actor_role=role, actor_id=actor, decision=decision,
+        )
+    return v1
+
+
+@pytest.mark.parametrize(
+    ("case_update", "reason_code"),
+    [
+        ("status = 'manual_handoff'", "case_terminal"),
+        ("active_proposal_id = NULL", "not_active_proposal"),
+    ],
+)
+def test_commit_refuses_an_approved_proposal_the_case_no_longer_holds(
+    store: ExchangeStore, case_update: str, reason_code: str
+) -> None:
+    """EXR-3 review: the writer re-reads case state, so a fully approved quote still cannot commit after the case moved on."""
+    v1 = _approved_v1(store)
+    with store._tx(immediate=True) as conn:
+        conn.execute(f"UPDATE cases SET {case_update} WHERE case_id = ?", (CASE0_ID,))
+    result = store.commit_exchange(
+        case_id=CASE0_ID, proposal_id=v1["proposal_id"], proposal_version=1, terms_hash=v1["terms_hash"],
+        actor_role=Role.SYSTEM_COMMIT, idempotency_key="idem_moved_on",
+    )
+    bundle = store.get_case_bundle(CASE0_ID)
+    assert result.committed is False
+    assert result.receipt is None
+    assert bundle["order"]["status"] == "delivered"
+    assert bundle["order"]["version"] == 1
+    assert bundle["receipt"] is None
+    assert [e["details"]["reason_code"] for e in bundle["audit_events"] if e["event_type"] == "blocked"] == [reason_code]
