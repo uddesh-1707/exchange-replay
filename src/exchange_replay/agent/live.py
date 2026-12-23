@@ -18,9 +18,10 @@ from exchange_replay.agent.graph import (
     HANDOFF_REASON_LABELS,
     TOOL_ARGUMENTS,
     ModelDriver,
+    is_valid_read_request,
     ScriptedNoKeyDriver,
 )
-from exchange_replay.tracing import TraceManager
+from exchange_replay.tracing import TraceManager, scrub_text
 
 PROPOSE_TOOL = "propose_exchange"
 HANDOFF_TOOL = "request_handoff"
@@ -166,7 +167,7 @@ class LiveToolCallingDriver:
         else:
             # One action per turn; extra parallel calls are ignored, not executed.
             action = _to_action(calls[0].get("name"), calls[0].get("args"))
-            if action["type"] == "tool" and not (isinstance(action["name"], str) and action["name"] in TOOL_ARGUMENTS):
+            if action["type"] == "tool" and not is_valid_read_request(action["name"], action["arguments"], context):
                 outcome = "refused"
 
         usage = getattr(response, "usage_metadata", None) or {}
@@ -187,8 +188,8 @@ class LiveToolCallingDriver:
             if action["type"] == "tool" and outcome != "refused":
                 span.set_attribute("mcp.tool", action["name"])
             span.set_attribute("model.latency_ms", latency_ms)
-            span.set_attribute("model.input_tokens", int(usage.get("input_tokens", 0)))
-            span.set_attribute("model.output_tokens", int(usage.get("output_tokens", 0)))
+            span.set_attribute("model.input_tokens", int(usage.get("input_tokens") or 0))
+            span.set_attribute("model.output_tokens", int(usage.get("output_tokens") or 0))
             if outcome in ("model_error", "no_tool_call", "refused"):
                 span.set_attribute("guard.outcome", outcome)
 
@@ -200,7 +201,7 @@ def _redact_action(context: dict[str, Any], action: dict[str, Any], outcome: str
             return CUSTOMER_PLACEHOLDER
         if value == context["order_id"]:
             return ORDER_PLACEHOLDER
-        return value if isinstance(value, str) else None
+        return scrub_text(value) if isinstance(value, str) else None
 
     if outcome == "refused":
         return {"type": "tool", "name": REFUSED, "arguments": {}}
@@ -234,8 +235,8 @@ class ReplayRecorder:
             "actions": [], "input_tokens": 0, "output_tokens": 0,
         })
         run["actions"].append(_redact_action(context, action, outcome))
-        run["input_tokens"] += int(usage.get("input_tokens", 0))
-        run["output_tokens"] += int(usage.get("output_tokens", 0))
+        run["input_tokens"] += int(usage.get("input_tokens") or 0)
+        run["output_tokens"] += int(usage.get("output_tokens") or 0)
         self.directory.mkdir(parents=True, exist_ok=True)
         # Rewritten after every action so a crashed run still leaves a usable partial file.
         (self.directory / f"{case_id}.replay.json").write_text(json.dumps(run, indent=2, sort_keys=True), encoding="utf-8")

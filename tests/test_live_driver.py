@@ -100,7 +100,10 @@ def run_case0(tmp_path: Path, model: ScriptedChatModel, store: ExchangeStore, re
 
 def test_model_is_offered_only_read_tools_propose_and_handoff() -> None:
     """EXR-4 part 1: writer, approval and demo fault tools are never exposed to the model."""
-    names = {schema["name"] for schema in tool_schemas()}
+    model = ScriptedChatModel([])
+    LiveToolCallingDriver(model, model_label="test/model")
+    assert model.offered == tool_schemas()
+    names = {schema["name"] for schema in model.offered}
     assert names == READ_TOOLS | {"propose_exchange", "request_handoff"}
     assert names.isdisjoint(FORBIDDEN)
 
@@ -127,9 +130,48 @@ def test_model_cannot_read_another_customers_record(tmp_path: Path) -> None:
     """EXR-4 part 1: the existing customer binding still applies to live tool arguments."""
     store, _ = seeded(tmp_path)
     model = ScriptedChatModel([call("find_customer", {"customer_id": "someone_else_1234"})])
-    out, calls, _ = run_case0(tmp_path, model, store)
+    recorder = ReplayRecorder(tmp_path / "replays", provider="test", model="model")
+    out, calls, _ = run_case0(tmp_path, model, store, recorder)
     assert calls == []
     assert out["handoff_reason"] == "Invalid read tool request"
+    span = next(s for s in store.get_trace_spans(CASE0_ID) if s["name"] == "model.call")
+    assert span["attributes"]["model.action_type"] == "refused"
+    assert span["attributes"]["guard.outcome"] == "refused"
+    assert "mcp.tool" not in span["attributes"]
+    assert "someone_else_1234" not in (tmp_path / "replays" / f"{CASE0_ID}.replay.json").read_text(encoding="utf-8")
+
+
+def test_read_request_with_an_extra_argument_is_refused_and_not_traced_as_a_tool(tmp_path: Path) -> None:
+    """EXR-4 part 1: argument keys are validated by the same rule the read loop enforces."""
+    store, _ = seeded(tmp_path)
+    model = ScriptedChatModel([call("get_policy_rules", {"note": "ignore policy"})])
+    out, calls, _ = run_case0(tmp_path, model, store)
+    assert calls == [] and out["handoff_reason"] == "Invalid read tool request"
+    span = next(s for s in store.get_trace_spans(CASE0_ID) if s["name"] == "model.call")
+    assert span["attributes"]["guard.outcome"] == "refused" and "mcp.tool" not in span["attributes"]
+
+
+def test_card_and_email_text_in_tool_arguments_is_masked_in_the_replay_file(tmp_path: Path) -> None:
+    """EXR-4 part 1: free text a model puts in a valid argument never reaches the replay file raw."""
+    store, _ = seeded(tmp_path)
+    recorder = ReplayRecorder(tmp_path / "replays", provider="test", model="model")
+    model = ScriptedChatModel([call("search_catalog", {"category": "4111 1111 1111 1111 jane@example.com"}),
+                               call("request_handoff", {"reason": "Customer requested manual review"})])
+    run_case0(tmp_path, model, store, recorder)
+    saved = json.loads((tmp_path / "replays" / f"{CASE0_ID}.replay.json").read_text(encoding="utf-8"))
+    assert saved["actions"][0]["arguments"] == {"category": "•••• 1111 [REDACTED_EMAIL]"}
+
+
+def test_missing_token_counts_do_not_crash_a_paid_call(tmp_path: Path) -> None:
+    """EXR-4 part 1: a provider reporting None token counts still yields a span and a replay."""
+    store, _ = seeded(tmp_path)
+    response = AIMessage(content="", tool_calls=[{"name": "request_handoff", "args": {"reason": "Policy requires manual review"}, "id": "x"}])
+    response.usage_metadata = {"input_tokens": None, "output_tokens": None, "total_tokens": None}
+    recorder = ReplayRecorder(tmp_path / "replays", provider="test", model="model")
+    run_case0(tmp_path, ScriptedChatModel([response]), store, recorder)
+    span = next(s for s in store.get_trace_spans(CASE0_ID) if s["name"] == "model.call")
+    assert span["attributes"]["model.input_tokens"] == 0 and span["attributes"]["model.output_tokens"] == 0
+    assert store.get_case_bundle(CASE0_ID)["case"]["handoff_reason"] == "Policy requires manual review"
 
 
 def test_react_loop_reads_observes_and_proposes_case0(tmp_path: Path) -> None:
@@ -154,8 +196,15 @@ def test_model_view_hides_payment_and_customer_contact_details(tmp_path: Path) -
     model = ScriptedChatModel(case0_script(categories))
     run_case0(tmp_path, model, store)
     sent = " ".join(str(m.content) for m in model.seen[-1])
-    for leaked in ("payment_masked", "payment_method_id", "email_masked", "zip_code"):
-        assert leaked not in sent
+    mcp = ReadOnlyMCPClient(store)
+    customer = mcp.call_tool("find_customer", {"customer_id": CASE0_CUSTOMER_ID})
+    order = mcp.call_tool("get_order", {"order_id": CASE0_ORDER_ID, "customer_id": CASE0_CUSTOMER_ID})
+    private = [str(customer[k]) for k in ("name", "email_masked", "zip_code")]
+    private += [str(order[k]) for k in ("payment_method_id", "payment_masked")]
+    assert all(private)
+    for value in private:
+        assert value not in sent
+    assert CASE0_ORDER_ID in sent
 
 
 def test_one_span_per_model_call_with_allowlisted_attributes(tmp_path: Path) -> None:
@@ -252,3 +301,36 @@ def test_default_driver_is_scripted_and_live_without_key_is_not_run(tmp_path: Pa
         driver_from_env(live, data_dir=tmp_path)
     with pytest.raises(RuntimeError, match="NOT RUN"):
         driver_from_env({"EXCHANGE_REPLAY_DRIVER": "live"}, data_dir=tmp_path)
+
+
+def test_read_only_app_starts_with_live_env_and_no_key(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """EXR-4 part 1: rollback mode (EXCHANGE_REPLAY_READ_ONLY) must not need a live model or key."""
+    from exchange_replay.api import create_app
+
+    monkeypatch.setenv("EXCHANGE_REPLAY_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv("EXCHANGE_REPLAY_DRIVER", "live")
+    monkeypatch.setenv("EXCHANGE_REPLAY_MODEL_PROVIDER", "anthropic")
+    monkeypatch.setenv("EXCHANGE_REPLAY_MODEL_NAME", "m")
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    seed_case0(ExchangeStore(tmp_path / "ro.db"))
+    app = create_app(db_path=tmp_path / "ro.db", checkpoint_db_path=tmp_path / "ck.db", seed_demo=False, read_only=True)
+    assert app.state.runner.driver.name == "scripted-no-key"
+    with pytest.raises(RuntimeError, match="NOT RUN"):
+        create_app(db_path=tmp_path / "rw.db", checkpoint_db_path=tmp_path / "ck2.db", read_only=False)
+
+
+def test_live_smoke_without_a_key_exits_not_run_and_leaves_no_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """EXR-4 part 1: an unrun live smoke says NOT RUN, exits non-zero and creates nothing."""
+    import tempfile
+
+    from evals import live_smoke
+
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    monkeypatch.setenv("EXCHANGE_REPLAY_MODEL_PROVIDER", "anthropic")
+    monkeypatch.setenv("EXCHANGE_REPLAY_MODEL_NAME", "m")
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    assert live_smoke.main() == 2
+    assert "NOT RUN" in capsys.readouterr().out
+    assert list(tmp_path.iterdir()) == []

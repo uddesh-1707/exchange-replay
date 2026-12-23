@@ -156,6 +156,13 @@ TOOL_ARGUMENTS = {
 }
 
 
+def is_valid_read_request(name: Any, args: Any, context: dict[str, Any]) -> bool:
+    """Whether a driver's tool request names a read tool with exactly its string arguments for this customer."""
+    return (isinstance(name, str) and name in TOOL_ARGUMENTS and isinstance(args, dict)
+            and set(args) == TOOL_ARGUMENTS[name] and all(isinstance(v, str) for v in args.values())
+            and ("customer_id" not in args or args["customer_id"] == context["customer_id"]))
+
+
 def run_read_loop(
     *, mcp: ReadOnlyMCPClient, driver: ModelDriver, context: dict[str, Any],
     steps: int, max_steps: int, tracer: TraceManager | None = None,
@@ -172,9 +179,7 @@ def run_read_loop(
             return {"step_count": steps, "selected_pairs": [], "handoff_reason": label}
         if kind == "tool":
             name, args = action.get("name"), action.get("arguments")
-            if (not isinstance(name, str) or name not in TOOL_ARGUMENTS or not isinstance(args, dict) or set(args) != TOOL_ARGUMENTS[name]
-                    or any(not isinstance(value, str) for value in args.values())
-                    or ("customer_id" in args and args["customer_id"] != context["customer_id"])):
+            if not is_valid_read_request(name, args, context):
                 return {"step_count": steps, "selected_pairs": [], "handoff_reason": "Invalid read tool request"}
             try:
                 result, steps = budgeted_mcp_call(mcp=mcp, case_id=context["case_id"], tool_name=name,

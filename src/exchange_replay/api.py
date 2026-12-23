@@ -104,7 +104,7 @@ def create_app(
         store=store,
         checkpoint_db_path=str(resolved_ckpt),
         tracer=tracer,
-        driver=driver or driver_from_env(data_dir=data_dir),
+        driver=driver or (None if resolved_read_only else driver_from_env(data_dir=data_dir)),
     )
     faults = DemoFaultAdapter(store)
 

@@ -38,6 +38,12 @@ _CARD_RE = re.compile(r"\b(\d{4})[- ]?(\d{4})[- ]?(\d{4})[- ]?(\d{4})\b")
 _EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
 
 
+def scrub_text(value: str) -> str:
+    """Mask card numbers (keeping the last four digits) and email addresses."""
+    value = _CARD_RE.sub(lambda m: f"•••• {m.group(4)}", value)
+    return _EMAIL_RE.sub("[REDACTED_EMAIL]", value)
+
+
 def sanitize_attributes(raw_attrs: dict[str, Any] | None) -> dict[str, Any]:
     """Keep only allowlisted attributes and scrub any card/email patterns."""
     cleaned: dict[str, Any] = {}
@@ -45,8 +51,7 @@ def sanitize_attributes(raw_attrs: dict[str, Any] | None) -> dict[str, Any]:
         if k not in _ALLOWED_ATTRS:
             continue
         if isinstance(v, str):
-            v = _CARD_RE.sub(lambda m: f"•••• {m.group(4)}", v)
-            v = _EMAIL_RE.sub("[REDACTED_EMAIL]", v)
+            v = scrub_text(v)
         cleaned[k] = v
     return cleaned
 
