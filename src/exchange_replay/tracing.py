@@ -16,6 +16,7 @@ from opentelemetry.trace import SpanContext, Status
 from opentelemetry.sdk.trace.export import BatchSpanProcessor, SimpleSpanProcessor, SpanExporter, SpanExportResult
 
 OTLP_ENDPOINT_ENV = "EXCHANGE_REPLAY_OTLP_ENDPOINT"
+OTLP_HEADERS_ENV = "EXCHANGE_REPLAY_OTLP_HEADERS"
 PHOENIX_PROJECT = "exchange-replay"
 
 _ALLOWED_ATTRS = {
@@ -40,6 +41,7 @@ _ALLOWED_ATTRS = {
     "model.latency_ms",
     "model.input_tokens",
     "model.output_tokens",
+    "trace.error",
 }
 _CARD_RE = re.compile(r"\b(\d{4})[- ]?(\d{4})[- ]?(\d{4})[- ]?(\d{4})\b")
 _EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
@@ -153,11 +155,31 @@ class RedactingForwardExporter(SpanExporter):
         return self.inner.force_flush(timeout_millis)
 
 
-def otlp_exporter_for(endpoint: str) -> SpanExporter:
-    """OTLP/HTTP exporter for a collector such as Phoenix (``http://127.0.0.1:6006/v1/traces``)."""
+def _collector_headers(raw: str) -> dict[str, str]:
+    """Parse ``name=value,name2=value2``; values may hold credentials, so errors never quote them."""
+    headers: dict[str, str] = {}
+    for part in filter(None, (p.strip() for p in raw.split(","))):
+        name, sep, value = part.partition("=")
+        if not sep or not name.strip():
+            raise RuntimeError(f"{OTLP_HEADERS_ENV} must look like name=value,name2=value2")
+        headers[name.strip()] = value.strip()
+    return headers
+
+
+def otlp_exporter_for(endpoint: str, headers: dict[str, str] | None = None) -> SpanExporter:
+    """OTLP/HTTP exporter for a collector such as Phoenix (``http://127.0.0.1:6006/v1/traces``).
+
+    Collector credentials belong in ``headers`` (from EXCHANGE_REPLAY_OTLP_HEADERS), which only this
+    exporter receives; an endpoint that embeds them is refused, without echoing it, because the URL
+    ends up in SDK log lines.
+    """
     import requests
+    from urllib.parse import urlsplit
     from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
 
+    parts = urlsplit(endpoint)
+    if parts.username or parts.password or parts.query:
+        raise RuntimeError(f"{OTLP_ENDPOINT_ENV} must not embed credentials or a query; use {OTLP_HEADERS_ENV}")
     # The SDK reads OTEL_EXPORTER_OTLP_[TRACES_]HEADERS at construction and, depending on its version, merges
     # them into explicit headers. Those variables may hold credentials meant for another collector, so they
     # are hidden while the exporter is built. trust_env=False also stops requests attaching netrc credentials.
@@ -165,7 +187,7 @@ def otlp_exporter_for(endpoint: str) -> SpanExporter:
     session.trust_env = False
     hidden = {k: os.environ.pop(k) for k in list(os.environ) if k.upper().startswith("OTEL_EXPORTER_OTLP") and k.upper().endswith("HEADERS")}
     try:
-        return OTLPSpanExporter(endpoint=endpoint, timeout=3, session=session)
+        return OTLPSpanExporter(endpoint=endpoint, headers=headers or None, timeout=3, session=session)
     finally:
         os.environ.update(hidden)
 
@@ -176,7 +198,8 @@ class TraceManager:
 
     store: Any | None = None
     provider: TracerProvider | None = None
-    otlp_endpoint: str | None = None
+    otlp_endpoint: str | None = field(default=None, repr=False)
+    otlp_headers: dict[str, str] | None = field(default=None, repr=False)
     exporter: PersistentRedactedExporter = field(init=False)
 
     def __post_init__(self) -> None:
@@ -188,11 +211,12 @@ class TraceManager:
         self.provider.add_span_processor(SimpleSpanProcessor(self.exporter))
         endpoint = self.otlp_endpoint if self.otlp_endpoint is not None else os.environ.get(OTLP_ENDPOINT_ENV, "")
         # Read-only rollback must not write anywhere new, so it forwards nothing; existing traces stay readable.
+        headers = self.otlp_headers if self.otlp_headers is not None else _collector_headers(os.environ.get(OTLP_HEADERS_ENV, ""))
         self.exports_otlp = bool(endpoint) and not getattr(self.store, "read_only", False)
         if self.exports_otlp:
             # Batched so a slow or stopped collector never delays a case.
             self.provider.add_span_processor(
-                BatchSpanProcessor(RedactingForwardExporter(otlp_exporter_for(endpoint)), schedule_delay_millis=500))
+                BatchSpanProcessor(RedactingForwardExporter(otlp_exporter_for(endpoint, headers)), schedule_delay_millis=500))
         self.tracer = self.provider.get_tracer("exchange_replay")
 
     def flush(self) -> None:

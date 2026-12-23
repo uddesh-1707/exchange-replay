@@ -180,7 +180,7 @@ def test_close_shuts_down_the_exporter_only_for_a_provider_the_manager_created(t
         def shutdown(self):
             Recording.shutdowns += 1
 
-    monkeypatch.setattr(tracing, "otlp_exporter_for", lambda endpoint: Recording())
+    monkeypatch.setattr(tracing, "otlp_exporter_for", lambda endpoint, headers=None: Recording())
     store = ExchangeStore(tmp_path / "ex.db")
     TraceManager(store=store, otlp_endpoint="http://x/v1/traces").close()
     assert Recording.shutdowns == 1
@@ -189,3 +189,38 @@ def test_close_shuts_down_the_exporter_only_for_a_provider_the_manager_created(t
     assert Recording.shutdowns == 1  # the injected provider belongs to its creator
     injected.shutdown()
     assert Recording.shutdowns == 2
+
+
+def test_collector_credentials_reach_only_the_exporter_request(tmp_path: Path, monkeypatch, caplog) -> None:
+    """Review of f2391c4: credentials for the collector go to its HTTP request and nowhere else."""
+    monkeypatch.setenv(tracing.OTLP_HEADERS_ENV, "authorization=Bearer collector-secret-7")
+    collector = _Collector()
+    store = ExchangeStore(tmp_path / "ex.db")
+    manager = TraceManager(store=store, otlp_endpoint=collector.endpoint)
+    try:
+        with caplog.at_level("DEBUG"):
+            _emit(manager)
+            manager.flush()
+            down = TraceManager(store=store, otlp_endpoint="http://127.0.0.1:9/v1/traces")
+            _emit(down)
+            down.flush()
+            down.close()
+        assert collector.headers[0]["authorization"] == "Bearer collector-secret-7"
+        assert "collector-secret-7" not in repr(manager) + repr(down)
+        assert "collector-secret-7" not in caplog.text
+        assert "collector-secret-7" not in " ".join(r.getMessage() for r in caplog.records)
+        assert "collector-secret-7" not in b"".join(collector.bodies).decode("latin-1")
+        on_disk = b"".join(p.read_bytes() for p in tmp_path.glob("ex.db*"))
+        assert b"collector-secret-7" not in on_disk
+    finally:
+        manager.close()
+        collector.close()
+
+
+def test_endpoint_with_embedded_credentials_is_refused_without_echoing_them(tmp_path: Path) -> None:
+    try:
+        TraceManager(store=ExchangeStore(tmp_path / "ex.db"), otlp_endpoint="http://user:url-secret-9@127.0.0.1:6006/v1/traces")
+    except RuntimeError as exc:
+        assert "url-secret-9" not in str(exc) and tracing.OTLP_HEADERS_ENV in str(exc)
+    else:
+        raise AssertionError("an endpoint embedding credentials must be refused")

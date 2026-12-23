@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -29,6 +30,9 @@ from exchange_replay.fixtures.case0 import (
 )
 from exchange_replay.tracing import TraceManager
 from exchange_replay.ui import render_queue_page
+
+
+_log = logging.getLogger("exchange_replay.api")
 
 
 @dataclass(frozen=True)
@@ -232,16 +236,24 @@ def create_app(
             raise _handle_domain_error(exc)
 
     def _mark_failure(span: Any, exc: Exception, case_id: str) -> None:
-        """Failure code and duration only; ids from the request are attached only for a case the store knows."""
-        if isinstance(exc, DomainGuardError):
-            span.set_attribute("guard.outcome", exc.code)
-        else:
-            span.set_status(Status(StatusCode.ERROR))  # no description: exception text can echo request data
+        """Failure code and duration only; ids from the request are attached only for a case the store knows.
+
+        Runs inside the caller's ``except`` block, so it must never raise: a second store error here would
+        replace the approval or commit error the caller is about to re-raise. The tracing failure is kept
+        on the span and in the log as its exception class name only.
+        """
         try:
+            if isinstance(exc, DomainGuardError):
+                span.set_attribute("guard.outcome", exc.code)
+            else:
+                span.set_status(Status(StatusCode.ERROR))  # no description: exception text can echo request data
             store.get_case_bundle(case_id)
+            span.set_attribute("case_id", case_id)
         except DomainGuardError:
             return
-        span.set_attribute("case_id", case_id)
+        except Exception as tracing_exc:  # noqa: BLE001 - see docstring
+            span.set_attribute("trace.error", type(tracing_exc).__name__)
+            _log.warning("failure tracing skipped: %s", type(tracing_exc).__name__)  # class only: text can echo request data
 
     def _record_traced_decision(
         *,

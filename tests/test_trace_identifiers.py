@@ -75,3 +75,36 @@ def test_unexpected_store_error_marks_the_span_without_its_text(tmp_path: Path, 
     rows = _span_rows(tmp_path)
     assert len(rows) == 3 and all(r[1] == "ERROR" for r in rows)
     assert not [r for r in rows if "secret-store-text" in r[2]]
+
+
+def test_original_error_surfaces_when_failure_tracing_itself_fails(tmp_path: Path, monkeypatch, caplog) -> None:
+    """Review of f2391c4: a second store error while tracing a failure never replaces the original error."""
+    app = create_app(db_path=tmp_path / "ex.db", checkpoint_db_path=tmp_path / "ckpt.db")
+    client = TestClient(app, follow_redirects=False, raise_server_exceptions=False)
+
+    def broken_lookup(case_id):
+        raise sqlite3.OperationalError("tracing-lookup-failure")
+
+    monkeypatch.setattr(app.state.store, "get_case_bundle", broken_lookup)
+    body = {"proposal_id": "p", "proposal_version": 1, "terms_hash": "h", "idempotency_key": "k"}
+    caplog.set_level("WARNING")
+    resp = client.post(f"/api/cases/{CASE0_ID}/commit", json=body, headers={"X-Capability-Token": "cap_supervisor_local"})
+    assert resp.status_code == 404 and resp.json()["detail"]["code"] == "proposal_not_found"
+    resp = client.post(f"/api/cases/{CASE0_ID}/supervisor-approve", headers={"X-Capability-Token": "cap_supervisor_local"},
+                       json={**body, "actor_id": "sup_local"})
+    assert resp.status_code == 404 and resp.json()["detail"]["code"] == "proposal_not_found"
+    skipped = [r.getMessage() for r in caplog.records if "failure tracing skipped" in r.getMessage()]
+    assert skipped == ["failure tracing skipped: OperationalError"] * 2  # class name only, recorded apart from the error
+    assert "tracing-lookup-failure" not in caplog.text
+
+    def boom(**kwargs):
+        raise RuntimeError("original-store-failure")
+
+    monkeypatch.setattr(app.state.store, "commit_exchange", boom)
+    strict = TestClient(app, follow_redirects=False)
+    try:
+        strict.post(f"/api/cases/{CASE0_ID}/commit", json=body, headers={"X-Capability-Token": "cap_supervisor_local"})
+    except RuntimeError as exc:
+        assert str(exc) == "original-store-failure"
+    else:
+        raise AssertionError("the original RuntimeError must surface")
