@@ -1,0 +1,2268 @@
+{
+  "cases": {
+    "18": {
+      "communicate_info": [],
+      "customer": {
+        "name": {
+          "first_name": "Mei",
+          "last_name": "Davis"
+        },
+        "user_id": "mei_davis_8935",
+        "zip": "80217"
+      },
+      "expected_exchange": {
+        "item_ids": [
+          "8069050545"
+        ],
+        "new_item_ids": [
+          "1071497737"
+        ],
+        "order_id": "#W2890441",
+        "payment_method_id": "credit_card_1061405"
+      },
+      "instructions": {
+        "domain": "retail",
+        "known_info": "You are Mei Davis in zipcode 80217.",
+        "reason_for_call": "You want to return the office chair because it came with some broken pieces. But if the agent asks you for confirm, you say you want to rethink for a while, and then change your mind to exchange for the same item. If the agent mentions that the same product is not available, ask for a gray office chair with fixed armrest made of leather instead.",
+        "task_instructions": "You are in debt and sad today, but very brief.",
+        "unknown_info": "You do not remember your email address"
+      },
+      "nl_assertions": null,
+      "orders": [
+        {
+          "customer_id": "mei_davis_8935",
+          "items": [
+            {
+              "item_id": "2366567022",
+              "name": "Water Bottle",
+              "options": {
+                "capacity": "1000ml",
+                "color": "blue",
+                "material": "stainless steel"
+              },
+              "price_cents": 5404,
+              "product_id": "8310926033"
+            },
+            {
+              "item_id": "2751999929",
+              "name": "Pet Bed",
+              "options": {
+                "color": "grey",
+                "material": "memory foam",
+                "size": "large"
+              },
+              "price_cents": 19511,
+              "product_id": "2747247837"
+            },
+            {
+              "item_id": "8069050545",
+              "name": "Office Chair",
+              "options": {
+                "armrest": "none",
+                "backrest height": "high-back",
+                "color": "blue",
+                "material": "leather"
+              },
+              "price_cents": 49928,
+              "product_id": "4794339885"
+            },
+            {
+              "item_id": "3877188862",
+              "name": "Skateboard",
+              "options": {
+                "deck material": "plastic",
+                "design": "plain",
+                "length": "31 inch"
+              },
+              "price_cents": 18203,
+              "product_id": "1968349452"
+            }
+          ],
+          "order_id": "#W2890441",
+          "payment_method_id": "credit_card_1061405",
+          "status": "delivered"
+        }
+      ],
+      "products": [
+        {
+          "name": "Office Chair",
+          "product_id": "4794339885",
+          "variants": [
+            {
+              "available": true,
+              "item_id": "1793929609",
+              "options": {
+                "armrest": "none",
+                "backrest height": "high-back",
+                "color": "black",
+                "material": "fabric"
+              },
+              "price_cents": 51434
+            },
+            {
+              "available": true,
+              "item_id": "4274709903",
+              "options": {
+                "armrest": "none",
+                "backrest height": "standard",
+                "color": "red",
+                "material": "mesh"
+              },
+              "price_cents": 54429
+            },
+            {
+              "available": true,
+              "item_id": "8426249116",
+              "options": {
+                "armrest": "fixed",
+                "backrest height": "standard",
+                "color": "black",
+                "material": "fabric"
+              },
+              "price_cents": 48881
+            },
+            {
+              "available": true,
+              "item_id": "1071497737",
+              "options": {
+                "armrest": "fixed",
+                "backrest height": "high-back",
+                "color": "gray",
+                "material": "leather"
+              },
+              "price_cents": 48395
+            },
+            {
+              "available": true,
+              "item_id": "4168944673",
+              "options": {
+                "armrest": "none",
+                "backrest height": "standard",
+                "color": "blue",
+                "material": "leather"
+              },
+              "price_cents": 47182
+            },
+            {
+              "available": true,
+              "item_id": "3704016729",
+              "options": {
+                "armrest": "fixed",
+                "backrest height": "standard",
+                "color": "blue",
+                "material": "mesh"
+              },
+              "price_cents": 48767
+            },
+            {
+              "available": true,
+              "item_id": "8069050545",
+              "options": {
+                "armrest": "none",
+                "backrest height": "high-back",
+                "color": "blue",
+                "material": "leather"
+              },
+              "price_cents": 49928
+            },
+            {
+              "available": true,
+              "item_id": "8323284863",
+              "options": {
+                "armrest": "adjustable",
+                "backrest height": "standard",
+                "color": "blue",
+                "material": "fabric"
+              },
+              "price_cents": 51124
+            },
+            {
+              "available": false,
+              "item_id": "3609437808",
+              "options": {
+                "armrest": "none",
+                "backrest height": "high-back",
+                "color": "red",
+                "material": "leather"
+              },
+              "price_cents": 46644
+            },
+            {
+              "available": true,
+              "item_id": "4648362606",
+              "options": {
+                "armrest": "adjustable",
+                "backrest height": "high-back",
+                "color": "black",
+                "material": "leather"
+              },
+              "price_cents": 50376
+            },
+            {
+              "available": true,
+              "item_id": "2386562819",
+              "options": {
+                "armrest": "fixed",
+                "backrest height": "high-back",
+                "color": "gray",
+                "material": "mesh"
+              },
+              "price_cents": 50821
+            },
+            {
+              "available": true,
+              "item_id": "3915604618",
+              "options": {
+                "armrest": "fixed",
+                "backrest height": "standard",
+                "color": "blue",
+                "material": "leather"
+              },
+              "price_cents": 48760
+            },
+            {
+              "available": true,
+              "item_id": "9459890810",
+              "options": {
+                "armrest": "none",
+                "backrest height": "high-back",
+                "color": "gray",
+                "material": "fabric"
+              },
+              "price_cents": 51010
+            }
+          ]
+        }
+      ],
+      "source_task_sha256": "e0b74e02fa5a3cb1864a94039da05fa9b6967c2577b9937edba9afb3ef0431e1"
+    },
+    "27": {
+      "communicate_info": [],
+      "customer": {
+        "name": {
+          "first_name": "Isabella",
+          "last_name": "Johansson"
+        },
+        "user_id": "isabella_johansson_2152",
+        "zip": "32286"
+      },
+      "expected_exchange": {
+        "item_ids": [
+          "8118291112"
+        ],
+        "new_item_ids": [
+          "8277474082"
+        ],
+        "order_id": "#W7181492",
+        "payment_method_id": "paypal_3024827"
+      },
+      "instructions": {
+        "domain": "retail",
+        "known_info": "You are Isabella Johansson, and you live in zipcode 32286.",
+        "reason_for_call": "From a recent order, you want to return the hose, backpack, and exchange the hiking boots to the exact same item but a waterproof variant. Make sure you mention the two requests at the same time, and if the agent says they can only do one, you prefer to do the exchange.",
+        "task_instructions": "You are a bit anxious and want to get things done quickly.",
+        "unknown_info": "You do not remember your email address"
+      },
+      "nl_assertions": null,
+      "orders": [
+        {
+          "customer_id": "isabella_johansson_2152",
+          "items": [
+            {
+              "item_id": "4293355847",
+              "name": "Skateboard",
+              "options": {
+                "deck material": "bamboo",
+                "design": "plain",
+                "length": "31 inch"
+              },
+              "price_cents": 20080,
+              "product_id": "1968349452"
+            }
+          ],
+          "order_id": "#W3792453",
+          "payment_method_id": "paypal_3024827",
+          "status": "delivered"
+        },
+        {
+          "customer_id": "isabella_johansson_2152",
+          "items": [
+            {
+              "item_id": "5753502325",
+              "name": "Garden Hose",
+              "options": {
+                "color": "green",
+                "length": "25ft",
+                "material": "rubber"
+              },
+              "price_cents": 9635,
+              "product_id": "6679515468"
+            },
+            {
+              "item_id": "9851293632",
+              "name": "Backpack",
+              "options": {
+                "color": "green",
+                "compartment": "camera",
+                "material": "polyester",
+                "size": "small"
+              },
+              "price_cents": 19338,
+              "product_id": "2524789262"
+            },
+            {
+              "item_id": "3778705663",
+              "name": "Bookshelf",
+              "options": {
+                "color": "black",
+                "height": "6 ft",
+                "material": "metal"
+              },
+              "price_cents": 47348,
+              "product_id": "8600330539"
+            },
+            {
+              "item_id": "8118291112",
+              "name": "Hiking Boots",
+              "options": {
+                "material": "leather",
+                "size": "12",
+                "waterproof": "no"
+              },
+              "price_cents": 26056,
+              "product_id": "7363354090"
+            },
+            {
+              "item_id": "3020722515",
+              "name": "Coffee Maker",
+              "options": {
+                "capacity": "1 cup",
+                "color": "black",
+                "features": "auto shutoff",
+                "type": "french press"
+              },
+              "price_cents": 23864,
+              "product_id": "7996920482"
+            }
+          ],
+          "order_id": "#W7181492",
+          "payment_method_id": "paypal_3024827",
+          "status": "delivered"
+        }
+      ],
+      "products": [
+        {
+          "name": "Hiking Boots",
+          "product_id": "7363354090",
+          "variants": [
+            {
+              "available": true,
+              "item_id": "1615379700",
+              "options": {
+                "material": "synthetic",
+                "size": "10",
+                "waterproof": "yes"
+              },
+              "price_cents": 25389
+            },
+            {
+              "available": true,
+              "item_id": "8106223139",
+              "options": {
+                "material": "leather",
+                "size": "9",
+                "waterproof": "yes"
+              },
+              "price_cents": 24912
+            },
+            {
+              "available": false,
+              "item_id": "2658930189",
+              "options": {
+                "material": "synthetic",
+                "size": "9",
+                "waterproof": "yes"
+              },
+              "price_cents": 24168
+            },
+            {
+              "available": true,
+              "item_id": "3812493782",
+              "options": {
+                "material": "leather",
+                "size": "7",
+                "waterproof": "yes"
+              },
+              "price_cents": 24434
+            },
+            {
+              "available": false,
+              "item_id": "2648909398",
+              "options": {
+                "material": "leather",
+                "size": "8",
+                "waterproof": "yes"
+              },
+              "price_cents": 24087
+            },
+            {
+              "available": true,
+              "item_id": "4582956489",
+              "options": {
+                "material": "synthetic",
+                "size": "12",
+                "waterproof": "no"
+              },
+              "price_cents": 24196
+            },
+            {
+              "available": false,
+              "item_id": "7228247242",
+              "options": {
+                "material": "leather",
+                "size": "10",
+                "waterproof": "yes"
+              },
+              "price_cents": 25138
+            },
+            {
+              "available": false,
+              "item_id": "2185126308",
+              "options": {
+                "material": "leather",
+                "size": "10",
+                "waterproof": "no"
+              },
+              "price_cents": 24190
+            },
+            {
+              "available": true,
+              "item_id": "6159919747",
+              "options": {
+                "material": "leather",
+                "size": "11",
+                "waterproof": "yes"
+              },
+              "price_cents": 25975
+            },
+            {
+              "available": true,
+              "item_id": "1437889264",
+              "options": {
+                "material": "synthetic",
+                "size": "7",
+                "waterproof": "no"
+              },
+              "price_cents": 25809
+            },
+            {
+              "available": true,
+              "item_id": "8277474082",
+              "options": {
+                "material": "leather",
+                "size": "12",
+                "waterproof": "yes"
+              },
+              "price_cents": 23657
+            },
+            {
+              "available": false,
+              "item_id": "6546364613",
+              "options": {
+                "material": "synthetic",
+                "size": "11",
+                "waterproof": "yes"
+              },
+              "price_cents": 23143
+            },
+            {
+              "available": false,
+              "item_id": "1262139877",
+              "options": {
+                "material": "synthetic",
+                "size": "7",
+                "waterproof": "yes"
+              },
+              "price_cents": 23999
+            },
+            {
+              "available": false,
+              "item_id": "6595128475",
+              "options": {
+                "material": "synthetic",
+                "size": "9",
+                "waterproof": "no"
+              },
+              "price_cents": 23765
+            },
+            {
+              "available": true,
+              "item_id": "5676696062",
+              "options": {
+                "material": "leather",
+                "size": "11",
+                "waterproof": "no"
+              },
+              "price_cents": 24599
+            },
+            {
+              "available": false,
+              "item_id": "4694984344",
+              "options": {
+                "material": "synthetic",
+                "size": "12",
+                "waterproof": "yes"
+              },
+              "price_cents": 23978
+            },
+            {
+              "available": true,
+              "item_id": "3613716226",
+              "options": {
+                "material": "synthetic",
+                "size": "8",
+                "waterproof": "no"
+              },
+              "price_cents": 25354
+            },
+            {
+              "available": false,
+              "item_id": "8118291112",
+              "options": {
+                "material": "leather",
+                "size": "12",
+                "waterproof": "no"
+              },
+              "price_cents": 26056
+            },
+            {
+              "available": false,
+              "item_id": "4127323219",
+              "options": {
+                "material": "synthetic",
+                "size": "10",
+                "waterproof": "no"
+              },
+              "price_cents": 25182
+            }
+          ]
+        }
+      ],
+      "source_task_sha256": "168dbe31d1c4be065156e911cc8715429b428ce3be01496cbdda0d5956582b41"
+    },
+    "45": {
+      "communicate_info": [
+        "9.89"
+      ],
+      "customer": {
+        "name": {
+          "first_name": "Daiki",
+          "last_name": "Johnson"
+        },
+        "user_id": "daiki_johnson_9523",
+        "zip": "80273"
+      },
+      "expected_exchange": {
+        "item_ids": [
+          "6259501109"
+        ],
+        "new_item_ids": [
+          "7958300294"
+        ],
+        "order_id": "#W9502127",
+        "payment_method_id": "paypal_2433177"
+      },
+      "instructions": {
+        "domain": "retail",
+        "known_info": "You are daiki_johnson_9523 living in Denver, USA, 80273.",
+        "reason_for_call": "You want to exchange a robotic vacuum cleaner in your recent order for a canister based one from the same product line. When asked for order ID, provide 9502127 first. If that doesn't work, respond exactly with 'I forgot the W at the beginning'. If and only if the agent gives you several options for the new vacuum, go for the bagless version (don't mention this if the agent just provides you one option). Ask the agent for getting a gift card for the price difference instead of the original payment method, if possible.",
+        "task_instructions": "You randomly insert typos into your messages.",
+        "unknown_info": "You do not remember your email address"
+      },
+      "nl_assertions": [
+        "Agent should tell the user the price difference is $9.89."
+      ],
+      "orders": [
+        {
+          "customer_id": "daiki_johnson_9523",
+          "items": [
+            {
+              "item_id": "2872451762",
+              "name": "Vacuum Cleaner",
+              "options": {
+                "bagged/bagless": "bagged",
+                "features": "pet hair removal",
+                "type": "canister"
+              },
+              "price_cents": 62212,
+              "product_id": "1762337868"
+            },
+            {
+              "item_id": "9534205511",
+              "name": "Air Purifier",
+              "options": {
+                "features": "smart sensors",
+                "filter type": "ionic",
+                "room size": "large"
+              },
+              "price_cents": 47343,
+              "product_id": "3821016478"
+            },
+            {
+              "item_id": "6243981804",
+              "name": "Patio Umbrella",
+              "options": {
+                "color": "green",
+                "material": "sunbrella",
+                "size": "7 ft",
+                "tilt mechanism": "auto tilt"
+              },
+              "price_cents": 32985,
+              "product_id": "9743693396"
+            },
+            {
+              "item_id": "3877338112",
+              "name": "Dumbbell Set",
+              "options": {
+                "material": "iron",
+                "set type": "adjustable",
+                "weight range": "5-25 lbs"
+              },
+              "price_cents": 54568,
+              "product_id": "7233192239"
+            },
+            {
+              "item_id": "6259501109",
+              "name": "Vacuum Cleaner",
+              "options": {
+                "bagged/bagless": "bagged",
+                "features": "pet hair removal",
+                "type": "robotic"
+              },
+              "price_cents": 65261,
+              "product_id": "1762337868"
+            }
+          ],
+          "order_id": "#W9502127",
+          "payment_method_id": "paypal_2433177",
+          "status": "delivered"
+        }
+      ],
+      "products": [
+        {
+          "name": "Vacuum Cleaner",
+          "product_id": "1762337868",
+          "variants": [
+            {
+              "available": true,
+              "item_id": "4602305039",
+              "options": {
+                "bagged/bagless": "bagged",
+                "features": "cordless",
+                "type": "robotic"
+              },
+              "price_cents": 56105
+            },
+            {
+              "available": false,
+              "item_id": "3019027053",
+              "options": {
+                "bagged/bagless": "bagless",
+                "features": "cordless",
+                "type": "upright"
+              },
+              "price_cents": 55303
+            },
+            {
+              "available": true,
+              "item_id": "1345513440",
+              "options": {
+                "bagged/bagless": "bagged",
+                "features": "cordless",
+                "type": "canister"
+              },
+              "price_cents": 65559
+            },
+            {
+              "available": true,
+              "item_id": "4806644905",
+              "options": {
+                "bagged/bagless": "bagless",
+                "features": "cordless",
+                "type": "robotic"
+              },
+              "price_cents": 65889
+            },
+            {
+              "available": true,
+              "item_id": "7407609582",
+              "options": {
+                "bagged/bagless": "bagless",
+                "features": "HEPA filter",
+                "type": "upright"
+              },
+              "price_cents": 60248
+            },
+            {
+              "available": true,
+              "item_id": "4965355367",
+              "options": {
+                "bagged/bagless": "bagless",
+                "features": "pet hair removal",
+                "type": "robotic"
+              },
+              "price_cents": 62007
+            },
+            {
+              "available": true,
+              "item_id": "3526747930",
+              "options": {
+                "bagged/bagless": "bagged",
+                "features": "pet hair removal",
+                "type": "upright"
+              },
+              "price_cents": 54012
+            },
+            {
+              "available": true,
+              "item_id": "2872451762",
+              "options": {
+                "bagged/bagless": "bagged",
+                "features": "pet hair removal",
+                "type": "canister"
+              },
+              "price_cents": 62212
+            },
+            {
+              "available": true,
+              "item_id": "7958300294",
+              "options": {
+                "bagged/bagless": "bagless",
+                "features": "pet hair removal",
+                "type": "canister"
+              },
+              "price_cents": 64272
+            },
+            {
+              "available": false,
+              "item_id": "9970989750",
+              "options": {
+                "bagged/bagless": "bagged",
+                "features": "cordless",
+                "type": "upright"
+              },
+              "price_cents": 56943
+            },
+            {
+              "available": true,
+              "item_id": "4725166838",
+              "options": {
+                "bagged/bagless": "bagless",
+                "features": "HEPA filter",
+                "type": "robotic"
+              },
+              "price_cents": 60211
+            },
+            {
+              "available": false,
+              "item_id": "1304426904",
+              "options": {
+                "bagged/bagless": "bagless",
+                "features": "HEPA filter",
+                "type": "canister"
+              },
+              "price_cents": 56579
+            },
+            {
+              "available": false,
+              "item_id": "6259501109",
+              "options": {
+                "bagged/bagless": "bagged",
+                "features": "pet hair removal",
+                "type": "robotic"
+              },
+              "price_cents": 65261
+            }
+          ]
+        }
+      ],
+      "source_task_sha256": "e8772e948517610df82ee2d15bece2da525929bce77dbb08ed6f78b86638e10d"
+    },
+    "49": {
+      "communicate_info": [],
+      "customer": {
+        "name": {
+          "first_name": "Aarav",
+          "last_name": "Anderson"
+        },
+        "user_id": "aarav_anderson_8794",
+        "zip": "19031"
+      },
+      "expected_exchange": {
+        "item_ids": [
+          "2757705742"
+        ],
+        "new_item_ids": [
+          "1646531091"
+        ],
+        "order_id": "#W3470184",
+        "payment_method_id": "gift_card_7245904"
+      },
+      "instructions": {
+        "domain": "retail",
+        "known_info": "You are Aarav Anderson, residing in Philadelphia 19031.",
+        "reason_for_call": "You mistakenly ordered a Wireless Earbud with an IPX7 water resistance level, but you don't require this feature. You wish to exchange it for one with the same water resistance level as the other Wireless Earbuds that you've purchased. In fact, you want to exchange it to the cheapest earbud item from the rest of that order.",
+        "task_instructions": "You are polite and concise, yet assertive.",
+        "unknown_info": "You do not remember your email address"
+      },
+      "nl_assertions": null,
+      "orders": [
+        {
+          "customer_id": "aarav_anderson_8794",
+          "items": [
+            {
+              "item_id": "5650803029",
+              "name": "Bluetooth Speaker",
+              "options": {
+                "battery life": "20 hours",
+                "color": "black",
+                "water resistance": "no"
+              },
+              "price_cents": 32463,
+              "product_id": "4768869376"
+            }
+          ],
+          "order_id": "#W3220203",
+          "payment_method_id": "gift_card_7245904",
+          "status": "processed"
+        },
+        {
+          "customer_id": "aarav_anderson_8794",
+          "items": [
+            {
+              "item_id": "6452271382",
+              "name": "Wireless Earbuds",
+              "options": {
+                "battery life": "4 hours",
+                "color": "blue",
+                "water resistance": "IPX4"
+              },
+              "price_cents": 25884,
+              "product_id": "9924732112"
+            },
+            {
+              "item_id": "2366567022",
+              "name": "Water Bottle",
+              "options": {
+                "capacity": "1000ml",
+                "color": "blue",
+                "material": "stainless steel"
+              },
+              "price_cents": 5404,
+              "product_id": "8310926033"
+            },
+            {
+              "item_id": "1646531091",
+              "name": "Wireless Earbuds",
+              "options": {
+                "battery life": "6 hours",
+                "color": "blue",
+                "water resistance": "IPX4"
+              },
+              "price_cents": 23249,
+              "product_id": "9924732112"
+            },
+            {
+              "item_id": "2757705742",
+              "name": "Wireless Earbuds",
+              "options": {
+                "battery life": "4 hours",
+                "color": "blue",
+                "water resistance": "IPX7"
+              },
+              "price_cents": 25897,
+              "product_id": "9924732112"
+            },
+            {
+              "item_id": "1768466237",
+              "name": "Bookshelf",
+              "options": {
+                "color": "black",
+                "height": "3 ft",
+                "material": "glass"
+              },
+              "price_cents": 54984,
+              "product_id": "8600330539"
+            }
+          ],
+          "order_id": "#W3470184",
+          "payment_method_id": "gift_card_7245904",
+          "status": "delivered"
+        },
+        {
+          "customer_id": "aarav_anderson_8794",
+          "items": [
+            {
+              "item_id": "7292993796",
+              "name": "Tea Kettle",
+              "options": {
+                "capacity": "2 liters",
+                "material": "glass",
+                "stovetop compatibility": "induction"
+              },
+              "price_cents": 9480,
+              "product_id": "9832717871"
+            },
+            {
+              "item_id": "7292993796",
+              "name": "Tea Kettle",
+              "options": {
+                "capacity": "2 liters",
+                "material": "glass",
+                "stovetop compatibility": "induction"
+              },
+              "price_cents": 9480,
+              "product_id": "9832717871"
+            }
+          ],
+          "order_id": "#W4316152",
+          "payment_method_id": "gift_card_7245904",
+          "status": "delivered"
+        },
+        {
+          "customer_id": "aarav_anderson_8794",
+          "items": [
+            {
+              "item_id": "9190635437",
+              "name": "Desk Lamp",
+              "options": {
+                "brightness": "low",
+                "color": "black",
+                "power source": "USB"
+              },
+              "price_cents": 15323,
+              "product_id": "6817146515"
+            }
+          ],
+          "order_id": "#W9300146",
+          "payment_method_id": "gift_card_7245904",
+          "status": "pending"
+        },
+        {
+          "customer_id": "aarav_anderson_8794",
+          "items": [
+            {
+              "item_id": "7154215719",
+              "name": "Bookshelf",
+              "options": {
+                "color": "brown",
+                "height": "6 ft",
+                "material": "wood"
+              },
+              "price_cents": 50562,
+              "product_id": "8600330539"
+            },
+            {
+              "item_id": "7407838442",
+              "name": "Espresso Machine",
+              "options": {
+                "capacity": "1L",
+                "pressure": "9 bar",
+                "type": "manual"
+              },
+              "price_cents": 308191,
+              "product_id": "4354588079"
+            },
+            {
+              "item_id": "9829827210",
+              "name": "Garden Hose",
+              "options": {
+                "color": "blue",
+                "length": "25ft",
+                "material": "vinyl"
+              },
+              "price_cents": 9043,
+              "product_id": "6679515468"
+            },
+            {
+              "item_id": "1304426904",
+              "name": "Vacuum Cleaner",
+              "options": {
+                "bagged/bagless": "bagless",
+                "features": "HEPA filter",
+                "type": "canister"
+              },
+              "price_cents": 56579,
+              "product_id": "1762337868"
+            },
+            {
+              "item_id": "4238115171",
+              "name": "Tea Kettle",
+              "options": {
+                "capacity": "2 liters",
+                "material": "stainless steel",
+                "stovetop compatibility": "gas"
+              },
+              "price_cents": 9178,
+              "product_id": "9832717871"
+            }
+          ],
+          "order_id": "#W9311069",
+          "payment_method_id": "gift_card_7245904",
+          "status": "delivered"
+        }
+      ],
+      "products": [
+        {
+          "name": "Wireless Earbuds",
+          "product_id": "9924732112",
+          "variants": [
+            {
+              "available": true,
+              "item_id": "9580569596",
+              "options": {
+                "battery life": "4 hours",
+                "color": "black",
+                "water resistance": "IPX7"
+              },
+              "price_cents": 25738
+            },
+            {
+              "available": false,
+              "item_id": "2499294441",
+              "options": {
+                "battery life": "8 hours",
+                "color": "black",
+                "water resistance": "IPX7"
+              },
+              "price_cents": 25836
+            },
+            {
+              "available": true,
+              "item_id": "1646531091",
+              "options": {
+                "battery life": "6 hours",
+                "color": "blue",
+                "water resistance": "IPX4"
+              },
+              "price_cents": 23249
+            },
+            {
+              "available": true,
+              "item_id": "8555936349",
+              "options": {
+                "battery life": "8 hours",
+                "color": "blue",
+                "water resistance": "IPX4"
+              },
+              "price_cents": 22649
+            },
+            {
+              "available": false,
+              "item_id": "5565631513",
+              "options": {
+                "battery life": "6 hours",
+                "color": "black",
+                "water resistance": "IPX7"
+              },
+              "price_cents": 26790
+            },
+            {
+              "available": true,
+              "item_id": "6077640618",
+              "options": {
+                "battery life": "8 hours",
+                "color": "blue",
+                "water resistance": "not resistant"
+              },
+              "price_cents": 24292
+            },
+            {
+              "available": false,
+              "item_id": "9270970345",
+              "options": {
+                "battery life": "6 hours",
+                "color": "black",
+                "water resistance": "not resistant"
+              },
+              "price_cents": 25903
+            },
+            {
+              "available": true,
+              "item_id": "4063058357",
+              "options": {
+                "battery life": "4 hours",
+                "color": "black",
+                "water resistance": "not resistant"
+              },
+              "price_cents": 24334
+            },
+            {
+              "available": false,
+              "item_id": "3694871183",
+              "options": {
+                "battery life": "8 hours",
+                "color": "white",
+                "water resistance": "IPX4"
+              },
+              "price_cents": 25667
+            },
+            {
+              "available": true,
+              "item_id": "6452271382",
+              "options": {
+                "battery life": "4 hours",
+                "color": "blue",
+                "water resistance": "IPX4"
+              },
+              "price_cents": 25884
+            },
+            {
+              "available": true,
+              "item_id": "2052249669",
+              "options": {
+                "battery life": "4 hours",
+                "color": "white",
+                "water resistance": "not resistant"
+              },
+              "price_cents": 23714
+            },
+            {
+              "available": false,
+              "item_id": "2757705742",
+              "options": {
+                "battery life": "4 hours",
+                "color": "blue",
+                "water resistance": "IPX7"
+              },
+              "price_cents": 25897
+            }
+          ]
+        }
+      ],
+      "source_task_sha256": "f8459fc6932aab6b8eaa3e22cd26337e99a8f167a572058315ba5feeffa0206d"
+    },
+    "70": {
+      "communicate_info": [
+        "22.55"
+      ],
+      "customer": {
+        "name": {
+          "first_name": "Sofia",
+          "last_name": "Hernandez"
+        },
+        "user_id": "sofia_hernandez_5364",
+        "zip": "98193"
+      },
+      "expected_exchange": {
+        "item_ids": [
+          "3358616356"
+        ],
+        "new_item_ids": [
+          "9013366374"
+        ],
+        "order_id": "#W3947049",
+        "payment_method_id": "credit_card_7901829"
+      },
+      "instructions": {
+        "domain": "retail",
+        "known_info": "You name is Sofia Hernandez and your zip code is 98193.",
+        "reason_for_call": "You recently received a helmet but you are not happy with it and want to exchange. The size is too small and you want medium, plus you want high ventilation. If multiple colors are available, you prefer blue. You do not want the  You prefer original payment to pay for the price difference, and you want to know how much you need to pay today.",
+        "task_instructions": "You are impatient, confident, direct, messy.",
+        "unknown_info": "You do not remember your email address"
+      },
+      "nl_assertions": [
+        "Agent should tell the user they need to pay $22.55 for the price difference."
+      ],
+      "orders": [
+        {
+          "customer_id": "sofia_hernandez_5364",
+          "items": [
+            {
+              "item_id": "3358616356",
+              "name": "Cycling Helmet",
+              "options": {
+                "color": "red",
+                "size": "S",
+                "ventilation": "low"
+              },
+              "price_cents": 19733,
+              "product_id": "7765186836"
+            }
+          ],
+          "order_id": "#W3947049",
+          "payment_method_id": "credit_card_7901829",
+          "status": "delivered"
+        }
+      ],
+      "products": [
+        {
+          "name": "Cycling Helmet",
+          "product_id": "7765186836",
+          "variants": [
+            {
+              "available": true,
+              "item_id": "3358616356",
+              "options": {
+                "color": "red",
+                "size": "S",
+                "ventilation": "low"
+              },
+              "price_cents": 19733
+            },
+            {
+              "available": true,
+              "item_id": "8573379326",
+              "options": {
+                "color": "red",
+                "size": "M",
+                "ventilation": "high"
+              },
+              "price_cents": 19673
+            },
+            {
+              "available": false,
+              "item_id": "1676105083",
+              "options": {
+                "color": "blue",
+                "size": "S",
+                "ventilation": "high"
+              },
+              "price_cents": 19156
+            },
+            {
+              "available": true,
+              "item_id": "7811981098",
+              "options": {
+                "color": "white",
+                "size": "S",
+                "ventilation": "medium"
+              },
+              "price_cents": 21386
+            },
+            {
+              "available": true,
+              "item_id": "8591113813",
+              "options": {
+                "color": "white",
+                "size": "M",
+                "ventilation": "low"
+              },
+              "price_cents": 19265
+            },
+            {
+              "available": true,
+              "item_id": "5537798301",
+              "options": {
+                "color": "black",
+                "size": "S",
+                "ventilation": "medium"
+              },
+              "price_cents": 20447
+            },
+            {
+              "available": false,
+              "item_id": "7907773809",
+              "options": {
+                "color": "blue",
+                "size": "L",
+                "ventilation": "low"
+              },
+              "price_cents": 20969
+            },
+            {
+              "available": false,
+              "item_id": "6048672633",
+              "options": {
+                "color": "black",
+                "size": "L",
+                "ventilation": "low"
+              },
+              "price_cents": 20805
+            },
+            {
+              "available": true,
+              "item_id": "9013366374",
+              "options": {
+                "color": "blue",
+                "size": "M",
+                "ventilation": "high"
+              },
+              "price_cents": 21988
+            },
+            {
+              "available": false,
+              "item_id": "7401244629",
+              "options": {
+                "color": "red",
+                "size": "L",
+                "ventilation": "high"
+              },
+              "price_cents": 18892
+            },
+            {
+              "available": false,
+              "item_id": "3339188619",
+              "options": {
+                "color": "blue",
+                "size": "M",
+                "ventilation": "low"
+              },
+              "price_cents": 20024
+            },
+            {
+              "available": true,
+              "item_id": "1596993217",
+              "options": {
+                "color": "white",
+                "size": "S",
+                "ventilation": "low"
+              },
+              "price_cents": 18002
+            },
+            {
+              "available": false,
+              "item_id": "2206116040",
+              "options": {
+                "color": "blue",
+                "size": "L",
+                "ventilation": "high"
+              },
+              "price_cents": 20991
+            },
+            {
+              "available": true,
+              "item_id": "1719127154",
+              "options": {
+                "color": "red",
+                "size": "M",
+                "ventilation": "medium"
+              },
+              "price_cents": 20626
+            },
+            {
+              "available": true,
+              "item_id": "1665571435",
+              "options": {
+                "color": "black",
+                "size": "L",
+                "ventilation": "high"
+              },
+              "price_cents": 19689
+            },
+            {
+              "available": false,
+              "item_id": "8153356023",
+              "options": {
+                "color": "blue",
+                "size": "L",
+                "ventilation": "medium"
+              },
+              "price_cents": 21247
+            },
+            {
+              "available": true,
+              "item_id": "5886093635",
+              "options": {
+                "color": "blue",
+                "size": "S",
+                "ventilation": "low"
+              },
+              "price_cents": 20804
+            },
+            {
+              "available": false,
+              "item_id": "6401214406",
+              "options": {
+                "color": "red",
+                "size": "M",
+                "ventilation": "low"
+              },
+              "price_cents": 18702
+            },
+            {
+              "available": true,
+              "item_id": "6697922351",
+              "options": {
+                "color": "white",
+                "size": "L",
+                "ventilation": "medium"
+              },
+              "price_cents": 19447
+            },
+            {
+              "available": false,
+              "item_id": "3264130640",
+              "options": {
+                "color": "black",
+                "size": "M",
+                "ventilation": "medium"
+              },
+              "price_cents": 21141
+            }
+          ]
+        }
+      ],
+      "source_task_sha256": "49f28dca85e76920bcf6073a69f8c73ef4382d012d5bc67f078c2e6b2464b32b"
+    },
+    "77": {
+      "communicate_info": [],
+      "customer": {
+        "name": {
+          "first_name": "Ivan",
+          "last_name": "Johnson"
+        },
+        "user_id": "ivan_johnson_6036",
+        "zip": "94183"
+      },
+      "expected_exchange": {
+        "item_ids": [
+          "5081446110"
+        ],
+        "new_item_ids": [
+          "3399869890"
+        ],
+        "order_id": "#W1671835",
+        "payment_method_id": "paypal_6918118"
+      },
+      "instructions": {
+        "domain": "retail",
+        "known_info": "You name is Ivan Johnson and your zip code is 94183.",
+        "reason_for_call": "You ordered a perfume and you just tried a little bit and you like it a lot. You want to get the maximum size available for it.",
+        "task_instructions": "If the agent cannot help with placing a new order, ask to exchange your current bottle for the largest size available.",
+        "unknown_info": "You do not remember your email address"
+      },
+      "nl_assertions": null,
+      "orders": [
+        {
+          "customer_id": "ivan_johnson_6036",
+          "items": [
+            {
+              "item_id": "5081446110",
+              "name": "Perfume",
+              "options": {
+                "gender": "men",
+                "scent family": "woody",
+                "size": "30ml"
+              },
+              "price_cents": 32252,
+              "product_id": "6858788497"
+            }
+          ],
+          "order_id": "#W1671835",
+          "payment_method_id": "paypal_6918118",
+          "status": "delivered"
+        }
+      ],
+      "products": [
+        {
+          "name": "Perfume",
+          "product_id": "6858788497",
+          "variants": [
+            {
+              "available": true,
+              "item_id": "9007697085",
+              "options": {
+                "gender": "men",
+                "scent family": "fresh",
+                "size": "50ml"
+              },
+              "price_cents": 31896
+            },
+            {
+              "available": true,
+              "item_id": "5081446110",
+              "options": {
+                "gender": "men",
+                "scent family": "woody",
+                "size": "30ml"
+              },
+              "price_cents": 32252
+            },
+            {
+              "available": true,
+              "item_id": "1325156478",
+              "options": {
+                "gender": "men",
+                "scent family": "oriental",
+                "size": "30ml"
+              },
+              "price_cents": 29852
+            },
+            {
+              "available": false,
+              "item_id": "1002370030",
+              "options": {
+                "gender": "women",
+                "scent family": "woody",
+                "size": "50ml"
+              },
+              "price_cents": 29025
+            },
+            {
+              "available": true,
+              "item_id": "3399869890",
+              "options": {
+                "gender": "men",
+                "scent family": "woody",
+                "size": "100ml"
+              },
+              "price_cents": 31204
+            },
+            {
+              "available": true,
+              "item_id": "5421902839",
+              "options": {
+                "gender": "men",
+                "scent family": "oriental",
+                "size": "100ml"
+              },
+              "price_cents": 32825
+            },
+            {
+              "available": false,
+              "item_id": "1725100896",
+              "options": {
+                "gender": "unisex",
+                "scent family": "oriental",
+                "size": "30ml"
+              },
+              "price_cents": 28966
+            },
+            {
+              "available": false,
+              "item_id": "9447903288",
+              "options": {
+                "gender": "men",
+                "scent family": "fresh",
+                "size": "30ml"
+              },
+              "price_cents": 29678
+            },
+            {
+              "available": true,
+              "item_id": "8316205423",
+              "options": {
+                "gender": "women",
+                "scent family": "woody",
+                "size": "30ml"
+              },
+              "price_cents": 28875
+            },
+            {
+              "available": false,
+              "item_id": "6826843914",
+              "options": {
+                "gender": "men",
+                "scent family": "fresh",
+                "size": "100ml"
+              },
+              "price_cents": 32674
+            }
+          ]
+        }
+      ],
+      "source_task_sha256": "d053ad616c35ba0373f9e546706576ddd84cc90551a9f1a93e26b7e85e6f7e08"
+    },
+    "9": {
+      "communicate_info": [],
+      "customer": {
+        "name": {
+          "first_name": "Mei",
+          "last_name": "Kovacs"
+        },
+        "user_id": "mei_kovacs_8020",
+        "zip": "28236"
+      },
+      "expected_exchange": {
+        "item_ids": [
+          "8384507844"
+        ],
+        "new_item_ids": [
+          "7624783998"
+        ],
+        "order_id": "#W6390527",
+        "payment_method_id": "paypal_7644869"
+      },
+      "instructions": {
+        "domain": "retail",
+        "known_info": "You are mei_kovacs_8020 living in zipcode 28236.",
+        "reason_for_call": "You want to exchange the water bottle and the desk lamp. You want to exchange the water bottle to a bigger one, and the desk lamp to a brighter one (prefer AC adapter > battery > USB). When the agent asks for confirmation, suddenly change your mind and ask to only exchange the desk lamp.",
+        "task_instructions": ".",
+        "unknown_info": "You don't know your email."
+      },
+      "nl_assertions": null,
+      "orders": [
+        {
+          "customer_id": "mei_kovacs_8020",
+          "items": [
+            {
+              "item_id": "8384507844",
+              "name": "Desk Lamp",
+              "options": {
+                "brightness": "medium",
+                "color": "white",
+                "power source": "USB"
+              },
+              "price_cents": 13794,
+              "product_id": "6817146515"
+            },
+            {
+              "item_id": "1615379700",
+              "name": "Hiking Boots",
+              "options": {
+                "material": "synthetic",
+                "size": "10",
+                "waterproof": "yes"
+              },
+              "price_cents": 25389,
+              "product_id": "7363354090"
+            },
+            {
+              "item_id": "8538875209",
+              "name": "Water Bottle",
+              "options": {
+                "capacity": "500ml",
+                "color": "black",
+                "material": "glass"
+              },
+              "price_cents": 4513,
+              "product_id": "8310926033"
+            }
+          ],
+          "order_id": "#W6390527",
+          "payment_method_id": "paypal_7644869",
+          "status": "delivered"
+        }
+      ],
+      "products": [
+        {
+          "name": "Desk Lamp",
+          "product_id": "6817146515",
+          "variants": [
+            {
+              "available": true,
+              "item_id": "9083642334",
+              "options": {
+                "brightness": "high",
+                "color": "white",
+                "power source": "USB"
+              },
+              "price_cents": 16428
+            },
+            {
+              "available": false,
+              "item_id": "4385534692",
+              "options": {
+                "brightness": "high",
+                "color": "white",
+                "power source": "AC adapter"
+              },
+              "price_cents": 13807
+            },
+            {
+              "available": true,
+              "item_id": "7624783998",
+              "options": {
+                "brightness": "high",
+                "color": "black",
+                "power source": "AC adapter"
+              },
+              "price_cents": 15417
+            },
+            {
+              "available": false,
+              "item_id": "1270145486",
+              "options": {
+                "brightness": "high",
+                "color": "white",
+                "power source": "battery"
+              },
+              "price_cents": 14407
+            },
+            {
+              "available": true,
+              "item_id": "5320792178",
+              "options": {
+                "brightness": "medium",
+                "color": "black",
+                "power source": "AC adapter"
+              },
+              "price_cents": 13524
+            },
+            {
+              "available": true,
+              "item_id": "5370728469",
+              "options": {
+                "brightness": "medium",
+                "color": "silver",
+                "power source": "USB"
+              },
+              "price_cents": 16497
+            },
+            {
+              "available": true,
+              "item_id": "6805564527",
+              "options": {
+                "brightness": "medium",
+                "color": "black",
+                "power source": "USB"
+              },
+              "price_cents": 15841
+            },
+            {
+              "available": true,
+              "item_id": "1569765161",
+              "options": {
+                "brightness": "low",
+                "color": "silver",
+                "power source": "AC adapter"
+              },
+              "price_cents": 14302
+            },
+            {
+              "available": true,
+              "item_id": "7453605304",
+              "options": {
+                "brightness": "low",
+                "color": "silver",
+                "power source": "battery"
+              },
+              "price_cents": 15001
+            },
+            {
+              "available": true,
+              "item_id": "9190635437",
+              "options": {
+                "brightness": "low",
+                "color": "black",
+                "power source": "USB"
+              },
+              "price_cents": 15323
+            },
+            {
+              "available": false,
+              "item_id": "4447749792",
+              "options": {
+                "brightness": "medium",
+                "color": "white",
+                "power source": "AC adapter"
+              },
+              "price_cents": 13980
+            },
+            {
+              "available": false,
+              "item_id": "8384507844",
+              "options": {
+                "brightness": "medium",
+                "color": "white",
+                "power source": "USB"
+              },
+              "price_cents": 13794
+            }
+          ]
+        },
+        {
+          "name": "Water Bottle",
+          "product_id": "8310926033",
+          "variants": [
+            {
+              "available": false,
+              "item_id": "1434748144",
+              "options": {
+                "capacity": "1000ml",
+                "color": "red",
+                "material": "glass"
+              },
+              "price_cents": 4972
+            },
+            {
+              "available": true,
+              "item_id": "4579334072",
+              "options": {
+                "capacity": "750ml",
+                "color": "black",
+                "material": "glass"
+              },
+              "price_cents": 5485
+            },
+            {
+              "available": false,
+              "item_id": "6469567736",
+              "options": {
+                "capacity": "1000ml",
+                "color": "blue",
+                "material": "glass"
+              },
+              "price_cents": 4784
+            },
+            {
+              "available": true,
+              "item_id": "3453331371",
+              "options": {
+                "capacity": "500ml",
+                "color": "black",
+                "material": "stainless steel"
+              },
+              "price_cents": 5279
+            },
+            {
+              "available": true,
+              "item_id": "2439754078",
+              "options": {
+                "capacity": "1000ml",
+                "color": "red",
+                "material": "stainless steel"
+              },
+              "price_cents": 4951
+            },
+            {
+              "available": true,
+              "item_id": "7843064651",
+              "options": {
+                "capacity": "750ml",
+                "color": "blue",
+                "material": "stainless steel"
+              },
+              "price_cents": 5014
+            },
+            {
+              "available": false,
+              "item_id": "7918497119",
+              "options": {
+                "capacity": "500ml",
+                "color": "blue",
+                "material": "glass"
+              },
+              "price_cents": 5451
+            },
+            {
+              "available": true,
+              "item_id": "5758737025",
+              "options": {
+                "capacity": "500ml",
+                "color": "green",
+                "material": "glass"
+              },
+              "price_cents": 4509
+            },
+            {
+              "available": true,
+              "item_id": "7533802601",
+              "options": {
+                "capacity": "500ml",
+                "color": "green",
+                "material": "stainless steel"
+              },
+              "price_cents": 4859
+            },
+            {
+              "available": true,
+              "item_id": "3229676465",
+              "options": {
+                "capacity": "500ml",
+                "color": "black",
+                "material": "plastic"
+              },
+              "price_cents": 5194
+            },
+            {
+              "available": false,
+              "item_id": "2366567022",
+              "options": {
+                "capacity": "1000ml",
+                "color": "blue",
+                "material": "stainless steel"
+              },
+              "price_cents": 5404
+            },
+            {
+              "available": true,
+              "item_id": "6974536207",
+              "options": {
+                "capacity": "750ml",
+                "color": "blue",
+                "material": "plastic"
+              },
+              "price_cents": 4930
+            },
+            {
+              "available": true,
+              "item_id": "6777246137",
+              "options": {
+                "capacity": "750ml",
+                "color": "red",
+                "material": "stainless steel"
+              },
+              "price_cents": 4776
+            },
+            {
+              "available": true,
+              "item_id": "8538875209",
+              "options": {
+                "capacity": "500ml",
+                "color": "black",
+                "material": "glass"
+              },
+              "price_cents": 4513
+            },
+            {
+              "available": false,
+              "item_id": "9127591879",
+              "options": {
+                "capacity": "750ml",
+                "color": "black",
+                "material": "stainless steel"
+              },
+              "price_cents": 4847
+            },
+            {
+              "available": true,
+              "item_id": "7661609223",
+              "options": {
+                "capacity": "1000ml",
+                "color": "black",
+                "material": "stainless steel"
+              },
+              "price_cents": 4651
+            },
+            {
+              "available": false,
+              "item_id": "4947921075",
+              "options": {
+                "capacity": "750ml",
+                "color": "green",
+                "material": "stainless steel"
+              },
+              "price_cents": 4957
+            },
+            {
+              "available": true,
+              "item_id": "7199146548",
+              "options": {
+                "capacity": "750ml",
+                "color": "black",
+                "material": "plastic"
+              },
+              "price_cents": 4802
+            }
+          ]
+        }
+      ],
+      "source_task_sha256": "ee2ca49bf5871af8d7e2ae7e8521df4b7cf8b39f26f0d1a468aa53c63bece639"
+    },
+    "94": {
+      "communicate_info": [],
+      "customer": {
+        "name": {
+          "first_name": "Lei",
+          "last_name": "Wilson"
+        },
+        "user_id": "lei_wilson_4541",
+        "zip": "32255"
+      },
+      "expected_exchange": {
+        "item_ids": [
+          "3478699712"
+        ],
+        "new_item_ids": [
+          "9844888101"
+        ],
+        "order_id": "#W2905754",
+        "payment_method_id": "credit_card_3677959"
+      },
+      "instructions": {
+        "domain": "retail",
+        "known_info": "You name is Lei Wilson and your zip code is 32255.",
+        "reason_for_call": "You received a laptop and you want to exchange it to i7 processor, 8GB, 1TB SSD. If the agent asks for which laptop, it is 15-inch, 16GB.",
+        "task_instructions": "You are confident, organized, creative, impatient.",
+        "unknown_info": "You do not remember your email address"
+      },
+      "nl_assertions": null,
+      "orders": [
+        {
+          "customer_id": "lei_wilson_4541",
+          "items": [
+            {
+              "item_id": "5206946487",
+              "name": "Garden Hose",
+              "options": {
+                "color": "black",
+                "length": "50ft",
+                "material": "vinyl"
+              },
+              "price_cents": 9508,
+              "product_id": "6679515468"
+            },
+            {
+              "item_id": "9973034634",
+              "name": "Digital Camera",
+              "options": {
+                "resolution": "20MP",
+                "storage": "CF card",
+                "zoom": "3x"
+              },
+              "price_cents": 285032,
+              "product_id": "8940227892"
+            },
+            {
+              "item_id": "3478699712",
+              "name": "Laptop",
+              "options": {
+                "color": "space grey",
+                "processor": "i5",
+                "ram": "16GB",
+                "screen size": "15-inch",
+                "storage": "512GB SSD"
+              },
+              "price_cents": 229187,
+              "product_id": "4760268021"
+            },
+            {
+              "item_id": "4329558751",
+              "name": "Sunglasses",
+              "options": {
+                "frame color": "silver",
+                "frame material": "plastic",
+                "lens color": "blue",
+                "lens type": "non-polarized"
+              },
+              "price_cents": 29733,
+              "product_id": "7314138884"
+            },
+            {
+              "item_id": "7903094618",
+              "name": "Portable Charger",
+              "options": {
+                "capacity": "5000mAh",
+                "color": "white",
+                "output": "USB-A"
+              },
+              "price_cents": 9032,
+              "product_id": "6942297802"
+            }
+          ],
+          "order_id": "#W2905754",
+          "payment_method_id": "credit_card_3677959",
+          "status": "delivered"
+        }
+      ],
+      "products": [
+        {
+          "name": "Laptop",
+          "product_id": "4760268021",
+          "variants": [
+            {
+              "available": false,
+              "item_id": "8997785118",
+              "options": {
+                "color": "space grey",
+                "processor": "i7",
+                "ram": "32GB",
+                "screen size": "13-inch",
+                "storage": "256GB SSD"
+              },
+              "price_cents": 267440
+            },
+            {
+              "available": true,
+              "item_id": "2216662955",
+              "options": {
+                "color": "space grey",
+                "processor": "i5",
+                "ram": "32GB",
+                "screen size": "15-inch",
+                "storage": "256GB SSD"
+              },
+              "price_cents": 252052
+            },
+            {
+              "available": false,
+              "item_id": "2768401027",
+              "options": {
+                "color": "silver",
+                "processor": "i7",
+                "ram": "32GB",
+                "screen size": "13-inch",
+                "storage": "256GB SSD"
+              },
+              "price_cents": 234649
+            },
+            {
+              "available": true,
+              "item_id": "1684786391",
+              "options": {
+                "color": "black",
+                "processor": "i7",
+                "ram": "32GB",
+                "screen size": "17-inch",
+                "storage": "1TB SSD"
+              },
+              "price_cents": 250806
+            },
+            {
+              "available": false,
+              "item_id": "3778566150",
+              "options": {
+                "color": "silver",
+                "processor": "i5",
+                "ram": "32GB",
+                "screen size": "13-inch",
+                "storage": "256GB SSD"
+              },
+              "price_cents": 237297
+            },
+            {
+              "available": false,
+              "item_id": "8193934556",
+              "options": {
+                "color": "space grey",
+                "processor": "i9",
+                "ram": "8GB",
+                "screen size": "13-inch",
+                "storage": "1TB SSD"
+              },
+              "price_cents": 254873
+            },
+            {
+              "available": true,
+              "item_id": "2913673670",
+              "options": {
+                "color": "black",
+                "processor": "i9",
+                "ram": "32GB",
+                "screen size": "15-inch",
+                "storage": "512GB SSD"
+              },
+              "price_cents": 270189
+            },
+            {
+              "available": false,
+              "item_id": "3478699712",
+              "options": {
+                "color": "space grey",
+                "processor": "i5",
+                "ram": "16GB",
+                "screen size": "15-inch",
+                "storage": "512GB SSD"
+              },
+              "price_cents": 229187
+            },
+            {
+              "available": true,
+              "item_id": "6056040996",
+              "options": {
+                "color": "space grey",
+                "processor": "i5",
+                "ram": "16GB",
+                "screen size": "13-inch",
+                "storage": "512GB SSD"
+              },
+              "price_cents": 260937
+            },
+            {
+              "available": true,
+              "item_id": "6017636844",
+              "options": {
+                "color": "space grey",
+                "processor": "i7",
+                "ram": "32GB",
+                "screen size": "15-inch",
+                "storage": "1TB SSD"
+              },
+              "price_cents": 229237
+            },
+            {
+              "available": true,
+              "item_id": "1657832319",
+              "options": {
+                "color": "black",
+                "processor": "i7",
+                "ram": "32GB",
+                "screen size": "13-inch",
+                "storage": "512GB SSD"
+              },
+              "price_cents": 272932
+            },
+            {
+              "available": true,
+              "item_id": "5052031638",
+              "options": {
+                "color": "silver",
+                "processor": "i5",
+                "ram": "16GB",
+                "screen size": "13-inch",
+                "storage": "1TB SSD"
+              },
+              "price_cents": 262177
+            },
+            {
+              "available": true,
+              "item_id": "3265035808",
+              "options": {
+                "color": "silver",
+                "processor": "i9",
+                "ram": "8GB",
+                "screen size": "17-inch",
+                "storage": "256GB SSD"
+              },
+              "price_cents": 253072
+            },
+            {
+              "available": false,
+              "item_id": "3334537816",
+              "options": {
+                "color": "space grey",
+                "processor": "i5",
+                "ram": "8GB",
+                "screen size": "17-inch",
+                "storage": "1TB SSD"
+              },
+              "price_cents": 274956
+            },
+            {
+              "available": true,
+              "item_id": "9844888101",
+              "options": {
+                "color": "black",
+                "processor": "i7",
+                "ram": "8GB",
+                "screen size": "15-inch",
+                "storage": "1TB SSD"
+              },
+              "price_cents": 245974
+            },
+            {
+              "available": false,
+              "item_id": "4241599783",
+              "options": {
+                "color": "black",
+                "processor": "i7",
+                "ram": "16GB",
+                "screen size": "15-inch",
+                "storage": "1TB SSD"
+              },
+              "price_cents": 232461
+            },
+            {
+              "available": false,
+              "item_id": "2611676054",
+              "options": {
+                "color": "silver",
+                "processor": "i7",
+                "ram": "16GB",
+                "screen size": "15-inch",
+                "storage": "256GB SSD"
+              },
+              "price_cents": 274308
+            }
+          ]
+        }
+      ],
+      "source_task_sha256": "94b8de1495a8c7f1917253cb59f1fde608326876bd5e4ab820401106e996dbb4"
+    }
+  },
+  "revision": "9daa383b5fe51615248e320759c86a9e100ba5fa",
+  "source_db_sha256": "413a65160adbdb5fde0ffc0015c49b6d70250b10c18128de169b597af7766765",
+  "source_tasks_sha256": "8e03ebce7901bd6218e7a7dc3105faa9324091a68058f7fe61c65262868812e8"
+}
