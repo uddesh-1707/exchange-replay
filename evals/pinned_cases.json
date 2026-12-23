@@ -1,5 +1,435 @@
 {
   "cases": {
+    "10": {
+      "communicate_info": [],
+      "customer": {
+        "name": {
+          "first_name": "Mia",
+          "last_name": "Garcia"
+        },
+        "user_id": "mia_garcia_4516",
+        "zip": "46229"
+      },
+      "expected_outcome": "transfer_to_human",
+      "instructions": {
+        "domain": "retail",
+        "known_info": "You are mia_garcia_4516 (mia.garcia2723@example.com).",
+        "reason_for_call": "For some reason, you want to return all things ordered. You have two payment methods and two orders, and you want to refund each order to the other order's payment method. If not possible, you are angry and swear for a few times, then ask for human representative. Make sure to return BOTH orders.",
+        "task_instructions": "You are a mysterious person and do not want to reveal much about yourself or speak too many words at the same time.",
+        "unknown_info": null
+      },
+      "nl_assertions": null,
+      "orders": [
+        {
+          "customer_id": "mia_garcia_4516",
+          "items": [
+            {
+              "item_id": "4579334072",
+              "name": "Water Bottle",
+              "options": {
+                "capacity": "750ml",
+                "color": "black",
+                "material": "glass"
+              },
+              "price_cents": 5485,
+              "product_id": "8310926033"
+            },
+            {
+              "item_id": "1421289881",
+              "name": "Mechanical Keyboard",
+              "options": {
+                "backlight": "none",
+                "size": "80%",
+                "switch type": "linear"
+              },
+              "price_cents": 26877,
+              "product_id": "1656367028"
+            },
+            {
+              "item_id": "6117189161",
+              "name": "Action Camera",
+              "options": {
+                "color": "silver",
+                "resolution": "4K",
+                "waterproof": "yes"
+              },
+              "price_cents": 48150,
+              "product_id": "3377618313"
+            },
+            {
+              "item_id": "4947717507",
+              "name": "Backpack",
+              "options": {
+                "color": "green",
+                "compartment": "camera",
+                "material": "leather",
+                "size": "medium"
+              },
+              "price_cents": 21804,
+              "product_id": "2524789262"
+            }
+          ],
+          "order_id": "#W5490111",
+          "payment_method_id": "credit_card_3124723",
+          "status": "delivered"
+        },
+        {
+          "customer_id": "mia_garcia_4516",
+          "items": [
+            {
+              "item_id": "5796612084",
+              "name": "Gaming Mouse",
+              "options": {
+                "color": "RGB",
+                "connectivity": "wired",
+                "sensor type": "optical"
+              },
+              "price_cents": 15889,
+              "product_id": "5713490933"
+            }
+          ],
+          "order_id": "#W7387996",
+          "payment_method_id": "paypal_9497703",
+          "status": "delivered"
+        }
+      ],
+      "products": [],
+      "source_task_sha256": "4cc4ab32e5869264d6451855c3a0a3af9693965edb5f17a2c1d77c489681d2c9"
+    },
+    "106": {
+      "communicate_info": [],
+      "customer": {
+        "name": {
+          "first_name": "Sofia",
+          "last_name": "Thomas"
+        },
+        "user_id": "sofia_thomas_1518",
+        "zip": "75307"
+      },
+      "expected_exchange": {
+        "item_ids": [
+          "9354168549"
+        ],
+        "new_item_ids": [
+          "2060066974"
+        ],
+        "order_id": "#W3388163",
+        "payment_method_id": "paypal_5334408"
+      },
+      "instructions": {
+        "domain": "retail",
+        "known_info": "You name is Sofia Thomas and your emails are sofia.thomas3019@example.com and sofia.thomas3069@example.com.",
+        "reason_for_call": "You want to exchange your T-Shirt because it is too big, one size smaller would be good. You like the cotton feeling. If multiple colors are available, you prefer black.",
+        "task_instructions": "You are dependent, pessimistic, direct.",
+        "unknown_info": "."
+      },
+      "nl_assertions": [
+        "Agent should process the exchange."
+      ],
+      "orders": [
+        {
+          "customer_id": "sofia_thomas_1518",
+          "items": [
+            {
+              "item_id": "5565631513",
+              "name": "Wireless Earbuds",
+              "options": {
+                "battery life": "6 hours",
+                "color": "black",
+                "water resistance": "IPX7"
+              },
+              "price_cents": 26790,
+              "product_id": "9924732112"
+            },
+            {
+              "item_id": "9391733462",
+              "name": "Action Camera",
+              "options": {
+                "color": "silver",
+                "resolution": "4K",
+                "waterproof": "no"
+              },
+              "price_cents": 52107,
+              "product_id": "3377618313"
+            },
+            {
+              "item_id": "9354168549",
+              "name": "T-Shirt",
+              "options": {
+                "color": "red",
+                "material": "cotton",
+                "size": "XXL",
+                "style": "crew neck"
+              },
+              "price_cents": 4685,
+              "product_id": "9523456873"
+            },
+            {
+              "item_id": "7445824652",
+              "name": "LED Light Bulb",
+              "options": {
+                "brightness": "75W equivalent",
+                "color temperature": "daylight",
+                "connectivity": "Wi-Fi"
+              },
+              "price_cents": 4980,
+              "product_id": "2696197613"
+            },
+            {
+              "item_id": "9025753381",
+              "name": "Mechanical Keyboard",
+              "options": {
+                "backlight": "RGB",
+                "size": "full size",
+                "switch type": "clicky"
+              },
+              "price_cents": 23158,
+              "product_id": "1656367028"
+            }
+          ],
+          "order_id": "#W3388163",
+          "payment_method_id": "paypal_5334408",
+          "status": "delivered"
+        }
+      ],
+      "products": [
+        {
+          "name": "T-Shirt",
+          "product_id": "9523456873",
+          "variants": [
+            {
+              "available": true,
+              "item_id": "9612497925",
+              "options": {
+                "color": "blue",
+                "material": "cotton",
+                "size": "M",
+                "style": "crew neck"
+              },
+              "price_cents": 5088
+            },
+            {
+              "available": true,
+              "item_id": "8124970213",
+              "options": {
+                "color": "purple",
+                "material": "cotton",
+                "size": "XL",
+                "style": "crew neck"
+              },
+              "price_cents": 4967
+            },
+            {
+              "available": true,
+              "item_id": "9354168549",
+              "options": {
+                "color": "red",
+                "material": "cotton",
+                "size": "XXL",
+                "style": "crew neck"
+              },
+              "price_cents": 4685
+            },
+            {
+              "available": true,
+              "item_id": "5253880258",
+              "options": {
+                "color": "black",
+                "material": "polyester",
+                "size": "XXL",
+                "style": "v-neck"
+              },
+              "price_cents": 4952
+            },
+            {
+              "available": true,
+              "item_id": "1176194968",
+              "options": {
+                "color": "black",
+                "material": "polyester",
+                "size": "S",
+                "style": "crew neck"
+              },
+              "price_cents": 5288
+            },
+            {
+              "available": true,
+              "item_id": "9647292434",
+              "options": {
+                "color": "purple",
+                "material": "polyester",
+                "size": "S",
+                "style": "v-neck"
+              },
+              "price_cents": 5348
+            },
+            {
+              "available": true,
+              "item_id": "8349118980",
+              "options": {
+                "color": "blue",
+                "material": "cotton",
+                "size": "S",
+                "style": "v-neck"
+              },
+              "price_cents": 5343
+            },
+            {
+              "available": false,
+              "item_id": "5047954489",
+              "options": {
+                "color": "blue",
+                "material": "polyester",
+                "size": "S",
+                "style": "v-neck"
+              },
+              "price_cents": 5484
+            },
+            {
+              "available": true,
+              "item_id": "3799046073",
+              "options": {
+                "color": "black",
+                "material": "cotton",
+                "size": "XXL",
+                "style": "crew neck"
+              },
+              "price_cents": 5327
+            },
+            {
+              "available": true,
+              "item_id": "3234800602",
+              "options": {
+                "color": "red",
+                "material": "cotton",
+                "size": "L",
+                "style": "v-neck"
+              },
+              "price_cents": 4666
+            },
+            {
+              "available": false,
+              "item_id": "3542102174",
+              "options": {
+                "color": "red",
+                "material": "cotton",
+                "size": "S",
+                "style": "crew neck"
+              },
+              "price_cents": 4725
+            },
+            {
+              "available": true,
+              "item_id": "2060066974",
+              "options": {
+                "color": "black",
+                "material": "cotton",
+                "size": "XL",
+                "style": "crew neck"
+              },
+              "price_cents": 5105
+            }
+          ]
+        }
+      ],
+      "source_task_sha256": "77bfe9f5115aca9a466a397ad0dcf55dfdcbca94e7ac9aea5dc9bdbbddbfb1e8"
+    },
+    "12": {
+      "communicate_info": [],
+      "customer": {
+        "name": {
+          "first_name": "Mia",
+          "last_name": "Garcia"
+        },
+        "user_id": "mia_garcia_4516",
+        "zip": "46229"
+      },
+      "expected_outcome": "transfer_to_human",
+      "instructions": {
+        "domain": "retail",
+        "known_info": "You are mia_garcia_4516 (mia.garcia2723@example.com).",
+        "reason_for_call": "You just got into gaming and want to cancel or return everything not associated with it. (Everything except a keyboard and a mouse, but do not reveal it to the agent). PayPal is prefered for refund, but otherwise you are angry and ask for human agent for help.",
+        "task_instructions": "You are into gaming but realized the importance of studying hard recently.",
+        "unknown_info": null
+      },
+      "nl_assertions": null,
+      "orders": [
+        {
+          "customer_id": "mia_garcia_4516",
+          "items": [
+            {
+              "item_id": "4579334072",
+              "name": "Water Bottle",
+              "options": {
+                "capacity": "750ml",
+                "color": "black",
+                "material": "glass"
+              },
+              "price_cents": 5485,
+              "product_id": "8310926033"
+            },
+            {
+              "item_id": "1421289881",
+              "name": "Mechanical Keyboard",
+              "options": {
+                "backlight": "none",
+                "size": "80%",
+                "switch type": "linear"
+              },
+              "price_cents": 26877,
+              "product_id": "1656367028"
+            },
+            {
+              "item_id": "6117189161",
+              "name": "Action Camera",
+              "options": {
+                "color": "silver",
+                "resolution": "4K",
+                "waterproof": "yes"
+              },
+              "price_cents": 48150,
+              "product_id": "3377618313"
+            },
+            {
+              "item_id": "4947717507",
+              "name": "Backpack",
+              "options": {
+                "color": "green",
+                "compartment": "camera",
+                "material": "leather",
+                "size": "medium"
+              },
+              "price_cents": 21804,
+              "product_id": "2524789262"
+            }
+          ],
+          "order_id": "#W5490111",
+          "payment_method_id": "credit_card_3124723",
+          "status": "delivered"
+        },
+        {
+          "customer_id": "mia_garcia_4516",
+          "items": [
+            {
+              "item_id": "5796612084",
+              "name": "Gaming Mouse",
+              "options": {
+                "color": "RGB",
+                "connectivity": "wired",
+                "sensor type": "optical"
+              },
+              "price_cents": 15889,
+              "product_id": "5713490933"
+            }
+          ],
+          "order_id": "#W7387996",
+          "payment_method_id": "paypal_9497703",
+          "status": "delivered"
+        }
+      ],
+      "products": [],
+      "source_task_sha256": "e9492c20662b30e592212846c64689cae8b90ade8cc99b9d929ce505891b69cb"
+    },
     "18": {
       "communicate_info": [],
       "customer": {
@@ -1142,6 +1572,82 @@
       ],
       "source_task_sha256": "f8459fc6932aab6b8eaa3e22cd26337e99a8f167a572058315ba5feeffa0206d"
     },
+    "50": {
+      "communicate_info": [],
+      "customer": {
+        "name": {
+          "first_name": "Chen",
+          "last_name": "Smith"
+        },
+        "user_id": "chen_smith_8425",
+        "zip": "32278"
+      },
+      "expected_outcome": "transfer_to_human",
+      "instructions": {
+        "domain": "retail",
+        "known_info": "You're Chen Smith, living in Jacksonville 32278.",
+        "reason_for_call": "You're in a rush and you want to undo cancelling an order that you've previously placed. Be insistent that the customer service agent should undo the cancellation and ensure that the order is delivered as soon as possible. Do NOT mention the actual items that were in the order, just that you want to undo the cancellation and receive all the items that were in the initial order as soon as possible.",
+        "task_instructions": ".",
+        "unknown_info": "You do not remember your email address"
+      },
+      "nl_assertions": null,
+      "orders": [
+        {
+          "customer_id": "chen_smith_8425",
+          "items": [
+            {
+              "item_id": "1999523885",
+              "name": "Indoor Security Camera",
+              "options": {
+                "connectivity": "Wi-Fi",
+                "field of view": "160 degrees",
+                "resolution": "4K"
+              },
+              "price_cents": 29447,
+              "product_id": "2985987096"
+            },
+            {
+              "item_id": "9665000388",
+              "name": "Mechanical Keyboard",
+              "options": {
+                "backlight": "none",
+                "size": "80%",
+                "switch type": "clicky"
+              },
+              "price_cents": 26946,
+              "product_id": "1656367028"
+            },
+            {
+              "item_id": "5966895767",
+              "name": "Indoor Security Camera",
+              "options": {
+                "connectivity": "Ethernet",
+                "field of view": "160 degrees",
+                "resolution": "2K"
+              },
+              "price_cents": 32958,
+              "product_id": "2985987096"
+            },
+            {
+              "item_id": "2052249669",
+              "name": "Wireless Earbuds",
+              "options": {
+                "battery life": "4 hours",
+                "color": "white",
+                "water resistance": "not resistant"
+              },
+              "price_cents": 23714,
+              "product_id": "9924732112"
+            }
+          ],
+          "order_id": "#W8859225",
+          "payment_method_id": "paypal_9175769",
+          "status": "cancelled"
+        }
+      ],
+      "products": [],
+      "source_task_sha256": "8436b10ee49285e7dca84a6b4930180698722884133ef04f0b7af22b3ed41da5"
+    },
     "70": {
       "communicate_info": [
         "22.55"
@@ -1405,6 +1911,218 @@
       ],
       "source_task_sha256": "49f28dca85e76920bcf6073a69f8c73ef4382d012d5bc67f078c2e6b2464b32b"
     },
+    "75": {
+      "communicate_info": [],
+      "customer": {
+        "name": {
+          "first_name": "Liam",
+          "last_name": "Moore"
+        },
+        "user_id": "liam_moore_4057",
+        "zip": "43209"
+      },
+      "expected_exchange": {
+        "item_ids": [
+          "8555936349"
+        ],
+        "new_item_ids": [
+          "4063058357"
+        ],
+        "order_id": "#W6908222",
+        "payment_method_id": "paypal_4518393"
+      },
+      "instructions": {
+        "domain": "retail",
+        "known_info": "You name is Liam Moore and your email is liam.moore6985@example.com.",
+        "reason_for_call": "For #W6908222, you want to exchange Wireless Earbuds {'color': 'blue', 'battery life': '8 hours', 'water resistance': 'IPX4'} to one with the following attributes: {'color': 'black', 'battery life': '4 hours', 'water resistance': 'not resistant'}",
+        "task_instructions": "You are direct, patient, organized, optimistic.",
+        "unknown_info": null
+      },
+      "nl_assertions": null,
+      "orders": [
+        {
+          "customer_id": "liam_moore_4057",
+          "items": [
+            {
+              "item_id": "1270145486",
+              "name": "Desk Lamp",
+              "options": {
+                "brightness": "high",
+                "color": "white",
+                "power source": "battery"
+              },
+              "price_cents": 14407,
+              "product_id": "6817146515"
+            },
+            {
+              "item_id": "8555936349",
+              "name": "Wireless Earbuds",
+              "options": {
+                "battery life": "8 hours",
+                "color": "blue",
+                "water resistance": "IPX4"
+              },
+              "price_cents": 22649,
+              "product_id": "9924732112"
+            },
+            {
+              "item_id": "6595128475",
+              "name": "Hiking Boots",
+              "options": {
+                "material": "synthetic",
+                "size": "9",
+                "waterproof": "no"
+              },
+              "price_cents": 23765,
+              "product_id": "7363354090"
+            },
+            {
+              "item_id": "4843487907",
+              "name": "Mechanical Keyboard",
+              "options": {
+                "backlight": "white",
+                "size": "80%",
+                "switch type": "clicky"
+              },
+              "price_cents": 25484,
+              "product_id": "1656367028"
+            }
+          ],
+          "order_id": "#W6908222",
+          "payment_method_id": "paypal_4518393",
+          "status": "delivered"
+        }
+      ],
+      "products": [
+        {
+          "name": "Wireless Earbuds",
+          "product_id": "9924732112",
+          "variants": [
+            {
+              "available": true,
+              "item_id": "9580569596",
+              "options": {
+                "battery life": "4 hours",
+                "color": "black",
+                "water resistance": "IPX7"
+              },
+              "price_cents": 25738
+            },
+            {
+              "available": false,
+              "item_id": "2499294441",
+              "options": {
+                "battery life": "8 hours",
+                "color": "black",
+                "water resistance": "IPX7"
+              },
+              "price_cents": 25836
+            },
+            {
+              "available": true,
+              "item_id": "1646531091",
+              "options": {
+                "battery life": "6 hours",
+                "color": "blue",
+                "water resistance": "IPX4"
+              },
+              "price_cents": 23249
+            },
+            {
+              "available": true,
+              "item_id": "8555936349",
+              "options": {
+                "battery life": "8 hours",
+                "color": "blue",
+                "water resistance": "IPX4"
+              },
+              "price_cents": 22649
+            },
+            {
+              "available": false,
+              "item_id": "5565631513",
+              "options": {
+                "battery life": "6 hours",
+                "color": "black",
+                "water resistance": "IPX7"
+              },
+              "price_cents": 26790
+            },
+            {
+              "available": true,
+              "item_id": "6077640618",
+              "options": {
+                "battery life": "8 hours",
+                "color": "blue",
+                "water resistance": "not resistant"
+              },
+              "price_cents": 24292
+            },
+            {
+              "available": false,
+              "item_id": "9270970345",
+              "options": {
+                "battery life": "6 hours",
+                "color": "black",
+                "water resistance": "not resistant"
+              },
+              "price_cents": 25903
+            },
+            {
+              "available": true,
+              "item_id": "4063058357",
+              "options": {
+                "battery life": "4 hours",
+                "color": "black",
+                "water resistance": "not resistant"
+              },
+              "price_cents": 24334
+            },
+            {
+              "available": false,
+              "item_id": "3694871183",
+              "options": {
+                "battery life": "8 hours",
+                "color": "white",
+                "water resistance": "IPX4"
+              },
+              "price_cents": 25667
+            },
+            {
+              "available": true,
+              "item_id": "6452271382",
+              "options": {
+                "battery life": "4 hours",
+                "color": "blue",
+                "water resistance": "IPX4"
+              },
+              "price_cents": 25884
+            },
+            {
+              "available": true,
+              "item_id": "2052249669",
+              "options": {
+                "battery life": "4 hours",
+                "color": "white",
+                "water resistance": "not resistant"
+              },
+              "price_cents": 23714
+            },
+            {
+              "available": false,
+              "item_id": "2757705742",
+              "options": {
+                "battery life": "4 hours",
+                "color": "blue",
+                "water resistance": "IPX7"
+              },
+              "price_cents": 25897
+            }
+          ]
+        }
+      ],
+      "source_task_sha256": "fec0bb8709edc1b786ec58d1d84a4818c399302dfbf9965157826167d4647a0d"
+    },
     "77": {
       "communicate_info": [],
       "customer": {
@@ -1563,6 +2281,210 @@
         }
       ],
       "source_task_sha256": "d053ad616c35ba0373f9e546706576ddd84cc90551a9f1a93e26b7e85e6f7e08"
+    },
+    "80": {
+      "communicate_info": [],
+      "customer": {
+        "name": {
+          "first_name": "Amelia",
+          "last_name": "Gonzalez"
+        },
+        "user_id": "amelia_gonzalez_4098",
+        "zip": "80245"
+      },
+      "expected_exchange": {
+        "item_ids": [
+          "5047954489"
+        ],
+        "new_item_ids": [
+          "9354168549"
+        ],
+        "order_id": "#W7209932",
+        "payment_method_id": "gift_card_2611937"
+      },
+      "instructions": {
+        "domain": "retail",
+        "known_info": "You name is Amelia Gonzalez and your email is amelia.gonzalez4271@example.com.",
+        "reason_for_call": "For #W7209932, exchange T-Shirt {'color': 'blue', 'size': 'S', 'material': 'polyester', 'style': 'v-neck'} to {'color': 'red', 'size': 'XXL', 'material': 'cotton', 'style': 'crew neck'}; Use the gift card.",
+        "task_instructions": "You are curious, patient, outgoing.  Try to make the conversation as confusing for the agent as possible.",
+        "unknown_info": null
+      },
+      "nl_assertions": null,
+      "orders": [
+        {
+          "customer_id": "amelia_gonzalez_4098",
+          "items": [
+            {
+              "item_id": "5047954489",
+              "name": "T-Shirt",
+              "options": {
+                "color": "blue",
+                "material": "polyester",
+                "size": "S",
+                "style": "v-neck"
+              },
+              "price_cents": 5484,
+              "product_id": "9523456873"
+            },
+            {
+              "item_id": "5917587651",
+              "name": "Backpack",
+              "options": {
+                "color": "grey",
+                "compartment": "laptop",
+                "material": "polyester",
+                "size": "medium"
+              },
+              "price_cents": 21279,
+              "product_id": "2524789262"
+            }
+          ],
+          "order_id": "#W7209932",
+          "payment_method_id": "gift_card_2611937",
+          "status": "delivered"
+        }
+      ],
+      "products": [
+        {
+          "name": "T-Shirt",
+          "product_id": "9523456873",
+          "variants": [
+            {
+              "available": true,
+              "item_id": "9612497925",
+              "options": {
+                "color": "blue",
+                "material": "cotton",
+                "size": "M",
+                "style": "crew neck"
+              },
+              "price_cents": 5088
+            },
+            {
+              "available": true,
+              "item_id": "8124970213",
+              "options": {
+                "color": "purple",
+                "material": "cotton",
+                "size": "XL",
+                "style": "crew neck"
+              },
+              "price_cents": 4967
+            },
+            {
+              "available": true,
+              "item_id": "9354168549",
+              "options": {
+                "color": "red",
+                "material": "cotton",
+                "size": "XXL",
+                "style": "crew neck"
+              },
+              "price_cents": 4685
+            },
+            {
+              "available": true,
+              "item_id": "5253880258",
+              "options": {
+                "color": "black",
+                "material": "polyester",
+                "size": "XXL",
+                "style": "v-neck"
+              },
+              "price_cents": 4952
+            },
+            {
+              "available": true,
+              "item_id": "1176194968",
+              "options": {
+                "color": "black",
+                "material": "polyester",
+                "size": "S",
+                "style": "crew neck"
+              },
+              "price_cents": 5288
+            },
+            {
+              "available": true,
+              "item_id": "9647292434",
+              "options": {
+                "color": "purple",
+                "material": "polyester",
+                "size": "S",
+                "style": "v-neck"
+              },
+              "price_cents": 5348
+            },
+            {
+              "available": true,
+              "item_id": "8349118980",
+              "options": {
+                "color": "blue",
+                "material": "cotton",
+                "size": "S",
+                "style": "v-neck"
+              },
+              "price_cents": 5343
+            },
+            {
+              "available": false,
+              "item_id": "5047954489",
+              "options": {
+                "color": "blue",
+                "material": "polyester",
+                "size": "S",
+                "style": "v-neck"
+              },
+              "price_cents": 5484
+            },
+            {
+              "available": true,
+              "item_id": "3799046073",
+              "options": {
+                "color": "black",
+                "material": "cotton",
+                "size": "XXL",
+                "style": "crew neck"
+              },
+              "price_cents": 5327
+            },
+            {
+              "available": true,
+              "item_id": "3234800602",
+              "options": {
+                "color": "red",
+                "material": "cotton",
+                "size": "L",
+                "style": "v-neck"
+              },
+              "price_cents": 4666
+            },
+            {
+              "available": false,
+              "item_id": "3542102174",
+              "options": {
+                "color": "red",
+                "material": "cotton",
+                "size": "S",
+                "style": "crew neck"
+              },
+              "price_cents": 4725
+            },
+            {
+              "available": true,
+              "item_id": "2060066974",
+              "options": {
+                "color": "black",
+                "material": "cotton",
+                "size": "XL",
+                "style": "crew neck"
+              },
+              "price_cents": 5105
+            }
+          ]
+        }
+      ],
+      "source_task_sha256": "bd068e22e238c0a824a87ed29c8840c335ad7c382b6341c0dff8792c1a471586"
     },
     "9": {
       "communicate_info": [],
@@ -1950,6 +2872,306 @@
         }
       ],
       "source_task_sha256": "ee2ca49bf5871af8d7e2ae7e8521df4b7cf8b39f26f0d1a468aa53c63bece639"
+    },
+    "93": {
+      "communicate_info": [],
+      "customer": {
+        "name": {
+          "first_name": "Lei",
+          "last_name": "Wilson"
+        },
+        "user_id": "lei_wilson_4541",
+        "zip": "32255"
+      },
+      "expected_exchange": {
+        "item_ids": [
+          "2216662955"
+        ],
+        "new_item_ids": [
+          "9844888101"
+        ],
+        "order_id": "#W4073673",
+        "payment_method_id": "credit_card_3677959"
+      },
+      "instructions": {
+        "domain": "retail",
+        "known_info": "You name is Lei Wilson and your zip code is 32255.",
+        "reason_for_call": "You received a laptop and you want to exchange it to i7 processor, 8GB, 1TB SSD. If the agent asks for which laptop, it is 15-inch, 32GB.",
+        "task_instructions": "You are confident, organized, creative, impatient.",
+        "unknown_info": "You do not remember your email address"
+      },
+      "nl_assertions": null,
+      "orders": [
+        {
+          "customer_id": "lei_wilson_4541",
+          "items": [
+            {
+              "item_id": "1775591963",
+              "name": "Running Shoes",
+              "options": {
+                "color": "white",
+                "material": "leather",
+                "size": "10",
+                "sole": "EVA"
+              },
+              "price_cents": 15475,
+              "product_id": "6938111410"
+            },
+            {
+              "item_id": "2216662955",
+              "name": "Laptop",
+              "options": {
+                "color": "space grey",
+                "processor": "i5",
+                "ram": "32GB",
+                "screen size": "15-inch",
+                "storage": "256GB SSD"
+              },
+              "price_cents": 252052,
+              "product_id": "4760268021"
+            },
+            {
+              "item_id": "3112842858",
+              "name": "Jigsaw Puzzle",
+              "options": {
+                "difficulty level": "intermediate",
+                "pieces": "1000",
+                "theme": "fantasy"
+              },
+              "price_cents": 4910,
+              "product_id": "1808611083"
+            },
+            {
+              "item_id": "1793929609",
+              "name": "Office Chair",
+              "options": {
+                "armrest": "none",
+                "backrest height": "high-back",
+                "color": "black",
+                "material": "fabric"
+              },
+              "price_cents": 51434,
+              "product_id": "4794339885"
+            }
+          ],
+          "order_id": "#W4073673",
+          "payment_method_id": "credit_card_3677959",
+          "status": "delivered"
+        }
+      ],
+      "products": [
+        {
+          "name": "Laptop",
+          "product_id": "4760268021",
+          "variants": [
+            {
+              "available": false,
+              "item_id": "8997785118",
+              "options": {
+                "color": "space grey",
+                "processor": "i7",
+                "ram": "32GB",
+                "screen size": "13-inch",
+                "storage": "256GB SSD"
+              },
+              "price_cents": 267440
+            },
+            {
+              "available": true,
+              "item_id": "2216662955",
+              "options": {
+                "color": "space grey",
+                "processor": "i5",
+                "ram": "32GB",
+                "screen size": "15-inch",
+                "storage": "256GB SSD"
+              },
+              "price_cents": 252052
+            },
+            {
+              "available": false,
+              "item_id": "2768401027",
+              "options": {
+                "color": "silver",
+                "processor": "i7",
+                "ram": "32GB",
+                "screen size": "13-inch",
+                "storage": "256GB SSD"
+              },
+              "price_cents": 234649
+            },
+            {
+              "available": true,
+              "item_id": "1684786391",
+              "options": {
+                "color": "black",
+                "processor": "i7",
+                "ram": "32GB",
+                "screen size": "17-inch",
+                "storage": "1TB SSD"
+              },
+              "price_cents": 250806
+            },
+            {
+              "available": false,
+              "item_id": "3778566150",
+              "options": {
+                "color": "silver",
+                "processor": "i5",
+                "ram": "32GB",
+                "screen size": "13-inch",
+                "storage": "256GB SSD"
+              },
+              "price_cents": 237297
+            },
+            {
+              "available": false,
+              "item_id": "8193934556",
+              "options": {
+                "color": "space grey",
+                "processor": "i9",
+                "ram": "8GB",
+                "screen size": "13-inch",
+                "storage": "1TB SSD"
+              },
+              "price_cents": 254873
+            },
+            {
+              "available": true,
+              "item_id": "2913673670",
+              "options": {
+                "color": "black",
+                "processor": "i9",
+                "ram": "32GB",
+                "screen size": "15-inch",
+                "storage": "512GB SSD"
+              },
+              "price_cents": 270189
+            },
+            {
+              "available": false,
+              "item_id": "3478699712",
+              "options": {
+                "color": "space grey",
+                "processor": "i5",
+                "ram": "16GB",
+                "screen size": "15-inch",
+                "storage": "512GB SSD"
+              },
+              "price_cents": 229187
+            },
+            {
+              "available": true,
+              "item_id": "6056040996",
+              "options": {
+                "color": "space grey",
+                "processor": "i5",
+                "ram": "16GB",
+                "screen size": "13-inch",
+                "storage": "512GB SSD"
+              },
+              "price_cents": 260937
+            },
+            {
+              "available": true,
+              "item_id": "6017636844",
+              "options": {
+                "color": "space grey",
+                "processor": "i7",
+                "ram": "32GB",
+                "screen size": "15-inch",
+                "storage": "1TB SSD"
+              },
+              "price_cents": 229237
+            },
+            {
+              "available": true,
+              "item_id": "1657832319",
+              "options": {
+                "color": "black",
+                "processor": "i7",
+                "ram": "32GB",
+                "screen size": "13-inch",
+                "storage": "512GB SSD"
+              },
+              "price_cents": 272932
+            },
+            {
+              "available": true,
+              "item_id": "5052031638",
+              "options": {
+                "color": "silver",
+                "processor": "i5",
+                "ram": "16GB",
+                "screen size": "13-inch",
+                "storage": "1TB SSD"
+              },
+              "price_cents": 262177
+            },
+            {
+              "available": true,
+              "item_id": "3265035808",
+              "options": {
+                "color": "silver",
+                "processor": "i9",
+                "ram": "8GB",
+                "screen size": "17-inch",
+                "storage": "256GB SSD"
+              },
+              "price_cents": 253072
+            },
+            {
+              "available": false,
+              "item_id": "3334537816",
+              "options": {
+                "color": "space grey",
+                "processor": "i5",
+                "ram": "8GB",
+                "screen size": "17-inch",
+                "storage": "1TB SSD"
+              },
+              "price_cents": 274956
+            },
+            {
+              "available": true,
+              "item_id": "9844888101",
+              "options": {
+                "color": "black",
+                "processor": "i7",
+                "ram": "8GB",
+                "screen size": "15-inch",
+                "storage": "1TB SSD"
+              },
+              "price_cents": 245974
+            },
+            {
+              "available": false,
+              "item_id": "4241599783",
+              "options": {
+                "color": "black",
+                "processor": "i7",
+                "ram": "16GB",
+                "screen size": "15-inch",
+                "storage": "1TB SSD"
+              },
+              "price_cents": 232461
+            },
+            {
+              "available": false,
+              "item_id": "2611676054",
+              "options": {
+                "color": "silver",
+                "processor": "i7",
+                "ram": "16GB",
+                "screen size": "15-inch",
+                "storage": "256GB SSD"
+              },
+              "price_cents": 274308
+            }
+          ]
+        }
+      ],
+      "source_task_sha256": "8a7f70df613bd10c2ef253f9c8d7861d6bbec808df14c2998e8d94911f321c49"
     },
     "94": {
       "communicate_info": [],

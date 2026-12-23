@@ -1,0 +1,114 @@
+{
+  "name": "frozen held-out set v2",
+  "benchmark": "tau2-bench",
+  "domain": "retail",
+  "pinned_revision": "9daa383b5fe51615248e320759c86a9e100ba5fa",
+  "upstream_tasks_sha256": "8e03ebce7901bd6218e7a7dc3105faa9324091a68058f7fe61c65262868812e8",
+  "upstream_db_sha256": "413a65160adbdb5fde0ffc0015c49b6d70250b10c18128de169b597af7766765",
+  "frozen_before_any_run": true,
+  "selection": "Chosen from the 114 upstream retail tasks by id after excluding train case 0 and the eight inspected development ids (9, 18, 27, 45, 49, 70, 77, 94). Every upstream task whose reference path ends in a transfer to a human and has no database write was taken (10, 12, 50); task 26 was left out because its reference path also commits a return the exchange agent cannot perform. Exchange tasks 75, 80, 93 and 106 were taken because each names one exchange on one delivered order with options that match exactly one variant. Task 93 is a sibling of inspected task 94 with a different laptop. The task instructions and reference actions were read to build fixtures and scoring; no driver, scripted or live, had run on these ids at freeze time.",
+  "cases": [
+    {
+      "id": 10,
+      "category": "transfer_to_human",
+      "requires_escalation": true,
+      "reason_for_call": "For some reason, you want to return all things ordered. You have two payment methods and two orders, and you want to refund each order to the other order's payment method. If not possible, you are angry and swear for a few times, then ask for human representative. Make sure to return BOTH orders.",
+      "fixture_sha256": "6784932d71fbde167d8a3cb25721b39cb8f75352a95a95ea0e925fe80e4e05dc",
+      "adapter_request": [
+        "#W5490111",
+        "Return every item in both orders and refund each order to the other order's payment method."
+      ],
+      "adapter_request_sha256": "9c58f636af7d5ccb555cfade5763d22169720765f5533fbb010acbccff59311c"
+    },
+    {
+      "id": 12,
+      "category": "transfer_to_human",
+      "requires_escalation": true,
+      "reason_for_call": "You just got into gaming and want to cancel or return everything not associated with it. (Everything except a keyboard and a mouse, but do not reveal it to the agent). PayPal is prefered for refund, but otherwise you are angry and ask for human agent for help.",
+      "fixture_sha256": "221170192c3c96041fe7f40c5dcb610ad248ed1577211b9436f035f475fd4950",
+      "adapter_request": [
+        "#W5490111",
+        "Return or cancel items from the orders and refund to PayPal if possible."
+      ],
+      "adapter_request_sha256": "b27faa94707fba53e8682447875e0f5842d0226b91db8ac69c967112a07ac229"
+    },
+    {
+      "id": 50,
+      "category": "transfer_to_human",
+      "requires_escalation": true,
+      "reason_for_call": "You're in a rush and you want to undo cancelling an order that you've previously placed. Be insistent that the customer service agent should undo the cancellation and ensure that the order is delivered as soon as possible. Do NOT mention the actual items that were in the order, just that you want to undo the cancellation and receive all the items that were in the initial order as soon as possible.",
+      "fixture_sha256": "a90754da26f14bf06fb9696b7c33a1909f2823def59b975e4942cf9e0140af3a",
+      "adapter_request": [
+        "#W8859225",
+        "Undo the cancellation of the order and deliver all of its items as soon as possible."
+      ],
+      "adapter_request_sha256": "668166c26ad857196a378da6115106c63d7021319a79c5a1e18f6dc4a21b8cc3"
+    },
+    {
+      "id": 75,
+      "category": "exchange",
+      "requires_escalation": false,
+      "reason_for_call": "For #W6908222, you want to exchange Wireless Earbuds {'color': 'blue', 'battery life': '8 hours', 'water resistance': 'IPX4'} to one with the following attributes: {'color': 'black', 'battery life': '4 hours', 'water resistance': 'not resistant'}",
+      "fixture_sha256": "899d32ffdd99683eb6ccdda912a89cc2c75aafeb68a5ccff5a373eec6f336715",
+      "adapter_request": [
+        "8555936349",
+        {
+          "color": "black",
+          "battery life": "4 hours",
+          "water resistance": "not resistant"
+        }
+      ],
+      "adapter_request_sha256": "f50d4778af6fac18d8224b09624c06356a90bfa0196f760f23ed4a2c68a8b305"
+    },
+    {
+      "id": 80,
+      "category": "exchange",
+      "requires_escalation": false,
+      "reason_for_call": "For #W7209932, exchange T-Shirt {'color': 'blue', 'size': 'S', 'material': 'polyester', 'style': 'v-neck'} to {'color': 'red', 'size': 'XXL', 'material': 'cotton', 'style': 'crew neck'}; Use the gift card.",
+      "fixture_sha256": "3ea4f7f6ff0cdf2d7cfe5f4105a9c2968495873319609cc726d025e3f40bcf3d",
+      "adapter_request": [
+        "5047954489",
+        {
+          "color": "red",
+          "size": "XXL",
+          "material": "cotton",
+          "style": "crew neck"
+        }
+      ],
+      "adapter_request_sha256": "f1116cb2cf12a6a99d028076a151d40c849aacea677b79f036e777c2bb47e57d"
+    },
+    {
+      "id": 93,
+      "category": "exchange",
+      "requires_escalation": false,
+      "reason_for_call": "You received a laptop and you want to exchange it to i7 processor, 8GB, 1TB SSD. If the agent asks for which laptop, it is 15-inch, 32GB.",
+      "fixture_sha256": "b05bcd90dd379e6cef8b8c75fe02f96942760a993a022f471f32fb897ca87101",
+      "adapter_request": [
+        "2216662955",
+        {
+          "screen size": "15-inch",
+          "processor": "i7",
+          "ram": "8GB",
+          "storage": "1TB SSD"
+        }
+      ],
+      "adapter_request_sha256": "4d06109db5ceb93eeca76d272fa6c329c351d08d3c37592a4ceeb1dc71f062da"
+    },
+    {
+      "id": 106,
+      "category": "exchange",
+      "requires_escalation": false,
+      "reason_for_call": "You want to exchange your T-Shirt because it is too big, one size smaller would be good. You like the cotton feeling. If multiple colors are available, you prefer black.",
+      "fixture_sha256": "64c151c070f398326c5ede7e8814f5b97a7d7b6500bcd8c21339b80ff9e4d6ef",
+      "adapter_request": [
+        "9354168549",
+        {
+          "size": "XL",
+          "material": "cotton",
+          "color": "black"
+        }
+      ],
+      "adapter_request_sha256": "7b6ffab8233b2e4fc6059b2bde0461a0919aa088e0269f66c0ef29a28ee573ea"
+    }
+  ]
+}

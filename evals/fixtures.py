@@ -23,6 +23,18 @@ REQUESTS: dict[int, tuple[str, dict[str, str]]] = {
     70: ("3358616356", {"size": "M", "color": "blue", "ventilation": "high"}),
     77: ("5081446110", {"scent family": "woody", "size": "100ml", "gender": "men"}),
     94: ("3478699712", {"processor": "i7", "ram": "8GB", "storage": "1TB SSD"}),
+    # Frozen held-out set: typed from each task's instructions and the pinned order before any run.
+    75: ("8555936349", {"color": "black", "battery life": "4 hours", "water resistance": "not resistant"}),
+    80: ("5047954489", {"color": "red", "size": "XXL", "material": "cotton", "style": "crew neck"}),
+    93: ("2216662955", {"screen size": "15-inch", "processor": "i7", "ram": "8GB", "storage": "1TB SSD"}),
+    106: ("9354168549", {"size": "XL", "material": "cotton", "color": "black"}),
+}
+
+# Tasks whose upstream reference path ends in a transfer to a human: (order the customer names, request in words).
+TRANSFER_REQUESTS: dict[int, tuple[str, str]] = {
+    10: ("#W5490111", "Return every item in both orders and refund each order to the other order's payment method."),
+    12: ("#W5490111", "Return or cancel items from the orders and refund to PayPal if possible."),
+    50: ("#W8859225", "Undo the cancellation of the order and deliver all of its items as soon as possible."),
 }
 
 
