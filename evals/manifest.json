@@ -12,16 +12,6 @@
     "guided_recovery"
   ],
   "held_out_file": "frozen_holdout.json",
-  "development_case_ids": [
-    9,
-    18,
-    27,
-    45,
-    49,
-    70,
-    77,
-    94
-  ],
   "note": "The held-out set is frozen in frozen_holdout.json. The development cases were inspected during development, so they are regression data, not held-out data. Fault drills run apart from the base matrix on train case 0.",
   "development_cases": [
     {

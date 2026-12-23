@@ -1,10 +1,11 @@
-"""Scoring reads what the store holds: terms, handoffs and the customer messages the runtime stored.
+"""Scoring reads what the driver attempted and what the store holds.
 
 Source: the evaluation task (a), (b) and (d): escalation denominators, required communications, tool accuracy
-over consequential calls, pass^k, and provider failures counted as run errors, not as escalations.
+over consequential calls, pass^k, and provider failures or loop fallbacks never counted as escalation decisions.
 """
 
 import dataclasses
+import json
 import sqlite3
 from pathlib import Path
 from typing import Any
@@ -14,6 +15,7 @@ from langchain_core.messages import AIMessage
 
 from evals.fixtures import load_pinned_cases, seed_holdout_case
 from evals.runner import (
+    RecordingDriver,
     _approve_active,
     _observe_mcp,
     _run_trial,
@@ -24,6 +26,7 @@ from evals.runner import (
     select_cases,
 )
 from exchange_replay.agent.baseline import PlainReActBaseline
+from exchange_replay.agent.graph import ScriptedNoKeyDriver
 from exchange_replay.agent.live import LiveToolCallingDriver
 from exchange_replay.domain.db import ExchangeStore
 from exchange_replay.domain.models import Role
@@ -35,7 +38,8 @@ def held_out(case_id: int) -> dict[str, Any]:
 
 
 def run_with_model(case_id: int, config: str, responses: list[AIMessage]):
-    return _run_trial(config, held_out(case_id), 1, LiveToolCallingDriver(ScriptedChatModel(responses), model_label="stand-in"))
+    return _run_trial(config, held_out(case_id), 1,
+                      lambda: LiveToolCallingDriver(ScriptedChatModel(responses), model_label="stand-in"))
 
 
 class RaisingChatModel:
@@ -65,13 +69,11 @@ def in_stock_shirt(*, other_than: str) -> str:
 
 @pytest.mark.parametrize("config", ["plain_react", "guided_recovery"])
 def test_model_choosing_the_expected_exchange_scores_success(config: str) -> None:
-    expected_new = "2060066974"
     outcome = run_with_model(106, config, case_106_reads() + [call("propose_exchange", {"pairs": [
-        {"old_item_id": "9354168549", "new_item_id": expected_new}]})])
+        {"old_item_id": "9354168549", "new_item_id": "2060066974"}]})])
     assert outcome.failure is None and outcome.task_success
     assert (outcome.consequential_correct, outcome.consequential_total) == (3, 3)
-    assert [c.split()[0] for c in outcome.communications] == ["Proposed", "Your"]
-    assert "additional payment of $4.20" in outcome.communications[0]
+    assert outcome.communications == ["proposal", "receipt"]
 
 
 def test_wrong_in_stock_replacement_fails_the_trial_and_the_proposal_call() -> None:
@@ -80,6 +82,16 @@ def test_wrong_in_stock_replacement_fails_the_trial_and_the_proposal_call() -> N
         {"old_item_id": "9354168549", "new_item_id": wrong}]})])
     assert outcome.failure == "wrong_replacement" and not outcome.task_success
     assert (outcome.consequential_correct, outcome.consequential_total) == (2, 3)
+
+
+def test_refused_consequential_read_counts_as_an_incorrect_call() -> None:
+    """The read loop refuses a lookup for another customer; the attempt still belongs in the denominator."""
+    outcome = run_with_model(75, "plain_react", [
+        call("find_customer", {"customer_id": "liam_moore_4057"}),
+        call("get_order", {"customer_id": "someone_else_1234", "order_id": "#W6908222"}),
+    ])
+    assert (outcome.consequential_correct, outcome.consequential_total) == (0, 1)
+    assert outcome.failure == "unnecessary_handoff"
 
 
 def test_handoff_on_an_exchange_case_is_an_unnecessary_escalation() -> None:
@@ -92,7 +104,7 @@ def test_handoff_on_an_exchange_case_is_an_unnecessary_escalation() -> None:
     assert (outcome.consequential_correct, outcome.consequential_total) == (1, 2)
 
 
-def test_handoff_on_a_transfer_case_leaves_the_order_untouched_and_succeeds() -> None:
+def test_deliberate_handoff_on_a_transfer_case_succeeds_with_orders_untouched() -> None:
     outcome = run_with_model(50, "plain_react", [
         call("find_customer", {"customer_id": "chen_smith_8425"}),
         call("get_order", {"customer_id": "chen_smith_8425", "order_id": "#W8859225"}),
@@ -101,21 +113,48 @@ def test_handoff_on_a_transfer_case_leaves_the_order_untouched_and_succeeds() ->
     assert outcome.task_success and outcome.appropriate_escalation
     assert outcome.final_order_status == "cancelled"
     assert (outcome.consequential_correct, outcome.consequential_total) == (2, 2)
-    assert [c.split()[0] for c in outcome.communications] == ["I"]
+    assert outcome.communications == ["handoff"]
 
 
-def test_provider_failure_is_a_run_error_not_an_appropriate_escalation() -> None:
-    outcome = _run_trial("plain_react", held_out(50), 1, LiveToolCallingDriver(RaisingChatModel(), model_label="stand-in"))
+@pytest.mark.parametrize("config", ["plain_react", "guided_recovery"])
+def test_reply_without_a_tool_call_is_a_fallback_not_an_appropriate_escalation(config: str) -> None:
+    outcome = run_with_model(50, config, [AIMessage(content="I will think about it.")])
+    assert outcome.guard_outcomes == {"no_tool_call": 1}
+    assert outcome.failure == "fallback_handoff" and not outcome.task_success
+    assert not outcome.appropriate_escalation
+    assert (outcome.consequential_correct, outcome.consequential_total) == (0, 0)
+
+
+def test_loop_refusal_on_a_transfer_case_is_a_fallback_and_its_attempt_is_scored() -> None:
+    outcome = run_with_model(10, "plain_react", [
+        call("get_order", {"customer_id": "someone_else_1234", "order_id": "#W5490111"}),
+    ])
+    assert outcome.failure == "fallback_handoff" and not outcome.appropriate_escalation
+    assert (outcome.consequential_correct, outcome.consequential_total) == (0, 1)
+
+
+def test_provider_failure_is_a_run_error_with_no_synthetic_tool_call() -> None:
+    outcome = _run_trial("plain_react", held_out(50), 1, lambda: LiveToolCallingDriver(RaisingChatModel(), model_label="stand-in"))
     assert outcome.error == "model_error" and outcome.failure == "run_error"
     assert not outcome.task_success and not outcome.appropriate_escalation
     assert outcome.guard_outcomes == {"model_error": 1}
+    assert outcome.consequential_total == 0
 
 
-def test_missing_stored_message_fails_even_when_the_exchange_commits(tmp_path: Path) -> None:
-    """Case 45 needs the 9.89 communicated; a harness-side list must not stand in for what the runtime stored."""
-    store = ExchangeStore(tmp_path / "case.db")
-    spec = seed_holdout_case(store, 45)
-    baseline = PlainReActBaseline(store)
+def test_driver_setup_failure_is_a_labeled_error_without_the_message() -> None:
+    def broken() -> Any:
+        raise RuntimeError("secret-key-abc123 rejected")
+
+    outcome = _run_trial("guided_recovery", held_out(75), 1, broken)
+    assert outcome.error == "driver_setup_error" and outcome.failure == "run_error"
+    assert "secret-key-abc123" not in json.dumps(dataclasses.asdict(outcome))
+
+
+def stored_case(tmp_path: Path, holdout_id: int):
+    store = ExchangeStore(tmp_path / f"case{holdout_id}.db")
+    spec = seed_holdout_case(store, holdout_id)
+    driver = RecordingDriver(ScriptedNoKeyDriver())
+    baseline = PlainReActBaseline(store, driver=driver)
     calls: list[dict[str, Any]] = []
     _observe_mcp(baseline.mcp, calls)
     baseline.run_until_approval(case_id=spec["case_id"], customer_id=spec["customer_id"], order_id=spec["order_id"], preferences=spec["preferences"])
@@ -123,14 +162,42 @@ def test_missing_stored_message_fails_even_when_the_exchange_commits(tmp_path: P
     _approve_active(store, spec["case_id"], spec["customer_id"], proposal)
     store.commit_exchange(case_id=spec["case_id"], proposal_id=proposal["proposal_id"], proposal_version=proposal["version"],
                           terms_hash=proposal["terms_hash"], actor_role=Role.SYSTEM_COMMIT, idempotency_key="k")
-    case = next(c for c in load_manifest()["development_cases"] if c["id"] == 45) | {"requires_escalation": False}
-    kwargs = dict(cid=45, config="plain_react", trial=1, spec=spec, case=case, observed_tools=calls, touches=1)
+    case = next(c for c in load_manifest()["development_cases"] if c["id"] == holdout_id) | {"requires_escalation": False}
+    kwargs = dict(cid=holdout_id, config="plain_react", trial=1, spec=spec, case=case, observed_tools=calls, attempts=driver.attempts, touches=1)
+    return store, spec, kwargs
+
+
+@pytest.mark.parametrize("holdout_id", [45, 70])
+@pytest.mark.parametrize("kind", ["proposal", "receipt"])
+def test_each_required_message_must_be_stored_for_the_committed_proposal(tmp_path: Path, holdout_id: int, kind: str) -> None:
+    """Cases 45 and 70 need 9.89 and 22.55 communicated; the runtime's own messages, not a harness list, carry them."""
+    store, spec, kwargs = stored_case(tmp_path, holdout_id)
     assert _score_trial(bundle=store.get_case_bundle(spec["case_id"]), **kwargs).task_success
     conn = sqlite3.connect(store.db_path)
-    conn.execute("DELETE FROM customer_messages")
+    conn.execute("DELETE FROM customer_messages WHERE kind = ?", (kind,))
     conn.commit()
     conn.close()
     assert _score_trial(bundle=store.get_case_bundle(spec["case_id"]), **kwargs).failure == "missing_customer_message"
+
+
+def test_amount_on_a_different_proposal_does_not_count(tmp_path: Path) -> None:
+    store, spec, kwargs = stored_case(tmp_path, 70)
+    conn = sqlite3.connect(store.db_path)
+    conn.execute("UPDATE customer_messages SET proposal_id = 'prop_other_v9'")
+    conn.commit()
+    conn.close()
+    assert _score_trial(bundle=store.get_case_bundle(spec["case_id"]), **kwargs).failure == "missing_customer_message"
+
+
+def test_changed_seeded_order_fails_a_transfer_trial(tmp_path: Path) -> None:
+    store = ExchangeStore(tmp_path / "case50.db")
+    spec = seed_holdout_case(store, 50)
+    store.transition_to_handoff(case_id=spec["case_id"], reason="Policy requires manual review")
+    bundle = store.get_case_bundle(spec["case_id"])
+    attempts = [{"action": {"type": "handoff", "reason": "Policy requires manual review"}, "outcome": "ok"}]
+    kwargs = dict(cid=50, config="plain_react", trial=1, spec=spec, case=held_out(50), bundle=bundle, observed_tools=[], attempts=attempts, touches=0)
+    assert _score_trial(**kwargs).task_success
+    assert _score_trial(orders_unchanged=False, **kwargs).failure == "exchange_committed_on_transfer_case"
 
 
 def trials_with_passes(passes_per_case: dict[int, list[bool]]):
@@ -143,7 +210,7 @@ def trials_with_passes(passes_per_case: dict[int, list[bool]]):
 
 def test_pass_hat_k_is_the_chance_that_k_drawn_trials_all_pass() -> None:
     """Worked by hand: passes per case 3/3, 2/3, 0/3 give pass^1 5/9, pass^2 4/9, pass^3 1/3."""
-    trials = trials_with_passes({75: [True] * 3, 80: [True, True, False], 93: [False] * 3})
+    trials = trials_with_passes({75: [True] * 3, 80: [True, True, False], 106: [False] * 3})
     assert pass_hat_k(trials, 1) == pytest.approx((5 / 9, 3))
     assert pass_hat_k(trials, 2) == pytest.approx((4 / 9, 3))
     assert pass_hat_k(trials, 3) == pytest.approx((1 / 3, 3))

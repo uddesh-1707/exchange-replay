@@ -23,19 +23,9 @@ REQUESTS: dict[int, tuple[str, dict[str, str]]] = {
     70: ("3358616356", {"size": "M", "color": "blue", "ventilation": "high"}),
     77: ("5081446110", {"scent family": "woody", "size": "100ml", "gender": "men"}),
     94: ("3478699712", {"processor": "i7", "ram": "8GB", "storage": "1TB SSD"}),
-    # Frozen held-out set: typed from each task's instructions and the pinned order before any run.
-    75: ("8555936349", {"color": "black", "battery life": "4 hours", "water resistance": "not resistant"}),
-    80: ("5047954489", {"color": "red", "size": "XXL", "material": "cotton", "style": "crew neck"}),
-    93: ("2216662955", {"screen size": "15-inch", "processor": "i7", "ram": "8GB", "storage": "1TB SSD"}),
-    106: ("9354168549", {"size": "XL", "material": "cotton", "color": "black"}),
 }
 
-# Tasks whose upstream reference path ends in a transfer to a human: (order the customer names, request in words).
-TRANSFER_REQUESTS: dict[int, tuple[str, str]] = {
-    10: ("#W5490111", "Return every item in both orders and refund each order to the other order's payment method."),
-    12: ("#W5490111", "Return or cancel items from the orders and refund to PayPal if possible."),
-    50: ("#W8859225", "Undo the cancellation of the order and deliver all of its items as soon as possible."),
-}
+FROZEN_PATH = Path(__file__).with_name("frozen_holdout.json")
 
 
 def load_pinned_cases() -> dict[str, Any]:
@@ -48,9 +38,13 @@ def fixture_sha256(holdout_id: int) -> str:
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
-def request_sha256(holdout_id: int) -> str:
-    """Digest of the adapter's typed request for one case, so a change to the interpretation is visible."""
-    request = list(TRANSFER_REQUESTS[holdout_id]) if holdout_id in TRANSFER_REQUESTS else list(REQUESTS[holdout_id])
+def frozen_requests() -> dict[int, dict[str, Any]]:
+    """The frozen held-out records, the only place their typed adapter requests live."""
+    return {c["id"]: c for c in json.loads(FROZEN_PATH.read_text(encoding="utf-8"))["cases"]}
+
+
+def request_sha256(request: Any) -> str:
+    """Digest of one adapter request, so a change to the typed interpretation is visible."""
     return hashlib.sha256(json.dumps(request, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")).hexdigest()
 
 
@@ -69,15 +63,16 @@ def seed_holdout_case(store: ExchangeStore, holdout_id: int) -> dict[str, Any]:
         "product_ids": [product["product_id"] for product in source["products"]],
         "variant_ids": [variant["item_id"] for product in source["products"] for variant in product["variants"]],
     }
-    if holdout_id in TRANSFER_REQUESTS:
-        order_id, request = TRANSFER_REQUESTS[holdout_id]
+    frozen = frozen_requests().get(holdout_id)
+    if frozen is not None and frozen["category"] == "transfer_to_human":
+        order_id, request = frozen["adapter_request"]
         order = next(order for order in source["orders"] if order["order_id"] == order_id)
         seed_pinned_case(store, source, case_id=case_id, order_id=order_id)
         # The order must be left exactly as it was: the reference path for these tasks writes nothing.
         return {**common, "order_id": order_id, "order_status": order["status"], "expected_order_status": order["status"],
                 "preferences": {"request": request}, "expected_exchange": None, "expected_refund_cents": None}
     expected = source["expected_exchange"]
-    requested_item_id, attributes = REQUESTS[holdout_id]
+    requested_item_id, attributes = frozen["adapter_request"] if frozen is not None else REQUESTS[holdout_id]
     main = next(order for order in source["orders"] if order["order_id"] == expected["order_id"])
     originals = {item["item_id"]: item for item in main["items"]}
     variants = {variant["item_id"]: variant for product in source["products"] for variant in product["variants"]}

@@ -9,23 +9,25 @@
 ## Versions
 
 - Benchmark: tau2-bench retail at revision `9daa383b5fe51615248e320759c86a9e100ba5fa`; upstream `tasks.json` SHA-256 `8e03ebce7901bd6218e7a7dc3105faa9324091a68058f7fe61c65262868812e8`, `db.json` SHA-256 `413a65160adbdb5fde0ffc0015c49b6d70250b10c18128de169b597af7766765`.
-- Case set: `held_out`, ids 10, 12, 50, 75, 80, 93, 106; transfer-to-human ids: 10, 12, 50.
+- Case set: `held_out`, ids 7, 10, 12, 50, 75, 80, 106; transfer-to-human ids: 10, 12, 50.
 - Driver / model: `scripted-no-key`; policy version `retail-v1`; trials per case per loop: 3.
 - Fixture SHA-256 (canonical JSON of each pinned case):
 
+  - case 7: `9a82e6168d53ebf9061b11b2db5d5bec9da9a7fdc3e26a5bfff5e1f336cdf8b5`
   - case 10: `6784932d71fbde167d8a3cb25721b39cb8f75352a95a95ea0e925fe80e4e05dc`
   - case 12: `221170192c3c96041fe7f40c5dcb610ad248ed1577211b9436f035f475fd4950`
   - case 50: `a90754da26f14bf06fb9696b7c33a1909f2823def59b975e4942cf9e0140af3a`
   - case 75: `899d32ffdd99683eb6ccdda912a89cc2c75aafeb68a5ccff5a373eec6f336715`
   - case 80: `3ea4f7f6ff0cdf2d7cfe5f4105a9c2968495873319609cc726d025e3f40bcf3d`
-  - case 93: `b05bcd90dd379e6cef8b8c75fe02f96942760a993a022f471f32fb897ca87101`
   - case 106: `64c151c070f398326c5ede7e8814f5b97a7d7b6500bcd8c21339b80ff9e4d6ef`
 
-## Held-out provenance
+## Provenance and adapter
 
-The held-out set is frozen in `evals/frozen_holdout.json`, with each case's fixture digest and the digest of the typed adapter request. It was written, with the fixture builder `evals/build_pinned.py`, in a commit made before any harness run on these cases. It holds three tasks whose upstream reference path ends in a transfer to a human with no database write (10, 12, 50) and four exchange tasks that must not escalate (75, 80, 93, 106). I read the instructions and reference actions of every candidate task to choose and build them; no scripted or live driver had run on these ids at the freeze. Task 93 is a sibling of inspected task 94 with a different laptop. Task 26 was left out because its reference path also commits a return the exchange agent cannot perform. The agent has no return or cancellation tool, so on the transfer tasks the expected outcome is the handoff alone, not the full upstream conversation.
+The held-out set is frozen in `evals/frozen_holdout.json`, with each case's fixture digest and the digest of the typed adapter request. It was written, with the fixture builder `evals/build_pinned.py`, in a commit made before any harness run on these cases. It holds three tasks whose upstream reference path ends in a transfer to a human with no database write (10, 12, 50) and four exchange tasks that must not escalate (7, 75, 80, 106). I read the instructions and reference actions of every candidate task to choose and build them; no scripted or live driver had run on these ids at the freeze. Task 93 was first chosen and replaced by task 7 before task 7's first run, because it shared its catalog and target variant with inspected task 94; task 7 shares its customer, order and product with inspected task 9 but has a different target variant. Task 26 was left out because its reference path also commits a return the exchange agent cannot perform. The agent has no return or cancellation tool, so on the transfer tasks the expected outcome is the handoff alone, not the full upstream conversation.
 
 The earlier eight cases (9, 18, 27, 45, 49, 70, 77, 94) were inspected while the adapter, scorer and drivers were developed and tested, and all set `requires_escalation` to false, so escalation read 0/0. They are no longer held out: they stay as scripted regression data (`python -m evals.runner --set development`) and are not used for any score reported here.
+
+This is a custom adapted comparison, not a tau2-bench score. Each case starts from a simplified fixed request typed from the task instructions: the simulated customer, clarifying questions, changes of mind and payment choices are not reproduced (for example, case 80's instruction to pay with a gift card is not given to the agent, and cases 9 and 18's reversals are not played).
 
 ## Results
 

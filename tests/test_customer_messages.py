@@ -4,6 +4,7 @@ Source: the evaluation task (b). The policy has the agent state the price differ
 confirms, and tau2-bench tasks 45 and 70 require the amounts 9.89 and 22.55 to be communicated.
 """
 
+import sqlite3
 from pathlib import Path
 
 from evals.fixtures import seed_holdout_case
@@ -11,7 +12,7 @@ from evals.runner import _approve_active
 from exchange_replay.agent.baseline import PlainReActBaseline
 from exchange_replay.domain.db import ExchangeStore
 from exchange_replay.domain.faults import DemoFaultAdapter
-from exchange_replay.domain.models import Role
+from exchange_replay.domain.models import DecisionKind, Role
 from exchange_replay.fixtures.case0 import (
     CASE0_CUSTOMER_ID,
     CASE0_ID,
@@ -20,6 +21,8 @@ from exchange_replay.fixtures.case0 import (
     KBD_NO_BACKLIGHT,
     seed_case0,
 )
+
+HANDOFF_TEXT = "I cannot complete this request myself, so I am transferring you to a human agent."
 
 
 def commit(store: ExchangeStore, case_id: str, proposal: dict, key: str):
@@ -95,5 +98,53 @@ def test_handoff_tells_the_customer_a_human_takes_over(tmp_path: Path) -> None:
     assert out == {"status": "escalated", "reason": "Order ineligible", "steps": 2}
     messages = store.get_case_bundle(spec["case_id"])["customer_messages"]
     assert [m["kind"] for m in messages] == ["handoff"]
-    assert messages[0]["text"] == ("I cannot complete this request myself, so I am transferring you to a human agent. "
-                                   "Reason: Order ineligible.")
+    assert messages[0]["text"] == HANDOFF_TEXT
+
+
+def proposed_case0(tmp_path: Path) -> tuple[ExchangeStore, dict]:
+    store = ExchangeStore(tmp_path / "case0.db")
+    seed_case0(store)
+    PlainReActBaseline(store).run_until_approval(
+        case_id=CASE0_ID, customer_id=CASE0_CUSTOMER_ID, order_id=CASE0_ORDER_ID, preferences=CASE0_PREFERENCES)
+    return store, store.get_case_bundle(CASE0_ID)["proposals"][0]
+
+
+def decide(store: ExchangeStore, proposal: dict, role: Role, actor: str, decision: DecisionKind) -> None:
+    store.record_decision(
+        case_id=CASE0_ID, proposal_id=proposal["proposal_id"], proposal_version=proposal["version"],
+        terms_hash=proposal["terms_hash"], actor_role=role, actor_id=actor, decision=decision)
+
+
+def test_customer_decline_tells_the_customer_a_human_takes_over(tmp_path: Path) -> None:
+    store, proposal = proposed_case0(tmp_path)
+    decide(store, proposal, Role.CUSTOMER, CASE0_CUSTOMER_ID, DecisionKind.CUSTOMER_DECLINE)
+    messages = store.get_case_bundle(CASE0_ID)["customer_messages"]
+    assert [(m["kind"], m["text"]) for m in messages[1:]] == [("handoff", HANDOFF_TEXT)]
+
+
+def test_supervisor_rejection_tells_the_customer_a_human_takes_over(tmp_path: Path) -> None:
+    store, proposal = proposed_case0(tmp_path)
+    decide(store, proposal, Role.CUSTOMER, CASE0_CUSTOMER_ID, DecisionKind.CUSTOMER_CONFIRM)
+    decide(store, proposal, Role.SUPERVISOR, "sup_test", DecisionKind.SUPERVISOR_REJECT)
+    messages = store.get_case_bundle(CASE0_ID)["customer_messages"]
+    assert [(m["kind"], m["text"]) for m in messages[1:]] == [("handoff", HANDOFF_TEXT)]
+
+
+def test_commit_that_ends_in_handoff_sends_the_handoff_notice_and_no_receipt(tmp_path: Path) -> None:
+    store, proposal = proposed_case0(tmp_path)
+    _approve_active(store, CASE0_ID, CASE0_CUSTOMER_ID, proposal)
+    with store._connect() as conn:
+        conn.execute("UPDATE orders SET status = 'cancelled' WHERE order_id = ?", (CASE0_ORDER_ID,))
+    result = commit(store, CASE0_ID, proposal, "ineligible")
+    bundle = store.get_case_bundle(CASE0_ID)
+    assert not result.committed and bundle["case"]["status"] == "manual_handoff"
+    assert [m["kind"] for m in bundle["customer_messages"]] == ["proposal", "handoff"]
+
+
+def test_read_only_snapshot_from_before_customer_messages_still_loads(tmp_path: Path) -> None:
+    store, _ = proposed_case0(tmp_path)
+    db_path = tmp_path / "case0.db"
+    with sqlite3.connect(db_path) as conn:
+        conn.execute("DROP TABLE customer_messages")
+    legacy = ExchangeStore(db_path, read_only=True)
+    assert legacy.get_case_bundle(CASE0_ID)["customer_messages"] == []

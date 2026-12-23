@@ -253,6 +253,12 @@ class ExchangeStore:
             (f"msg_{uuid.uuid4().hex[:12]}", case_id, proposal_id, kind, text, iso_now(now)),
         )
 
+    @classmethod
+    def _handoff_notice(cls, conn: sqlite3.Connection, *, case_id: str, proposal_id: str | None, now: datetime | None = None) -> None:
+        # Internal handoff reasons can quote store errors, so the customer never sees them.
+        cls._message(conn, case_id=case_id, proposal_id=proposal_id, kind="handoff", now=now,
+                     text="I cannot complete this request myself, so I am transferring you to a human agent.")
+
     @staticmethod
     def _settlement_text(refund_cents: int, payment_masked: str) -> str:
         amount = f"${abs(refund_cents) // 100}.{abs(refund_cents) % 100:02d}"
@@ -617,6 +623,7 @@ class ExchangeStore:
                         details={"decision": decision},
                         now=current_time,
                     )
+                    self._handoff_notice(conn, case_id=case_id, proposal_id=proposal_id, now=current_time)
                 elif decision == DecisionKind.CUSTOMER_CONFIRM:
                     conn.execute(
                         "UPDATE proposals SET status = ? WHERE proposal_id = ?",
@@ -732,6 +739,8 @@ class ExchangeStore:
                         "UPDATE cases SET status = ?, updated_at = ? WHERE case_id = ?",
                         (next_case_status, iso_now(current_time), case_id),
                     )
+                    if next_case_status == CaseStatus.MANUAL_HANDOFF:
+                        self._handoff_notice(conn, case_id=case_id, proposal_id=proposal_id, now=current_time)
                 self._audit(
                     conn,
                     case_id=case_id,
@@ -1044,10 +1053,7 @@ class ExchangeStore:
                 actor_role=Role.AGENT,
                 reason=reason,
             )
-            self._message(
-                conn, case_id=case_id, proposal_id=None, kind="handoff",
-                text=f"I cannot complete this request myself, so I am transferring you to a human agent. Reason: {reason}.",
-            )
+            self._handoff_notice(conn, case_id=case_id, proposal_id=None)
             return True
 
     def claim_case_start(self, *, case_id: str) -> dict[str, Any]:
@@ -1185,12 +1191,16 @@ class ExchangeStore:
                     (case_id,),
                 ).fetchall()
             ]
-            messages = [
-                dict(r) for r in conn.execute(
-                    "SELECT message_id, proposal_id, kind, text, created_at FROM customer_messages "
-                    "WHERE case_id = ? ORDER BY created_at ASC, rowid ASC", (case_id,),
-                ).fetchall()
-            ]
+            try:
+                messages = [
+                    dict(r) for r in conn.execute(
+                        "SELECT message_id, proposal_id, kind, text, created_at FROM customer_messages "
+                        "WHERE case_id = ? ORDER BY created_at ASC, rowid ASC", (case_id,),
+                    ).fetchall()
+                ]
+            except sqlite3.OperationalError:
+                # A read-only snapshot taken before this table existed is never migrated; it has no messages.
+                messages = []
             return {
                 "customer_messages": messages,
                 "case": dict(case_row),

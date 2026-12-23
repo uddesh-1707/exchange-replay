@@ -94,8 +94,8 @@ def main() -> int:
     tasks = {t["id"]: t for t in json.loads(tasks_bytes)}
     db = json.loads(db_bytes)
     manifest = json.loads(Path(__file__).with_name("manifest.json").read_text(encoding="utf-8"))
-    frozen = json.loads(Path(__file__).with_name("frozen_holdout.json").read_text(encoding="utf-8"))
-    wanted = [str(c["id"]) for c in manifest["cases"]] + [str(c["id"]) for c in frozen["cases"]]
+    frozen = json.loads(Path(__file__).with_name(manifest["held_out_file"]).read_text(encoding="utf-8"))
+    wanted = [str(c["id"]) for c in manifest["development_cases"]] + [str(c["id"]) for c in frozen["cases"]]
     bad = 0
     for case_id in wanted:
         built = build_case(tasks[case_id], db)

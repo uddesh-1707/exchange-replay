@@ -9,20 +9,16 @@ from pathlib import Path
 
 import pytest
 
+import evals.runner as runner
 from evals.build_pinned import PINNED_REVISION
-from evals.fixtures import load_pinned_cases
-from evals.runner import (
-    HELD_OUT_NOTE,
-    PREVIOUS_SET_NOTE,
-    load_frozen_holdout,
-    load_manifest,
-    main,
-    render_report,
-    run_offline_harness,
-    select_cases,
-)
+from evals.fixtures import frozen_requests, load_pinned_cases, seed_holdout_case
+from evals.runner import load_frozen_holdout, load_manifest, main, render_report, run_offline_harness, select_cases
+from exchange_replay.domain.db import ExchangeStore
+from tests.chat_fakes import ScriptedPolicyChatModel
 
 INSPECTED_IDS = [9, 18, 27, 45, 49, 70, 77, 94]
+HELD_OUT_IDS = [7, 10, 12, 50, 75, 80, 106]
+PROVIDER_KEYS = ("ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GOOGLE_API_KEY")
 
 
 def test_frozen_holdout_is_fresh_and_has_transfer_and_non_transfer_cases() -> None:
@@ -30,36 +26,55 @@ def test_frozen_holdout_is_fresh_and_has_transfer_and_non_transfer_cases() -> No
     frozen = load_frozen_holdout(manifest)
     ids = [c["id"] for c in frozen["cases"]]
     assert manifest["pinned_revision"] == frozen["pinned_revision"] == PINNED_REVISION == "9daa383b5fe51615248e320759c86a9e100ba5fa"
-    assert ids == [10, 12, 50, 75, 80, 93, 106]
+    assert ids == HELD_OUT_IDS
     assert not set(ids) & set(INSPECTED_IDS + manifest["train_debug_case_ids"])
+    assert "93" not in load_pinned_cases()["cases"]
     assert {c["id"] for c in frozen["cases"] if c["requires_escalation"]} == {10, 12, 50}
-    assert {c["id"] for c in frozen["cases"] if not c["requires_escalation"]} == {75, 80, 93, 106}
+    assert {c["id"] for c in frozen["cases"] if not c["requires_escalation"]} == {7, 75, 80, 106}
     assert frozen["upstream_tasks_sha256"] == load_pinned_cases()["source_tasks_sha256"]
     assert frozen["upstream_db_sha256"] == load_pinned_cases()["source_db_sha256"]
 
 
 def test_inspected_cases_are_kept_as_development_data_not_held_out() -> None:
     manifest = load_manifest()
-    assert manifest["development_case_ids"] == INSPECTED_IDS
-    assert "held_out_exchange_case_ids" not in manifest
+    assert [c["id"] for c in manifest["development_cases"]] == INSPECTED_IDS
+    assert "held_out_exchange_case_ids" not in manifest and "development_case_ids" not in manifest
     assert all(c["split"] == "development_inspected" for c in manifest["development_cases"])
 
 
-def test_a_changed_fixture_or_request_digest_is_refused(tmp_path: Path) -> None:
+def manifest_with_edited_first_case(tmp_path: Path, edit) -> dict:
     manifest = load_manifest()
     frozen = load_frozen_holdout(manifest)
-    frozen["cases"][0]["fixture_sha256"] = "0" * 64
+    edit(frozen["cases"][0])
     copy = tmp_path / "frozen_holdout.json"
     copy.write_text(json.dumps(frozen), encoding="utf-8")
-    manifest["held_out_file"] = str(copy)
-    with pytest.raises(ValueError, match="digest mismatch for case 10"):
+    return {**manifest, "held_out_file": str(copy)}
+
+
+def test_a_changed_fixture_digest_is_refused(tmp_path: Path) -> None:
+    manifest = manifest_with_edited_first_case(tmp_path, lambda c: c.update(fixture_sha256="0" * 64))
+    with pytest.raises(ValueError, match="fixture digest mismatch for case 7"):
         select_cases(manifest, "held_out")
+
+
+def test_a_request_edited_without_its_digest_is_refused(tmp_path: Path) -> None:
+    manifest = manifest_with_edited_first_case(tmp_path, lambda c: c["adapter_request"][1].update({"brightness": "high"}))
+    with pytest.raises(ValueError, match="request digest mismatch for case 7"):
+        select_cases(manifest, "held_out")
+
+
+def test_the_seeded_case_uses_the_frozen_request_record(tmp_path: Path) -> None:
+    store = ExchangeStore(tmp_path / "case.db")
+    spec = seed_holdout_case(store, 7)
+    item, attributes = frozen_requests()[7]["adapter_request"]
+    assert spec["preferences"] == {"requested_item_ids": [item], item: attributes}
+    assert attributes["power source"] == ["AC adapter", "battery", "USB"]
 
 
 def test_offline_harness_has_nonzero_escalation_denominators_and_separate_drills() -> None:
     summary = run_offline_harness()
     assert summary["live_model_evaluation"] == "NOT RUN (unauthorized)"
-    assert summary["case_ids"] == [10, 12, 50, 75, 80, 93, 106]
+    assert summary["case_ids"] == HELD_OUT_IDS
     for config in ("plain_react", "guided_recovery"):
         metrics = summary["metrics"][config]
         assert metrics["total_trials"] == 21
@@ -69,37 +84,68 @@ def test_offline_harness_has_nonzero_escalation_denominators_and_separate_drills
         assert set(metrics["pass_hat_k"]) == {"1", "2", "3"}
     assert len(summary["fault_drills"]) == 12
     assert {drill["kind"] for drill in summary["fault_drills"]} == {"stale_stock", "restart"}
-    stale = {d["config"]: sum(x["recovered"] for x in summary["fault_drills"] if x["config"] == d["config"] and x["kind"] == "stale_stock")
-             for d in summary["fault_drills"]}
+    stale = {config: sum(x["recovered"] for x in summary["fault_drills"] if x["config"] == config and x["kind"] == "stale_stock")
+             for config in ("plain_react", "guided_recovery")}
     assert stale == {"plain_react": 0, "guided_recovery": 3}
 
 
 def test_development_set_still_runs_with_communications_now_emitted() -> None:
     summary = run_offline_harness(case_set="development", drills=False)
-    plain = summary["trials"]["plain_react"]
-    assert {t["case_id"] for t in plain if not t["task_success"]} == set()
+    assert [t["case_id"] for t in summary["trials"]["plain_react"] if not t["task_success"]] == []
     assert summary["metrics"]["plain_react"]["appropriate_escalation"] == "0/0"
 
 
 def test_report_labels_scripted_results_and_live_not_run() -> None:
-    report = render_report(run_offline_harness(drills=False), held_out_note=HELD_OUT_NOTE, previous_set_note=PREVIOUS_SET_NOTE)
+    report = render_report(run_offline_harness(drills=False))
     assert "Live model evaluation: NOT RUN (unauthorized)" in report
     assert "not model scores" in report
     assert "| Appropriate escalation (transfer cases) | 9/9 = 1.00 | 9/9 = 1.00 |" in report
     assert "| pass^3 |" in report and "pass^4" in report
     assert "No model trial ran" in report
+    assert "gift card" in report
 
 
-def test_live_run_is_refused_without_spend_approval_and_without_a_key(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
-    for var in ("ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GOOGLE_API_KEY"):
+def test_development_report_does_not_claim_untouched_cases() -> None:
+    report = render_report(run_offline_harness(case_set="development", drills=False))
+    assert "frozen in `evals/frozen_holdout.json`" not in report
+    assert "not held-out data" in report and "none of its cases is untouched" in report
+
+
+def test_live_run_is_refused_without_approval_with_bad_trial_counts_and_without_a_key(
+        monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    for var in PROVIDER_KEYS:
         monkeypatch.setenv(var, "present-but-not-approved")
     assert main(["--live"]) == 2
     assert "NOT RUN (no spend approval given)" in capsys.readouterr().out
-    assert main(["--live", "--spend-approval", "card-x", "--trials", "5"]) == 2
-    assert "separate spend approval" in capsys.readouterr().out
-    for var in ("ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GOOGLE_API_KEY"):
+    assert main(["--live", "--spend-approval", ""]) == 2
+    assert "no spend approval given" in capsys.readouterr().out
+    for trials, text in (("5", "separate spend approval"), ("4", "only 3 or 5"), ("7", "only 3 or 5"), ("0", "only 3 or 5")):
+        assert main(["--live", "--spend-approval", "card-x", "--trials", trials]) == 2
+        assert text in capsys.readouterr().out
+    for var in PROVIDER_KEYS:
         monkeypatch.delenv(var)
     monkeypatch.setenv("EXCHANGE_REPLAY_MODEL_PROVIDER", "anthropic")
-    monkeypatch.setenv("EXCHANGE_REPLAY_MODEL_NAME", "some-model")
+    monkeypatch.setenv("EXCHANGE_REPLAY_MODEL_NAME", "stand-in")
     assert main(["--live", "--spend-approval", "card-x"]) == 2
-    assert "NOT RUN (ANTHROPIC_API_KEY is not set)" in capsys.readouterr().out
+    assert "ANTHROPIC_API_KEY" in capsys.readouterr().out
+
+
+def test_configured_model_matrix_runs_both_loops_to_a_model_labeled_report(
+        monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """A no-network stand-in chat model drives all 42 trials; one provider failure is a run error and lowers pass^k."""
+    monkeypatch.setattr(runner, "build_chat_model", lambda provider, name: ScriptedPolicyChatModel(fail_on={5}))
+    monkeypatch.setenv("EXCHANGE_REPLAY_MODEL_PROVIDER", "anthropic")
+    monkeypatch.setenv("EXCHANGE_REPLAY_MODEL_NAME", "stand-in")
+    summary_path, report_path = tmp_path / "summary.json", tmp_path / "report.md"
+    assert main(["--live", "--spend-approval", "card-x", "--json", str(summary_path), "--report", str(report_path),
+                 "--replay-dir", str(tmp_path / "replays")]) == 0
+    summary = json.loads(summary_path.read_text(encoding="utf-8"))
+    report = report_path.read_text(encoding="utf-8")
+    failed = [(config, t["case_id"], t["failure"]) for config, rows in summary["trials"].items() for t in rows if not t["task_success"]]
+    assert [(config, failure) for config, _, failure in failed] == [("plain_react", "run_error")]
+    assert summary["metrics"]["plain_react"]["errors"] == 1 and summary["metrics"]["guided_recovery"]["errors"] == 0
+    assert "anthropic/stand-in" in report
+    assert "| Run errors | 1/21 | 0/21 |" in report
+    assert "| pass^3 | 0.86 over 7 cases | 1.00 over 7 cases |" in report
+    exported = summary_path.read_text(encoding="utf-8")
+    assert not any(raw in exported for raw in ("chen_smith_8425", "#W8859225"))
