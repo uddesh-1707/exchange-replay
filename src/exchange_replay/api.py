@@ -1,0 +1,533 @@
+"""FastAPI application for Exchange Replay supervisor queue, API, and demo replay."""
+
+from __future__ import annotations
+
+import json
+import os
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from fastapi import Cookie, FastAPI, Form, Header, HTTPException, Query, Request
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
+from pydantic import BaseModel
+
+from exchange_replay.agent.graph import ExchangeWorkflowRunner, ModelDriver
+from exchange_replay.agent.live import driver_from_env
+from exchange_replay.domain.db import ExchangeStore
+from exchange_replay.domain.faults import DemoFaultAdapter
+from exchange_replay.domain.models import DecisionKind, DomainGuardError, Role
+from exchange_replay.fixtures.case0 import (
+    CASE0_CUSTOMER_ID,
+    CASE0_ID,
+    CASE0_PREFERENCES,
+    KBD_NO_BACKLIGHT,
+    seed_case0,
+)
+from exchange_replay.tracing import TraceManager
+from exchange_replay.ui import render_queue_page
+
+
+@dataclass(frozen=True)
+class CapabilityPrincipal:
+    role: Role
+    actor_id: str
+    allowed_customer_id: str | None = None
+
+
+class DecisionRequest(BaseModel):
+    proposal_id: str
+    proposal_version: int
+    terms_hash: str
+    actor_id: str | None = None
+    reason: str = ""
+
+
+class CommitRequest(BaseModel):
+    proposal_id: str
+    proposal_version: int
+    terms_hash: str
+    idempotency_key: str
+
+
+# The demo case states its requested items and preferences up front; other cases carry none.
+_CASE_PREFERENCES = {CASE0_ID: CASE0_PREFERENCES}
+
+
+class StockFaultRequest(BaseModel):
+    variant_id: str = KBD_NO_BACKLIGHT
+    available: bool = False
+    case_id: str | None = CASE0_ID
+
+
+def create_app(
+    db_path: str | Path | None = None,
+    checkpoint_db_path: str | Path | None = None,
+    seed_demo: bool = True,
+    read_only: bool | None = None,
+    driver: ModelDriver | None = None,
+    principal_tokens: dict[Role, str] | None = None,
+    public_demo: bool = False,
+) -> FastAPI:
+    """Create a FastAPI app backed by SQLite store, LangGraph checkpoint runner, and OTEL tracing.
+
+    ``principal_tokens`` replaces the environment's capability tokens; ``public_demo`` draws the
+    hosted replay's banner and role buttons in place of the token field.
+    """
+    data_dir = Path(os.environ.get("EXCHANGE_REPLAY_DATA_DIR", ".local_data"))
+    data_dir.mkdir(parents=True, exist_ok=True)
+    resolved_db = Path(db_path) if db_path else data_dir / "exchange.db"
+    resolved_ckpt = Path(checkpoint_db_path) if checkpoint_db_path else data_dir / "checkpoints.db"
+    resolved_read_only = (
+        read_only if read_only is not None else os.environ.get("EXCHANGE_REPLAY_READ_ONLY", "0") == "1"
+    )
+
+    tokens = principal_tokens or {
+        Role.CUSTOMER: os.environ.get("EXCHANGE_REPLAY_CUSTOMER_TOKEN", "cap_customer_local"),
+        Role.SUPERVISOR: os.environ.get("EXCHANGE_REPLAY_SUPERVISOR_TOKEN", "cap_supervisor_local"),
+        Role.DEMO_FAULT: os.environ.get("EXCHANGE_REPLAY_FAULT_TOKEN", "cap_demo_fault_local"),
+        Role.AGENT: os.environ.get("EXCHANGE_REPLAY_AGENT_TOKEN", "cap_agent_local"),
+    }
+    principals: dict[str, CapabilityPrincipal] = {
+        tokens[Role.CUSTOMER]: CapabilityPrincipal(
+            role=Role.CUSTOMER,
+            actor_id=CASE0_CUSTOMER_ID,
+            allowed_customer_id=CASE0_CUSTOMER_ID,
+        ),
+        tokens[Role.SUPERVISOR]: CapabilityPrincipal(role=Role.SUPERVISOR, actor_id="sup_local"),
+        tokens[Role.DEMO_FAULT]: CapabilityPrincipal(role=Role.DEMO_FAULT, actor_id="demo_fault_local"),
+        tokens[Role.AGENT]: CapabilityPrincipal(role=Role.AGENT, actor_id="agent_local"),
+    }
+
+    store = ExchangeStore(resolved_db, read_only=resolved_read_only)
+    if seed_demo and not resolved_read_only:
+        seed_case0(store)
+    tracer = TraceManager(store=store)
+    runner = ExchangeWorkflowRunner(
+        store=store,
+        checkpoint_db_path=str(resolved_ckpt),
+        tracer=tracer,
+        driver=driver or (None if resolved_read_only else driver_from_env(data_dir=data_dir)),
+    )
+    faults = DemoFaultAdapter(store)
+
+    app = FastAPI(title="Exchange Replay", version="0.1.0")
+    app.state.store = store
+    app.state.runner = runner
+    app.state.tracer = tracer
+    app.state.faults = faults
+
+    @app.middleware("http")
+    async def guard_browser_forms(request: Request, call_next: Any) -> Any:
+        if request.method == "POST" and request.url.path.startswith("/ui/"):
+            expected = f"{request.url.scheme}://{request.url.netloc}"
+            if request.headers.get("origin") != expected:
+                return JSONResponse(status_code=403, content={"detail": "Same-origin form submission required"})
+        return await call_next(request)
+
+    def _require_principal(
+        token: str | None,
+        allowed_roles: set[Role] | None = None,
+    ) -> CapabilityPrincipal:
+        if not token or token not in principals:
+            raise HTTPException(
+                status_code=401,
+                detail={"code": "missing_or_invalid_capability", "message": "Valid capability token is required"},
+            )
+        principal = principals[token]
+        if allowed_roles is not None and principal.role not in allowed_roles:
+            raise HTTPException(
+                status_code=403,
+                detail={"code": "forbidden_role", "message": f"Role {principal.role} is not permitted"},
+            )
+        return principal
+
+    def _enforce_case_ownership(case_id: str, principal: CapabilityPrincipal, claimed_actor_id: str | None) -> None:
+        if claimed_actor_id is not None and claimed_actor_id != principal.actor_id:
+            raise HTTPException(
+                status_code=403,
+                detail={"code": "actor_identity_mismatch", "message": "Supplied actor_id does not match capability"},
+            )
+        if principal.role == Role.CUSTOMER:
+            bundle = store.get_case_bundle(case_id)
+            if bundle["case"]["customer_id"] != principal.allowed_customer_id:
+                raise HTTPException(
+                    status_code=403,
+                    detail={"code": "customer_ownership_mismatch", "message": "Customer does not own this case"},
+                )
+
+    def _handle_domain_error(exc: DomainGuardError) -> HTTPException:
+        return HTTPException(status_code=exc.status_code, detail={"code": exc.code, "message": exc.message})
+
+    @app.get("/health")
+    def health() -> dict[str, Any]:
+        return {"status": "ok", "read_only": store.read_only}
+
+    @app.get("/", response_class=HTMLResponse)
+    def queue_home(
+        case_id: str | None = Query(default=CASE0_ID),
+        exr_cap_token: str | None = Cookie(default=None),
+    ) -> str:
+        cases = store.list_cases()
+        selected = None
+        if case_id:
+            try:
+                selected = store.get_case_bundle(case_id)
+            except DomainGuardError:
+                selected = None
+        principal = principals.get(exr_cap_token or "")
+        return render_queue_page(
+            cases,
+            selected,
+            session_role=str(principal.role) if principal else None,
+            session_customer_id=principal.allowed_customer_id if principal else None,
+            read_only=store.read_only,
+            public_demo=public_demo,
+        )
+
+    @app.post("/ui/session")
+    def ui_set_session(cap_token: str = Form(...), case_id: str = Form(default=CASE0_ID)) -> RedirectResponse:
+        _require_principal(cap_token)
+        resp = RedirectResponse(url=f"/?case_id={case_id}", status_code=303)
+        resp.set_cookie(key="exr_cap_token", value=cap_token, httponly=True, samesite="lax")
+        return resp
+
+    @app.get("/api/cases")
+    def list_cases() -> list[dict[str, Any]]:
+        return store.list_cases()
+
+    @app.get("/api/cases/{case_id}")
+    def get_case(case_id: str) -> dict[str, Any]:
+        try:
+            return store.get_case_bundle(case_id)
+        except DomainGuardError as exc:
+            raise _handle_domain_error(exc)
+
+    @app.post("/api/cases/{case_id}/start")
+    def start_case(
+        case_id: str,
+        x_capability_token: str | None = Header(default=None),
+    ) -> dict[str, Any]:
+        _require_principal(x_capability_token, {Role.SUPERVISOR, Role.AGENT})
+        try:
+            bundle = store.get_case_bundle(case_id)
+            result = runner.start_case(
+                case_id=case_id,
+                customer_id=bundle["case"]["customer_id"],
+                order_id=bundle["case"]["order_id"],
+                preferences=_CASE_PREFERENCES.get(case_id),
+            )
+            return {"case_id": case_id, "graph_state": {k: v for k, v in result.items() if k != "__interrupt__"}}
+        except DomainGuardError as exc:
+            raise _handle_domain_error(exc)
+
+    def _record_decision_route(
+        case_id: str,
+        body: DecisionRequest,
+        decision: DecisionKind,
+        x_capability_token: str | None,
+    ) -> dict[str, Any]:
+        principal = _require_principal(x_capability_token)
+        try:
+            _enforce_case_ownership(case_id, principal, body.actor_id)
+            prop = store.record_decision(
+                case_id=case_id,
+                proposal_id=body.proposal_id,
+                proposal_version=body.proposal_version,
+                terms_hash=body.terms_hash,
+                actor_role=principal.role,
+                actor_id=principal.actor_id,
+                decision=decision,
+                reason=body.reason,
+            )
+        except DomainGuardError as exc:
+            raise _handle_domain_error(exc)
+
+        with tracer.tracer.start_as_current_span(f"api.{decision}") as span:
+            span.set_attribute("case_id", prop["case_id"])
+            span.set_attribute("actor_role", str(principal.role))
+            span.set_attribute("proposal_id", prop["proposal_id"])
+            span.set_attribute("proposal_version", int(prop["version"]))
+            span.set_attribute("decision", str(decision))
+        return prop
+
+    @app.post("/api/cases/{case_id}/customer-confirm")
+    def customer_confirm(
+        case_id: str,
+        body: DecisionRequest,
+        x_capability_token: str | None = Header(default=None),
+    ) -> dict[str, Any]:
+        return _record_decision_route(case_id, body, DecisionKind.CUSTOMER_CONFIRM, x_capability_token)
+
+    @app.post("/api/cases/{case_id}/customer-decline")
+    def customer_decline(
+        case_id: str,
+        body: DecisionRequest,
+        x_capability_token: str | None = Header(default=None),
+    ) -> dict[str, Any]:
+        return _record_decision_route(case_id, body, DecisionKind.CUSTOMER_DECLINE, x_capability_token)
+
+    @app.post("/api/cases/{case_id}/supervisor-approve")
+    def supervisor_approve(
+        case_id: str,
+        body: DecisionRequest,
+        x_capability_token: str | None = Header(default=None),
+    ) -> dict[str, Any]:
+        return _record_decision_route(case_id, body, DecisionKind.SUPERVISOR_APPROVE, x_capability_token)
+
+    @app.post("/api/cases/{case_id}/supervisor-reject")
+    def supervisor_reject(
+        case_id: str,
+        body: DecisionRequest,
+        x_capability_token: str | None = Header(default=None),
+    ) -> dict[str, Any]:
+        return _record_decision_route(case_id, body, DecisionKind.SUPERVISOR_REJECT, x_capability_token)
+
+    @app.post("/api/cases/{case_id}/resume")
+    def resume_case(
+        case_id: str,
+        simulate_post_commit_crash: bool = False,
+        x_capability_token: str | None = Header(default=None),
+    ) -> dict[str, Any]:
+        allowed = {Role.DEMO_FAULT} if simulate_post_commit_crash else {Role.SUPERVISOR}
+        _require_principal(x_capability_token, allowed)
+        try:
+            result = runner.resume_case(case_id=case_id, simulate_post_commit_crash=simulate_post_commit_crash)
+            return {"case_id": case_id, "outcome": result.get("outcome"), "receipt_id": result.get("receipt_id")}
+        except DomainGuardError as exc:
+            raise _handle_domain_error(exc)
+
+    @app.post("/api/cases/{case_id}/commit")
+    def commit_case(
+        case_id: str,
+        body: CommitRequest,
+        x_capability_token: str | None = Header(default=None),
+    ) -> JSONResponse:
+        principal = _require_principal(x_capability_token, {Role.SUPERVISOR})
+        try:
+            res = store.commit_exchange(
+                case_id=case_id,
+                proposal_id=body.proposal_id,
+                proposal_version=body.proposal_version,
+                terms_hash=body.terms_hash,
+                actor_role=principal.role,
+                idempotency_key=body.idempotency_key,
+            )
+        except DomainGuardError as exc:
+            raise _handle_domain_error(exc)
+
+        with tracer.tracer.start_as_current_span("api.commit_exchange") as span:
+            span.set_attribute("case_id", case_id)
+            span.set_attribute("proposal_id", body.proposal_id)
+            span.set_attribute("proposal_version", body.proposal_version)
+            span.set_attribute("commit.committed", res.committed)
+            span.set_attribute("commit.idempotent_replay", res.idempotent_replay)
+            if res.receipt:
+                span.set_attribute("receipt_id", res.receipt.receipt_id)
+            if res.blocked_reason:
+                span.set_attribute("commit.blocked_reason", res.blocked_reason)
+
+        if not res.committed:
+            return JSONResponse(
+                status_code=409,
+                content={
+                    "committed": False,
+                    "blocked_reason": res.blocked_reason,
+                    "order_status": res.order_status,
+                    "details": res.details,
+                },
+            )
+        return JSONResponse(
+            status_code=200,
+            content={
+                "committed": True,
+                "idempotent_replay": res.idempotent_replay,
+                "receipt": res.receipt.__dict__ if res.receipt else None,
+                "order_status": res.order_status,
+            },
+        )
+
+    @app.post("/api/demo/stock-fault")
+    def trigger_stock_fault(
+        body: StockFaultRequest,
+        x_capability_token: str | None = Header(default=None),
+    ) -> dict[str, Any]:
+        principal = _require_principal(x_capability_token, {Role.DEMO_FAULT})
+        try:
+            return faults.set_variant_availability(
+                variant_id=body.variant_id,
+                available=body.available,
+                actor_role=principal.role,
+                case_id=body.case_id,
+            )
+        except DomainGuardError as exc:
+            raise _handle_domain_error(exc)
+
+    @app.get("/api/cases/{case_id}/trace")
+    def get_trace(case_id: str) -> JSONResponse:
+        try:
+            bundle = store.get_case_bundle(case_id)
+        except DomainGuardError as exc:
+            raise _handle_domain_error(exc)
+        return JSONResponse(content=json.loads(tracer.export_case_json(bundle["case"]["case_id"])))
+
+    # Scoped HTML form handlers (verify capability token from HttpOnly cookie or form, never from public HTML)
+    @app.post("/ui/cases/{case_id}/start")
+    def ui_start(
+        case_id: str,
+        exr_cap_token: str | None = Cookie(default=None),
+        cap_token: str | None = Form(default=None),
+    ) -> RedirectResponse:
+        _require_principal(cap_token or exr_cap_token, {Role.SUPERVISOR, Role.AGENT})
+        try:
+            bundle = store.get_case_bundle(case_id)
+            runner.start_case(
+                case_id=case_id,
+                customer_id=bundle["case"]["customer_id"],
+                order_id=bundle["case"]["order_id"],
+                preferences=_CASE_PREFERENCES.get(case_id),
+            )
+        except DomainGuardError as exc:
+            raise _handle_domain_error(exc)
+        return RedirectResponse(url=f"/?case_id={case_id}", status_code=303)
+
+    def _ui_decision(
+        case_id: str,
+        decision: DecisionKind,
+        allowed_role: Role,
+        proposal_id: str,
+        proposal_version: int,
+        terms_hash: str,
+        token: str | None,
+        reason: str = "",
+    ) -> RedirectResponse:
+        principal = _require_principal(token, {allowed_role})
+        try:
+            _enforce_case_ownership(case_id, principal, None)
+            store.record_decision(
+                case_id=case_id,
+                proposal_id=proposal_id,
+                proposal_version=proposal_version,
+                terms_hash=terms_hash,
+                actor_role=principal.role,
+                actor_id=principal.actor_id,
+                decision=decision,
+                reason=reason,
+            )
+        except DomainGuardError as exc:
+            raise _handle_domain_error(exc)
+        return RedirectResponse(url=f"/?case_id={case_id}", status_code=303)
+
+    @app.post("/ui/cases/{case_id}/customer-confirm")
+    def ui_customer_confirm(
+        case_id: str,
+        proposal_id: str = Form(...),
+        proposal_version: int = Form(...),
+        terms_hash: str = Form(...),
+        exr_cap_token: str | None = Cookie(default=None),
+        cap_token: str | None = Form(default=None),
+    ) -> RedirectResponse:
+        return _ui_decision(
+            case_id,
+            DecisionKind.CUSTOMER_CONFIRM,
+            Role.CUSTOMER,
+            proposal_id,
+            proposal_version,
+            terms_hash,
+            cap_token or exr_cap_token,
+        )
+
+    @app.post("/ui/cases/{case_id}/customer-decline")
+    def ui_customer_decline(
+        case_id: str,
+        proposal_id: str = Form(...),
+        proposal_version: int = Form(...),
+        terms_hash: str = Form(...),
+        exr_cap_token: str | None = Cookie(default=None),
+        cap_token: str | None = Form(default=None),
+    ) -> RedirectResponse:
+        return _ui_decision(
+            case_id,
+            DecisionKind.CUSTOMER_DECLINE,
+            Role.CUSTOMER,
+            proposal_id,
+            proposal_version,
+            terms_hash,
+            cap_token or exr_cap_token,
+            reason="Customer declined in queue",
+        )
+
+    @app.post("/ui/cases/{case_id}/supervisor-approve")
+    def ui_supervisor_approve(
+        case_id: str,
+        proposal_id: str = Form(...),
+        proposal_version: int = Form(...),
+        terms_hash: str = Form(...),
+        exr_cap_token: str | None = Cookie(default=None),
+        cap_token: str | None = Form(default=None),
+    ) -> RedirectResponse:
+        return _ui_decision(
+            case_id,
+            DecisionKind.SUPERVISOR_APPROVE,
+            Role.SUPERVISOR,
+            proposal_id,
+            proposal_version,
+            terms_hash,
+            cap_token or exr_cap_token,
+        )
+
+    @app.post("/ui/cases/{case_id}/supervisor-reject")
+    def ui_supervisor_reject(
+        case_id: str,
+        proposal_id: str = Form(...),
+        proposal_version: int = Form(...),
+        terms_hash: str = Form(...),
+        exr_cap_token: str | None = Cookie(default=None),
+        cap_token: str | None = Form(default=None),
+    ) -> RedirectResponse:
+        return _ui_decision(
+            case_id,
+            DecisionKind.SUPERVISOR_REJECT,
+            Role.SUPERVISOR,
+            proposal_id,
+            proposal_version,
+            terms_hash,
+            cap_token or exr_cap_token,
+            reason="Rejected in supervisor queue",
+        )
+
+    @app.post("/ui/cases/{case_id}/commit")
+    def ui_commit(
+        case_id: str,
+        exr_cap_token: str | None = Cookie(default=None),
+        cap_token: str | None = Form(default=None),
+    ) -> RedirectResponse:
+        _require_principal(cap_token or exr_cap_token, {Role.SUPERVISOR})
+        try:
+            runner.resume_case(case_id=case_id)
+        except DomainGuardError as exc:
+            raise _handle_domain_error(exc)
+        return RedirectResponse(url=f"/?case_id={case_id}", status_code=303)
+
+    @app.post("/ui/demo/stock-fault")
+    def ui_stock_fault(
+        case_id: str = Form(default=CASE0_ID),
+        exr_cap_token: str | None = Cookie(default=None),
+        cap_token: str | None = Form(default=None),
+    ) -> RedirectResponse:
+        principal = _require_principal(cap_token or exr_cap_token, {Role.DEMO_FAULT})
+        try:
+            faults.set_variant_availability(
+                variant_id=KBD_NO_BACKLIGHT,
+                available=False,
+                actor_role=principal.role,
+                case_id=case_id,
+            )
+        except DomainGuardError as exc:
+            raise _handle_domain_error(exc)
+        return RedirectResponse(url=f"/?case_id={case_id}", status_code=303)
+
+    return app
+
+
+app = create_app()
