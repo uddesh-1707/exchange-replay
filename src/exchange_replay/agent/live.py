@@ -155,12 +155,13 @@ class LiveToolCallingDriver:
     def next_action(self, context: dict[str, Any], observations: list[dict[str, Any]]) -> dict[str, Any]:
         case_id = context["case_id"]
         step = self._calls[case_id] = self._calls.get(case_id, 0) + 1
+        # Built before the span opens: a local failure here is not a provider call, so it must leave neither a span nor a count.
+        messages = self._messages(context, observations)
         # The span opens before the provider call so its duration is the real model latency.
         span_cm = self.tracer.tracer.start_as_current_span("model.call") if self.tracer else contextlib.nullcontext()
         with span_cm as span:
             outcome = "ok"
             response: Any = None
-            messages = self._messages(context, observations)  # a local failure here is not a provider call
             self.model_calls += 1
             started = time.perf_counter()
             try:

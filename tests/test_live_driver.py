@@ -310,3 +310,25 @@ def test_live_smoke_without_a_key_exits_not_run_and_leaves_no_directory(
     assert live_smoke.main() == 2
     assert "NOT RUN" in capsys.readouterr().out
     assert list(tmp_path.iterdir()) == []
+
+
+def test_message_preparation_failure_leaves_no_model_span_and_no_count() -> None:
+    """A failure before the provider call must not export a model.call span that SQLite would drop."""
+    from types import SimpleNamespace
+
+    from opentelemetry.sdk.trace import TracerProvider
+    from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+
+    exporter = InMemorySpanExporter()
+    provider = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    driver = LiveToolCallingDriver(ScriptedChatModel([call("find_customer", {"customer_id": "c"})]), model_label="stand-in",
+                                   tracer=SimpleNamespace(tracer=provider.get_tracer("test")))
+
+    def broken(context, observations):
+        raise ValueError("cannot build")
+    driver._messages = broken
+    with pytest.raises(ValueError):
+        driver.next_action({"case_id": "k", "customer_id": "c", "order_id": "o"}, [])
+    assert exporter.get_finished_spans() == () and driver.model_calls == 0
