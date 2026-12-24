@@ -10,6 +10,10 @@ import pytest
 
 pytest.importorskip("tau2")
 
+# Replaying all 114 tasks takes about a minute, which would keep the default gate over five minutes; run it with
+# pytest -m full_split when the replay, the gate or the pinned data change.
+pytestmark = pytest.mark.full_split
+
 from tau2.domains.retail.environment import get_tasks  # noqa: E402
 
 from exchange_replay.tau2_gate.replay import replay_task  # noqa: E402

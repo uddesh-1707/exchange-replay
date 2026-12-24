@@ -43,6 +43,9 @@ pip install -e ".[dev]"
 # Run the deterministic gate (< 5 minutes, no API key required)
 pytest -v
 
+# Also run the whole tau2 retail split replay and scored-run tests (about 90 seconds more)
+pytest -m full_split
+
 # Disposable fresh replay (allocates a unique temp directory each run)
 $env:EXCHANGE_REPLAY_DATA_DIR = Join-Path $env:TEMP ("exr-" + [guid]::NewGuid().ToString("N").Substring(0,8))
 uvicorn exchange_replay.api:app --host 127.0.0.1 --port 8000

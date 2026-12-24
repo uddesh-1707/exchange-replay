@@ -46,3 +46,5 @@ exchange_replay = ["fixtures/*.json"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["src", "."]
+addopts = "-m 'not full_split'"
+markers = ["full_split: replays or scores the whole tau2 retail split; about 90 seconds, run when its coverage changes with pytest -m full_split"]

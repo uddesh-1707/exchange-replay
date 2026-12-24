@@ -193,6 +193,7 @@ def live_full(monkeypatch):
     return _stand_in(monkeypatch, restrict=False)
 
 
+@pytest.mark.full_split
 def test_the_pinned_forty_and_thirty_two_are_scored_for_both_agents_with_a_judge(live_full):
     summary, code = live_full.go("--trials", "1")
 
