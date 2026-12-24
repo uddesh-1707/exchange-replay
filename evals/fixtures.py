@@ -8,6 +8,7 @@ import re
 from pathlib import Path
 from typing import Any
 
+from exchange_replay.agent.graph import ScriptedNoKeyDriver
 from exchange_replay.domain.db import ExchangeStore
 from exchange_replay.fixtures.pinned import seed_pinned_case
 
@@ -49,17 +50,19 @@ def request_sha256(request: Any) -> str:
 
 
 def request_selects_pinned_answer(holdout_id: int, request: Any) -> bool:
-    """Whether an exchange request still points at the pinned answer: its item, and options the expected variant satisfies."""
+    """Whether the scripted driver's ranked matcher, given this request and the pinned catalog, picks the pinned new item."""
     source = load_pinned_cases()["cases"][str(holdout_id)]
     expected = source.get("expected_exchange")
-    if expected is None or not isinstance(request, list) or len(request) != 2 or not isinstance(request[1], dict):
+    if expected is None or not isinstance(request, list) or len(request) != 2 or not isinstance(request[1], dict) or not request[1]:
         return False
     item_id, wanted = request
     if [item_id] != expected["item_ids"]:
         return False
-    variants = {v["item_id"]: v for p in source["products"] for v in p["variants"]}
-    options = variants[expected["new_item_ids"][0]]["options"]
-    return all(options.get(key) == value or (isinstance(value, list) and options.get(key) in value) for key, value in wanted.items())
+    product = next(p for p in source["products"] if any(v["item_id"] == expected["new_item_ids"][0] for v in p["variants"]))
+    candidates = [{"variant_id": v["item_id"], "available": v["available"], "attributes": v["options"]} for v in product["variants"]]
+    chosen = ScriptedNoKeyDriver().select_replacement_for_item(
+        item={"item_id": item_id, "variant_id": item_id}, candidates=candidates, preferences={item_id: wanted})
+    return chosen is not None and chosen["variant_id"] == expected["new_item_ids"][0]
 
 
 def seed_holdout_case(store: ExchangeStore, holdout_id: int, verified: dict[str, Any] | None = None) -> dict[str, Any]:

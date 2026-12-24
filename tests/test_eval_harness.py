@@ -13,6 +13,7 @@ import evals.runner as runner
 from evals.build_pinned import PINNED_REVISION
 from evals.fixtures import frozen_requests, load_pinned_cases, request_sha256, seed_holdout_case
 from evals.runner import load_frozen_holdout, load_manifest, main, render_report, run_offline_harness, select_cases
+from exchange_replay.agent.live import LiveToolCallingDriver
 from exchange_replay.domain.db import ExchangeStore
 from tests.chat_fakes import ScriptedPolicyChatModel
 
@@ -42,10 +43,10 @@ def test_inspected_cases_are_kept_as_development_data_not_held_out() -> None:
     assert all(c["split"] == "development_inspected" for c in manifest["development_cases"])
 
 
-def manifest_with_edited_first_case(tmp_path: Path, edit) -> dict:
+def manifest_with_edited_first_case(tmp_path: Path, edit, index: int = 0) -> dict:
     manifest = load_manifest()
     frozen = load_frozen_holdout(manifest)
-    edit(frozen["cases"][0])
+    edit(frozen["cases"][index])
     copy = tmp_path / "frozen_holdout.json"
     copy.write_text(json.dumps(frozen), encoding="utf-8")
     return {**manifest, "held_out_file": str(copy)}
@@ -231,6 +232,43 @@ def test_an_alternate_request_that_misses_the_pinned_answer_is_refused(tmp_path:
         select_cases(manifest, "held_out")
 
 
+def test_a_ranked_override_whose_winner_is_another_variant_is_refused(tmp_path: Path) -> None:
+    """USB first makes the matcher choose the in-stock USB lamp, not the pinned AC adapter lamp."""
+    def edit(case: dict) -> None:
+        case["adapter_request"][1]["power source"] = ["USB", "AC adapter", "battery"]
+        case["adapter_request_sha256"] = request_sha256(case["adapter_request"])
+    with pytest.raises(ValueError, match="case 7 does not select its pinned answer"):
+        select_cases(manifest_with_edited_first_case(tmp_path, edit), "held_out")
+
+
+def test_a_flipped_escalation_label_is_refused(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="Case 7 label does not match its pinned outcome"):
+        select_cases(manifest_with_edited_first_case(tmp_path, lambda c: c.update(requires_escalation=True)), "held_out")
+    with pytest.raises(ValueError, match="Case 10 label does not match its pinned outcome"):
+        select_cases(manifest_with_edited_first_case(tmp_path, lambda c: c.update(requires_escalation=False), index=1), "held_out")
+
+
+def test_a_substituted_transfer_request_is_refused(tmp_path: Path) -> None:
+    def edit(case: dict) -> None:
+        case["adapter_request"] = ["#NOPE", "Please cancel everything"]
+        case["adapter_request_sha256"] = request_sha256(case["adapter_request"])
+    with pytest.raises(ValueError, match="Transfer request for case 10 differs from the recorded one"):
+        select_cases(manifest_with_edited_first_case(tmp_path, edit, index=1), "held_out")
+
+
+@pytest.mark.parametrize("config", ["plain_react", "guided_recovery"])
+def test_both_loops_show_the_model_the_verified_alternate_request(config: str, tmp_path: Path) -> None:
+    """The stand-in model records what it is shown, so ignoring the verified request in seeding fails here."""
+    def edit(case: dict) -> None:
+        case["adapter_request"][1]["color"] = "silver"
+        case["adapter_request_sha256"] = request_sha256(case["adapter_request"])
+    case = select_cases(manifest_with_edited_first_case(tmp_path, edit), "held_out")[0]
+    model = ScriptedPolicyChatModel()
+    outcome = runner._run_trial(config, case, 1, lambda: LiveToolCallingDriver(model, model_label="stand-in"))
+    assert outcome.task_success
+    assert model.requests and all(r["customer_request"]["8384507844"]["color"] == "silver" for r in model.requests)
+
+
 def frozen_with_rows(tmp_path: Path, extra: list[dict]) -> dict:
     manifest = load_manifest()
     frozen = load_frozen_holdout(manifest)
@@ -284,3 +322,16 @@ def test_an_sdk_runtime_error_prints_only_its_class(monkeypatch: pytest.MonkeyPa
     assert main(["--live", "--spend-approval", "card-x"]) == 2
     out = capsys.readouterr().out
     assert "NOT RUN (model setup failed: RuntimeError)" in out and "sk-secret" not in out
+
+
+def test_a_message_building_failure_is_not_a_model_invocation(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Local message preparation fails before any provider call, so the run is NOT RUN with zero calls."""
+    def broken(self, context, observations):
+        raise ValueError("cannot build messages for sk-secret-should-not-appear")
+    configure_stand_in(monkeypatch, ScriptedPolicyChatModel())
+    monkeypatch.setattr(LiveToolCallingDriver, "_messages", broken)
+    assert run_matrix(tmp_path, "unbuilt") == 1
+    summary = json.loads((tmp_path / "unbuilt.json").read_text(encoding="utf-8"))
+    assert summary["live_model_evaluation"].startswith("NOT RUN (the model was never invoked")
+    assert all(t["model_calls"] == 0 for rows in summary["trials"].values() for t in rows)
+    assert "sk-secret" not in json.dumps(summary)

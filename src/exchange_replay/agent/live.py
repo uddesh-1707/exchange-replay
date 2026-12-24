@@ -158,14 +158,15 @@ class LiveToolCallingDriver:
         # The span opens before the provider call so its duration is the real model latency.
         span_cm = self.tracer.tracer.start_as_current_span("model.call") if self.tracer else contextlib.nullcontext()
         with span_cm as span:
-            started = time.perf_counter()
             outcome = "ok"
             response: Any = None
+            messages = self._messages(context, observations)  # a local failure here is not a provider call
+            self.model_calls += 1
+            started = time.perf_counter()
             try:
-                response = self._model.invoke(self._messages(context, observations))
+                response = self._model.invoke(messages)
             except Exception:  # noqa: BLE001 - provider errors can echo request details; keep only the failure class
                 outcome = "model_error"
-            self.model_calls += 1
             self.last_outcome = outcome
             latency_ms = round((time.perf_counter() - started) * 1000, 3)
 

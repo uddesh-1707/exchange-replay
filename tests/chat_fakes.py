@@ -42,6 +42,7 @@ class ScriptedPolicyChatModel:
 
     def __init__(self, fail_on: set[int] | None = None) -> None:
         self.calls = 0
+        self.requests: list[dict[str, Any]] = []  # the request payload shown on each call
         self.fail_on = fail_on or set()
 
     def bind_tools(self, tools: list[dict[str, Any]]) -> "ScriptedPolicyChatModel":
@@ -52,6 +53,7 @@ class ScriptedPolicyChatModel:
         if self.calls in self.fail_on:
             raise ConnectionError("provider unavailable")
         request = json.loads(messages[1].content)
+        self.requests.append(request)
         context = {"customer_id": request["customer_id"], "order_id": request["order_id"], "preferences": request["customer_request"]}
         observations = [{"name": ai.tool_calls[0]["name"], "arguments": ai.tool_calls[0]["args"], "result": json.loads(tool.content)}
                         for ai, tool in zip(messages[2::2], messages[3::2])]

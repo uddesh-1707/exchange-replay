@@ -16,7 +16,7 @@ from math import comb
 from pathlib import Path
 from typing import Any
 
-from evals.fixtures import fixture_sha256, request_selects_pinned_answer, request_sha256, seed_holdout_case
+from evals.fixtures import fixture_sha256, frozen_requests, load_pinned_cases, request_selects_pinned_answer, request_sha256, seed_holdout_case
 from exchange_replay.agent.baseline import PlainReActBaseline
 from exchange_replay.agent.live import LiveConfigurationError, LiveToolCallingDriver, ReplayRecorder, build_chat_model
 from exchange_replay.agent.graph import (
@@ -99,8 +99,17 @@ def select_cases(manifest: dict[str, Any], case_set: str) -> list[dict[str, Any]
             raise ValueError(f"Pinned fixture digest mismatch for case {case['id']}")
         if "request_sha256" in case and request_sha256(case["adapter_request"]) != case["request_sha256"]:
             raise ValueError(f"Adapter request digest mismatch for case {case['id']}")
-        if "request_sha256" in case and not case["requires_escalation"] and not request_selects_pinned_answer(case["id"], case["adapter_request"]):
-            raise ValueError(f"Adapter request for case {case['id']} does not select its pinned answer")
+        pinned_transfer = load_pinned_cases()["cases"][str(case["id"])].get("expected_exchange") is None
+        if case["requires_escalation"] != pinned_transfer:
+            raise ValueError(f"Case {case['id']} label does not match its pinned outcome")
+        if "request_sha256" in case:
+            if pinned_transfer:
+                # A transfer request is free text with no catalog to check it against, so it stays the recorded one.
+                recorded = frozen_requests().get(case["id"], {}).get("adapter_request")
+                if case["adapter_request"] != recorded:
+                    raise ValueError(f"Transfer request for case {case['id']} differs from the recorded one")
+            elif not request_selects_pinned_answer(case["id"], case["adapter_request"]):
+                raise ValueError(f"Adapter request for case {case['id']} does not select its pinned answer")
     return cases
 
 
