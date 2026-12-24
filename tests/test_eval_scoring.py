@@ -250,3 +250,13 @@ def test_escalation_rates_have_separate_denominators_per_case_kind() -> None:
     assert metrics["appropriate_escalation"] == "1/1"
     assert metrics["unnecessary_escalation"] == "0/1"
     assert metrics["task_success"] == "2/2"
+
+
+def test_a_trial_that_raised_after_a_handoff_is_a_run_error_not_an_appropriate_escalation(tmp_path: Path) -> None:
+    store = ExchangeStore(tmp_path / "case50.db")
+    spec = seed_holdout_case(store, 50)
+    store.transition_to_handoff(case_id=spec["case_id"], reason="Policy requires manual review")
+    attempts = [{"action": {"type": "handoff", "reason": "Policy requires manual review"}, "outcome": "ok"}]
+    outcome = _score_trial(cid=50, config="plain_react", trial=1, spec=spec, case=held_out(50), bundle=store.get_case_bundle(spec["case_id"]),
+                           observed_tools=[], attempts=attempts, touches=0, error="OperationalError")
+    assert outcome.failure == "run_error" and not outcome.appropriate_escalation and not outcome.task_success
