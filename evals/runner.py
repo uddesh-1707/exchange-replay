@@ -550,7 +550,7 @@ def run_harness(
     manifest = load_manifest(manifest_path)
     cases = select_cases(manifest, case_set)
     n_trials = int(trials if trials is not None else manifest["trials_per_case_per_config"])
-    frozen = load_frozen_holdout(manifest)
+    pinned = load_pinned_cases()
     results: dict[str, list[TrialOutcome]] = {config: [] for config in manifest["configs"]}
     for config in manifest["configs"]:
         for case in cases:
@@ -571,10 +571,11 @@ def run_harness(
         "driver": model_label if requested else "scripted-no-key",
         "case_set": case_set,
         "trials_per_case_per_config": n_trials,
-        "pinned_revision": manifest["pinned_revision"],
+        # Version fields come from the pinned source that supplies the scored fixtures, never from alternate configuration.
+        "pinned_revision": pinned["revision"],
         "policy_version": POLICY_VERSION,
-        "upstream_tasks_sha256": frozen["upstream_tasks_sha256"],
-        "upstream_db_sha256": frozen["upstream_db_sha256"],
+        "upstream_tasks_sha256": pinned["source_tasks_sha256"],
+        "upstream_db_sha256": pinned["source_db_sha256"],
         "case_ids": [c["id"] for c in cases],
         "escalation_case_ids": [c["id"] for c in cases if c["requires_escalation"]],
         "fixture_hashes": {str(c["id"]): c["fixture_sha256"] for c in cases},

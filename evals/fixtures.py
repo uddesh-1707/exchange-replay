@@ -5,12 +5,14 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import tempfile
 from pathlib import Path
 from typing import Any
 
 from exchange_replay.agent.graph import ScriptedNoKeyDriver
 from exchange_replay.domain.db import ExchangeStore
 from exchange_replay.fixtures.pinned import seed_pinned_case
+from exchange_replay.mcp_server import ReadOnlyCatalogAdapter
 
 PINNED_PATH = Path(__file__).with_name("pinned_cases.json")
 
@@ -50,7 +52,7 @@ def request_sha256(request: Any) -> str:
 
 
 def request_selects_pinned_answer(holdout_id: int, request: Any) -> bool:
-    """Whether the scripted driver's ranked matcher, given this request and the pinned catalog, picks the pinned new item."""
+    """Whether the scripted driver's ranked matcher, given this request and the runtime catalog read of the pinned fixture, picks the pinned new item."""
     source = load_pinned_cases()["cases"][str(holdout_id)]
     expected = source.get("expected_exchange")
     if expected is None or not isinstance(request, list) or len(request) != 2 or not isinstance(request[1], dict) or not request[1]:
@@ -58,8 +60,13 @@ def request_selects_pinned_answer(holdout_id: int, request: Any) -> bool:
     item_id, wanted = request
     if [item_id] != expected["item_ids"]:
         return False
-    product = next(p for p in source["products"] if any(v["item_id"] == expected["new_item_ids"][0] for v in p["variants"]))
-    candidates = [{"variant_id": v["item_id"], "available": v["available"], "attributes": v["options"]} for v in product["variants"]]
+    new_item = expected["new_item_ids"][0]
+    category = next(p["product_id"] for p in source["products"] if any(v["item_id"] == new_item for v in p["variants"]))
+    with tempfile.TemporaryDirectory() as tmp:
+        store = ExchangeStore(Path(tmp) / "preflight.db")
+        seed_pinned_case(store, source, case_id=f"preflight_{holdout_id}", order_id=expected["order_id"])
+        # The runtime's own catalog reader supplies the candidate order, so ties resolve as they do in a run.
+        candidates = ReadOnlyCatalogAdapter(store).search_catalog(category)
     chosen = ScriptedNoKeyDriver().select_replacement_for_item(
         item={"item_id": item_id, "variant_id": item_id}, candidates=candidates, preferences={item_id: wanted})
     return chosen is not None and chosen["variant_id"] == expected["new_item_ids"][0]

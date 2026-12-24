@@ -241,6 +241,34 @@ def test_a_ranked_override_whose_winner_is_another_variant_is_refused(tmp_path: 
         select_cases(manifest_with_edited_first_case(tmp_path, edit), "held_out")
 
 
+@pytest.mark.parametrize(("index", "case_id", "ambiguous"), [
+    (0, 7, ["8384507844", {"brightness": "low"}]),
+    (5, 80, ["5047954489", {"size": "XXL"}]),
+])
+def test_an_ambiguous_request_is_judged_in_the_runtime_catalog_order(tmp_path: Path, index: int, case_id: int, ambiguous: list) -> None:
+    """Several in-stock variants match; the runtime lists them by descending price, so another one wins, not the pinned answer."""
+    def edit(case: dict) -> None:
+        case["adapter_request"] = ambiguous
+        case["adapter_request_sha256"] = request_sha256(ambiguous)
+    with pytest.raises(ValueError, match=f"case {case_id} does not select its pinned answer"):
+        select_cases(manifest_with_edited_first_case(tmp_path, edit, index=index), "held_out")
+
+
+def test_the_report_names_the_pinned_source_not_alternate_metadata(tmp_path: Path) -> None:
+    manifest = load_manifest()
+    frozen = load_frozen_holdout(manifest)
+    frozen.update(upstream_tasks_sha256="a" * 64, upstream_db_sha256="b" * 64, pinned_revision="alternate")
+    (tmp_path / "frozen_holdout.json").write_text(json.dumps(frozen), encoding="utf-8")
+    path = tmp_path / "manifest.json"
+    path.write_text(json.dumps({**manifest, "pinned_revision": "alternate", "held_out_file": str(tmp_path / "frozen_holdout.json")}), encoding="utf-8")
+    summary = runner.run_harness(path, trials=1, drills=False)
+    pinned = load_pinned_cases()
+    assert (summary["pinned_revision"], summary["upstream_tasks_sha256"], summary["upstream_db_sha256"]) == (
+        pinned["revision"], pinned["source_tasks_sha256"], pinned["source_db_sha256"])
+    report = render_report(summary)
+    assert "alternate" not in report and "a" * 64 not in report
+
+
 def test_a_flipped_escalation_label_is_refused(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="Case 7 label does not match its pinned outcome"):
         select_cases(manifest_with_edited_first_case(tmp_path, lambda c: c.update(requires_escalation=True)), "held_out")
