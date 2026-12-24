@@ -55,14 +55,18 @@ PRICED_MODELS = {DEFAULT_MODEL: (DEFAULT_PRICE_IN, DEFAULT_PRICE_OUT)}
 # the real Gemini adapter builds against this bound.
 REQUEST_FRAMING_BYTES = 4096
 FRAMING_BYTES_PER_ITEM = 256
+# Google's published maximum input for Gemini 3.8 Flash. The provider rejects a longer request without billing it, so no
+# call is ever billed above this many input tokens, whatever the estimate says.
+MAX_INPUT_TOKENS = 1_048_576
 
 
 def request_bytes_bound(kwargs: dict[str, Any]) -> int:
-    """An upper bound, in bytes, on the request the adapter builds from these call arguments. A token covers at least
-    one byte, so this also bounds the input tokens. Every argument is counted, not only messages and tools."""
+    """An upper bound on the input tokens of the request the adapter builds from these call arguments: its estimated size
+    in bytes (a token covers at least one byte), never more than the model's published maximum input. Every argument is counted, not only messages and tools."""
     sent = {k: v for k, v in kwargs.items() if k != "mock_response"}
     items = len(kwargs.get("messages") or []) + len(kwargs.get("tools") or [])
-    return len(json.dumps(sent, default=str).encode("utf-8")) + REQUEST_FRAMING_BYTES + FRAMING_BYTES_PER_ITEM * items
+    estimate = len(json.dumps(sent, default=str).encode("utf-8")) + REQUEST_FRAMING_BYTES + FRAMING_BYTES_PER_ITEM * items
+    return min(estimate, MAX_INPUT_TOKENS)
 
 
 def unsupported_profile(cfg: Any) -> str | None:

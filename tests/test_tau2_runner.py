@@ -459,3 +459,10 @@ def test_a_model_without_a_price_profile_or_understated_prices_is_refused_before
     summary, code = live.go(*flags)
 
     assert code == 2 and summary["status"] == "not_run" and named in summary["reason"] and live.calls == []
+
+
+def test_the_input_bound_never_exceeds_the_models_published_maximum_input():
+    huge = {"messages": [{"role": "user", "content": "x" * 3_000_000}]}
+
+    assert tau2_runner.request_bytes_bound(huge) == tau2_runner.MAX_INPUT_TOKENS == 1_048_576
+    assert tau2_runner.request_bytes_bound({"messages": [{"role": "user", "content": "x" * 1000}]}) < 2_000_000
