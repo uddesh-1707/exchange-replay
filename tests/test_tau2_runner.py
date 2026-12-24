@@ -259,13 +259,6 @@ def test_a_ceiling_below_one_call_stops_the_run_before_any_provider_call(live):
     assert summary["run_kind"] == "incomplete"
 
 
-def test_a_ceiling_that_fits_some_calls_stops_at_the_first_call_that_could_pass_it(live):
-    summary, _ = live.go("--trials", "1", "--max-cost-usd", "0.07", "--reserve-usd", "0")
-
-    assert summary["stopped_early"] and summary["recorded_cost_usd"] <= 0.07
-    assert sum(a["unfinished"] for a in summary["agents"].values()) == 1
-
-
 def test_an_id_outside_the_test_split_is_refused(live, monkeypatch):
     monkeypatch.undo()  # the real split, not the two-task stand-in
     train_only = next(str(t.id) for t in get_tasks(None) if str(t.id) not in {str(x.id) for x in get_tasks("test")})
@@ -306,20 +299,20 @@ def test_a_conversation_tau2_ends_on_an_agent_error_is_not_a_finished_trial(live
     assert summary["run_kind"] == "incomplete"
 
 
-def _huge_prompt(call_name):
-    return llm_utils.generate(model="gemini/stand-in", messages=[UserMessage(role="user", content="x" * 400_000)],
-                              call_name=call_name, mock_response="Hi there.")
+def test_every_call_reserves_the_models_maximum_input_whatever_the_prompt_size(monkeypatch):
+    reached, real = [], llm_utils.completion
+    monkeypatch.setattr(llm_utils, "completion", lambda *a, **k: reached.append(1) or real(*a, **k))
+    one_call = SpendGuard(1.0, 1.5, 7.5, 0.0).bound(tau2_runner.MAX_INPUT_TOKENS)  # about $1.634 with the output cap
+    assert one_call == pytest.approx(1_048_576 * 1.5 / 1e6 + 8_192 * 7.5 / 1e6)
+    short = SpendGuard(ceiling_usd=one_call - 0.001, price_in=1.5, price_out=7.5, reserve_usd=0.0)
+    with _metered(short):
+        with pytest.raises(BudgetExceeded):  # a two-word prompt, refused just below the reservation
+            _say("agent_response")
+    exact = SpendGuard(ceiling_usd=one_call, price_in=1.5, price_out=7.5, reserve_usd=0.0)
+    with _metered(exact):
+        _say("agent_response")
 
-
-def test_a_prompt_whose_bound_exhausts_the_ceiling_is_refused_before_dispatch(monkeypatch):
-    reached = []
-    monkeypatch.setattr(llm_utils, "completion", lambda *a, **k: reached.append(1))
-    guard = SpendGuard(ceiling_usd=0.5, price_in=1.5, price_out=7.5, reserve_usd=0.0)  # the prompt alone bounds $0.60
-    with _metered(guard):
-        with pytest.raises(BudgetExceeded):
-            _huge_prompt("agent_response")
-
-    assert reached == [] and guard.calls == 0
+    assert reached == [1] and exact.calls == 1
 
 
 def test_unknown_charges_use_up_the_ceiling_and_the_next_call_is_refused_before_dispatch(monkeypatch):
@@ -330,14 +323,15 @@ def test_unknown_charges_use_up_the_ceiling_and_the_next_call_is_refused_before_
         raise ConnectionError("provider down")
 
     monkeypatch.setattr(llm_utils, "completion", broken)
-    guard = SpendGuard(ceiling_usd=0.1, price_in=1.5, price_out=7.5, reserve_usd=0.0)  # one bound is about $0.062
+    guard = SpendGuard(ceiling_usd=3.5, price_in=1.5, price_out=7.5, reserve_usd=0.0)  # two reservations of $1.634
     with _metered(guard):
-        with pytest.raises(Exception):
-            _say("agent_response")
+        for _ in range(2):
+            with pytest.raises(Exception):
+                _say("agent_response")
         with pytest.raises(BudgetExceeded):
             _say("agent_response")
 
-    assert len(reached) == 1 and guard.unreconciled == 1
+    assert len(reached) == 2 and guard.unreconciled == 2
 
 
 @pytest.mark.parametrize("usage", [None, SimpleNamespace(prompt_tokens=-5, completion_tokens=10),
@@ -351,16 +345,6 @@ def test_usage_that_cannot_be_trusted_keeps_the_reservation_and_never_lowers_spe
         llm_utils.completion(model="m", messages=[{"role": "user", "content": "x"}])
 
     assert guard.unreconciled == 1 and guard.spent >= guard.cost(0, guard.output_cap_tokens)
-
-
-def test_the_input_bound_is_never_below_the_size_of_the_request_in_bytes(monkeypatch):
-    monkeypatch.setattr(llm_utils, "completion", lambda *a, **k: SimpleNamespace(usage=None))
-    guard = SpendGuard(ceiling_usd=10.0, price_in=1.5, price_out=7.5, reserve_usd=0.0)
-    with _metered(guard):
-        llm_utils.completion(model="m", messages=[{"role": "user", "content": "x" * 3000}])
-
-    # One token per byte is the worst case: a third of the characters would undercount a dense prompt threefold.
-    assert guard.tokens_by_role["customer"][0] >= 3000
 
 
 @pytest.mark.parametrize("flag,value", [("--max-cost-usd", "nan"), ("--max-cost-usd", "inf"), ("--price-in", "0"),
@@ -402,55 +386,6 @@ def test_complete_usage_is_settled_at_the_reported_counts_and_an_empty_reply_may
     assert guard.unreconciled == 0 and guard.tokens_by_role["customer"] == [200, 25]
 
 
-def test_the_input_bound_counts_every_argument_not_only_messages_and_tools(monkeypatch):
-    monkeypatch.setattr(llm_utils, "completion", lambda *a, **k: SimpleNamespace(usage=None))
-    guard = SpendGuard(ceiling_usd=10.0, price_in=1.5, price_out=7.5, reserve_usd=0.0)
-    with _metered(guard):
-        llm_utils.completion(model="m", messages=[], system_instruction="y" * 5000)
-
-    assert guard.tokens_by_role["customer"][0] >= 5000 + tau2_runner.REQUEST_FRAMING_BYTES
-
-
-def _adapter_body(monkeypatch, messages, tools):
-    """The request body the real Gemini adapter builds, captured at the HTTP layer with no network."""
-    import litellm
-    import litellm.llms.custom_httpx.http_handler as http
-
-    seen = {}
-
-    def capture(self, url, data=None, json=None, **kwargs):
-        seen["body"] = data if data is not None else json
-        raise ConnectionError("no network in tests")
-
-    monkeypatch.setattr(http.HTTPHandler, "post", capture)
-    with pytest.raises(Exception):
-        litellm.completion(model="gemini/gemini-3.8-flash", messages=messages, tools=tools, api_key="stand-in",
-                           max_tokens=100, num_retries=0)
-    return len(json.dumps(seen["body"]).encode("utf-8"))
-
-
-def _transcript(turns):
-    messages = [{"role": "system", "content": "Policy. " * 800}]
-    for i in range(turns):
-        messages += [{"role": "user", "content": "ok"},
-                     {"role": "assistant", "content": None,
-                      "tool_calls": [{"id": f"c{i}", "type": "function", "function": {"name": "f", "arguments": "{}"}}]},
-                     {"role": "tool", "tool_call_id": f"c{i}", "content": "\u00e9\n"}]
-    tools = [{"type": "function", "function": {"name": f"f{i}", "description": "d",
-                                               "parameters": {"type": "object", "properties": {}}}} for i in range(30)]
-    return messages, tools
-
-
-@pytest.mark.parametrize("turns", [1, 20, 120])
-def test_the_input_bound_covers_the_request_the_real_gemini_adapter_builds(monkeypatch, turns):
-    messages, tools = _transcript(turns)
-
-    built = _adapter_body(monkeypatch, messages, tools)
-
-    bound = tau2_runner.request_bytes_bound({"messages": messages, "tools": tools, "model": "m", "max_tokens": 100})
-    assert bound >= built
-
-
 @pytest.mark.parametrize("flags,named", [(["--agent-model", "gemini/gemini-9-pro"], "agent"),
                                          (["--user-model", "openai/gpt-x"], "customer"),
                                          (["--judge-model", "gemini/other"], "judge"),
@@ -459,10 +394,3 @@ def test_a_model_without_a_price_profile_or_understated_prices_is_refused_before
     summary, code = live.go(*flags)
 
     assert code == 2 and summary["status"] == "not_run" and named in summary["reason"] and live.calls == []
-
-
-def test_the_input_bound_never_exceeds_the_models_published_maximum_input():
-    huge = {"messages": [{"role": "user", "content": "x" * 3_000_000}]}
-
-    assert tau2_runner.request_bytes_bound(huge) == tau2_runner.MAX_INPUT_TOKENS == 1_048_576
-    assert tau2_runner.request_bytes_bound({"messages": [{"role": "user", "content": "x" * 1000}]}) < 2_000_000

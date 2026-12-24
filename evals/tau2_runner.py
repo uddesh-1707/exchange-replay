@@ -50,23 +50,11 @@ DEFAULT_PRICE_IN, DEFAULT_PRICE_OUT = 1.50, 7.50
 # conservative ceiling. These are not read from the provider; a model outside this table, or prices entered below it,
 # are refused before any paid call.
 PRICED_MODELS = {DEFAULT_MODEL: (DEFAULT_PRICE_IN, DEFAULT_PRICE_OUT)}
-# Bytes the provider adapter adds around the serialized request: a fixed allowance for its envelope, and more for each
-# message and tool, since it wraps each one in role and part structures. tests/test_tau2_runner.py measures the body
-# the real Gemini adapter builds against this bound.
-REQUEST_FRAMING_BYTES = 4096
-FRAMING_BYTES_PER_ITEM = 256
-# Google's published maximum input for Gemini 3.8 Flash. The provider rejects a longer request without billing it, so no
-# call is ever billed above this many input tokens, whatever the estimate says.
+# Google's published maximum input for Gemini 3.8 Flash, the only priced model. Every call reserves this many input
+# tokens before dispatch, because the provider rejects a longer request without billing it and no estimate of the built
+# request is a proven bound; the reservation settles to the call's trusted usage afterwards. The cost is about $1.64 of
+# headroom: no call starts once less than that remains under the ceiling.
 MAX_INPUT_TOKENS = 1_048_576
-
-
-def request_bytes_bound(kwargs: dict[str, Any]) -> int:
-    """An upper bound on the input tokens of the request the adapter builds from these call arguments: its estimated size
-    in bytes (a token covers at least one byte), never more than the model's published maximum input. Every argument is counted, not only messages and tools."""
-    sent = {k: v for k, v in kwargs.items() if k != "mock_response"}
-    items = len(kwargs.get("messages") or []) + len(kwargs.get("tools") or [])
-    estimate = len(json.dumps(sent, default=str).encode("utf-8")) + REQUEST_FRAMING_BYTES + FRAMING_BYTES_PER_ITEM * items
-    return min(estimate, MAX_INPUT_TOKENS)
 
 
 def unsupported_profile(cfg: Any) -> str | None:
@@ -213,7 +201,7 @@ def metered_provider(guard: SpendGuard, run: _Run) -> Any:
             _ROLE.reset(token)
 
     def completion(*args: Any, **kwargs: Any) -> Any:
-        input_tokens = request_bytes_bound(kwargs)
+        input_tokens = MAX_INPUT_TOKENS
         try:
             bound = guard.begin_call(input_tokens)
         except BudgetExceeded:
