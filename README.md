@@ -8,7 +8,7 @@ Try the scripted no-key replay in a browser: **[exchange-replay.onrender.com](ht
 
 The hosted demo runs the scripted replay of pinned case `0` only; no live model runs and no model key is online. Pick **Customer**, **Supervisor** or **Demo fault** in the header, and press **Reset demo** to return your own sandbox to the start. It runs on a free plan that sleeps when idle, so the first visit can take about a minute. See [Public demo hosting](docs/runbook.md#public-demo-hosting) for how it is deployed and limited.
 
-**Trace debugging:** the supervisor queue shows a per-case [trace timeline](docs/runbook.md#audit--trace-inspection) readable without any trace viewer, and redacted spans can also go to a local Phoenix. The debugging write-up (`docs/debugging.md`) is pending live training-case runs. To start the app and Phoenix together (UI at `http://127.0.0.1:6006`):
+**Trace debugging:** the supervisor queue shows a per-case [trace timeline](docs/runbook.md#audit--trace-inspection) readable without any trace viewer, and redacted spans can also go to a local Phoenix. The debugging write-up, [`docs/debugging.md`](docs/debugging.md), explains how to read a trace and is waiting on live training-case runs for its failure entries. To start the app and Phoenix together (UI at `http://127.0.0.1:6006`):
 
 ```bash
 EXCHANGE_REPLAY_OTLP_ENDPOINT=http://phoenix:6006/v1/traces docker compose --profile tracing up --build
