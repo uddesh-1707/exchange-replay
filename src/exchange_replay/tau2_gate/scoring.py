@@ -71,8 +71,8 @@ class BudgetExceeded(Exception):
 class SpendGuard:
     """Meters model calls one at a time against a ceiling.
 
-    Each call is bounded only under two assumptions the guard cannot check: the caller passes an upper bound on the
-    call's input tokens, and the prices are the provider's real ones (the plan's prices are unverified). Given those, the
+    Each call is bounded only under two assumptions the guard cannot check: the caller passes the model's published
+    maximum input as the call's input tokens, and the prices are the provider's real ones (the plan's prices are unverified). Given those, the
     runner's output-token cap and zero retries keep a call's cost under input bound plus cap, and a call is refused when
     that bound would pass the ceiling. A call that raises, or whose usage cannot be trusted, is charged at its bound and
     counted as unreconciled. Cost is token use times those prices: an estimate of the bill, to reconcile before

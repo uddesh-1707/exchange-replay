@@ -52,8 +52,8 @@ DEFAULT_PRICE_IN, DEFAULT_PRICE_OUT = 1.50, 7.50
 PRICED_MODELS = {DEFAULT_MODEL: (DEFAULT_PRICE_IN, DEFAULT_PRICE_OUT)}
 # Google's published maximum input for Gemini 3.8 Flash, the only priced model. Every call reserves this many input
 # tokens before dispatch, because the provider rejects a longer request without billing it and no estimate of the built
-# request is a proven bound; the reservation settles to the call's trusted usage afterwards. The cost is about $1.64 of
-# headroom: no call starts once less than that remains under the ceiling.
+# request is a proven bound; the reservation settles to the call's trusted usage afterwards. A call is admitted only while
+# about $1.64 (this input plus the output cap, at the plan's prices) still fits under the ceiling.
 MAX_INPUT_TOKENS = 1_048_576
 
 
@@ -186,9 +186,9 @@ def _usage_counts(response: Any) -> tuple[int, int] | None:
 def metered_provider(guard: SpendGuard, run: _Run) -> Any:
     """Meter every model call tau2 makes (agent, customer and judge all go through one `completion`), one at a time.
 
-    Each call is sent with an output cap and no retries, so its cost is bounded by the input estimate plus the cap and
-    is refused when that bound would pass the ceiling. A call that raises, or returns no usage, is charged at that bound
-    because litellm may have billed it."""
+    Each call is sent with an output cap and no retries, so each call reserves the model's maximum input plus the cap
+    and is refused when that reservation would pass the ceiling. A call that raises, or whose usage cannot be trusted, is
+    charged at the reservation because litellm may have billed it."""
     import tau2.utils.llm_utils as llm_utils
 
     real_completion, real_generate_once = llm_utils.completion, llm_utils._generate_once
