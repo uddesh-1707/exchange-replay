@@ -1,5 +1,6 @@
 """OTLP export to a local collector (EXR-4 part trace-debugging, goal a): redacted spans leave, SQLite keeps its copy."""
 
+import os
 import threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
@@ -19,14 +20,19 @@ class _Collector:
     def __init__(self) -> None:
         self.bodies: list[bytes] = []
         self.headers: list[dict[str, str]] = []
+        self.redirect_to: str | None = None
         outer = self
 
         class Handler(BaseHTTPRequestHandler):
             def do_POST(self):  # noqa: N802
                 outer.headers.append({k.lower(): v for k, v in self.headers.items()})
                 outer.bodies.append(self.rfile.read(int(self.headers["Content-Length"])))
-                self.send_response(200)
-                self.send_header("Content-Type", "application/x-protobuf")
+                if outer.redirect_to:
+                    self.send_response(307)
+                    self.send_header("Location", outer.redirect_to)
+                else:
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/x-protobuf")
                 self.end_headers()
 
             def log_message(self, *args):
@@ -125,7 +131,7 @@ def test_environment_variable_turns_export_on_and_its_absence_keeps_spans_local(
         monkeypatch.delenv(OTLP_ENDPOINT_ENV, raising=False)
         built: list[str] = []
         real_factory = tracing.otlp_exporter_for
-        monkeypatch.setattr(tracing, "otlp_exporter_for", lambda endpoint, headers=None: built.append(endpoint) or real_factory(endpoint, headers))
+        monkeypatch.setattr(tracing, "otlp_exporter_for", lambda endpoint: built.append(endpoint) or real_factory(endpoint))
         off = TraceManager(store=ExchangeStore(tmp_path / "off.db"))
         assert built == []  # no exporter is even built without an endpoint
         _emit(off)
@@ -143,27 +149,59 @@ def test_environment_variable_turns_export_on_and_its_absence_keeps_spans_local(
         collector.close()
 
 
-def test_export_request_carries_no_ambient_otlp_credentials(tmp_path: Path, monkeypatch) -> None:
+def test_export_request_carries_no_ambient_credentials_and_leaves_the_environment_alone(tmp_path: Path, monkeypatch) -> None:
+    """Review of df77200: ambient OTLP headers and proxy settings never reach the local Phoenix, and no variable is edited."""
     monkeypatch.setenv("OTEL_EXPORTER_OTLP_HEADERS", "authorization=Bearer generic-marker")
     monkeypatch.setenv("OTEL_EXPORTER_OTLP_TRACES_HEADERS", "x-api-key=traces-marker")
+    monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:9")
+    before = dict(os.environ)
     collector = _Collector()
+    manager = TraceManager(store=ExchangeStore(tmp_path / "ex.db"), otlp_endpoint=collector.endpoint)
+    try:
+        assert dict(os.environ) == before
+        _emit(manager)
+        manager.flush()
+        assert len(collector.headers) == 1
+        assert not any("marker" in v for v in collector.headers[0].values())
+        assert "authorization" not in collector.headers[0] and "x-api-key" not in collector.headers[0]
+        assert dict(os.environ) == before
+    finally:
+        manager.close()
+        collector.close()
+
+
+def test_a_redirecting_collector_gets_no_second_send(tmp_path: Path) -> None:
+    elsewhere = _Collector()
+    collector = _Collector()
+    collector.redirect_to = elsewhere.endpoint
     manager = TraceManager(store=ExchangeStore(tmp_path / "ex.db"), otlp_endpoint=collector.endpoint)
     try:
         _emit(manager)
         manager.flush()
-        assert len(collector.headers) == 1
-        sent = " ".join(f"{k}={v}" for k, v in collector.headers[0].items())
-        assert "marker" not in sent and "authorization" not in collector.headers[0] and "x-api-key" not in collector.headers[0]
+        assert len(collector.bodies) >= 1 and elsewhere.bodies == []
     finally:
         manager.close()
         collector.close()
+        elsewhere.close()
+
+
+def test_only_a_local_phoenix_endpoint_is_accepted_and_the_error_does_not_echo_it(tmp_path: Path) -> None:
+    for endpoint in ("http://user:url-secret-9@127.0.0.1:6006/v1/traces", "https://127.0.0.1:6006/v1/traces",
+                     "http://collector.example.com:4318/v1/traces", "http://127.0.0.1:6006/v1/traces?key=url-secret-9"):
+        try:
+            TraceManager(store=ExchangeStore(tmp_path / "ex.db"), otlp_endpoint=endpoint)
+        except RuntimeError as exc:
+            assert "url-secret-9" not in str(exc) and "example.com" not in str(exc)
+        else:
+            raise AssertionError(f"endpoint {endpoint.split('@')[-1]} must be refused")
+    TraceManager(store=ExchangeStore(tmp_path / "ex.db"), otlp_endpoint="http://phoenix:6006/v1/traces").close()
 
 
 def test_read_only_rollback_forwards_nothing(tmp_path: Path, monkeypatch) -> None:
     ExchangeStore(tmp_path / "ex.db")
     collector = _Collector()
     built: list[str] = []
-    monkeypatch.setattr(tracing, "otlp_exporter_for", lambda endpoint, headers=None: built.append(endpoint))
+    monkeypatch.setattr(tracing, "otlp_exporter_for", lambda endpoint: built.append(endpoint))
     try:
         manager = TraceManager(store=ExchangeStore(tmp_path / "ex.db", read_only=True), otlp_endpoint=collector.endpoint)
         assert built == []
@@ -185,7 +223,7 @@ def test_close_shuts_down_the_exporter_only_for_a_provider_the_manager_created(t
         def shutdown(self):
             Recording.shutdowns += 1
 
-    monkeypatch.setattr(tracing, "otlp_exporter_for", lambda endpoint, headers=None: Recording())
+    monkeypatch.setattr(tracing, "otlp_exporter_for", lambda endpoint: Recording())
     store = ExchangeStore(tmp_path / "ex.db")
     TraceManager(store=store, otlp_endpoint="http://x/v1/traces").close()
     assert Recording.shutdowns == 1
@@ -194,52 +232,3 @@ def test_close_shuts_down_the_exporter_only_for_a_provider_the_manager_created(t
     assert Recording.shutdowns == 1  # the injected provider belongs to its creator
     injected.shutdown()
     assert Recording.shutdowns == 2
-
-
-def test_collector_credentials_reach_only_the_exporter_request(tmp_path: Path, monkeypatch, caplog) -> None:
-    """Review of f2391c4: credentials for the collector go to its HTTP request and nowhere else."""
-    monkeypatch.setenv(tracing.OTLP_HEADERS_ENV, "authorization=Bearer collector-secret-7")
-    collector = _Collector()
-    store = ExchangeStore(tmp_path / "ex.db")
-    manager = TraceManager(store=store, otlp_endpoint=collector.endpoint)
-    try:
-        with caplog.at_level("DEBUG"):
-            _emit(manager)
-            manager.flush()
-            down = TraceManager(store=store, otlp_endpoint="http://127.0.0.1:9/v1/traces")
-            _emit(down)
-            down.flush()
-            down.close()
-        assert collector.headers[0]["authorization"] == "Bearer collector-secret-7"
-        assert "collector-secret-7" not in repr(manager) + repr(down)
-        assert "collector-secret-7" not in caplog.text
-        assert "collector-secret-7" not in " ".join(r.getMessage() for r in caplog.records)
-        assert "collector-secret-7" not in b"".join(collector.bodies).decode("latin-1")
-        on_disk = b"".join(p.read_bytes() for p in tmp_path.glob("ex.db*"))
-        assert b"collector-secret-7" not in on_disk
-    finally:
-        manager.close()
-        collector.close()
-
-
-def test_endpoint_with_embedded_credentials_is_refused_without_echoing_them(tmp_path: Path) -> None:
-    try:
-        TraceManager(store=ExchangeStore(tmp_path / "ex.db"), otlp_endpoint="http://user:url-secret-9@127.0.0.1:6006/v1/traces")
-    except RuntimeError as exc:
-        assert "url-secret-9" not in str(exc) and tracing.OTLP_HEADERS_ENV in str(exc)
-    else:
-        raise AssertionError("an endpoint embedding credentials must be refused")
-
-
-def test_malformed_collector_headers_do_not_break_sqlite_only_or_read_only_startup(tmp_path: Path, monkeypatch) -> None:
-    monkeypatch.setenv(tracing.OTLP_HEADERS_ENV, "not-a-header")
-    monkeypatch.delenv(OTLP_ENDPOINT_ENV, raising=False)
-    TraceManager(store=ExchangeStore(tmp_path / "a.db")).close()
-    ExchangeStore(tmp_path / "b.db")
-    TraceManager(store=ExchangeStore(tmp_path / "b.db", read_only=True), otlp_endpoint="http://127.0.0.1:9/v1/traces").close()
-    try:
-        TraceManager(store=ExchangeStore(tmp_path / "c.db"), otlp_endpoint="http://127.0.0.1:9/v1/traces")
-    except RuntimeError as exc:
-        assert tracing.OTLP_HEADERS_ENV in str(exc)
-    else:
-        raise AssertionError("malformed headers must be refused once forwarding is on")

@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import re
+from urllib.parse import urlsplit
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any
@@ -16,7 +17,6 @@ from opentelemetry.trace import SpanContext, Status
 from opentelemetry.sdk.trace.export import BatchSpanProcessor, SimpleSpanProcessor, SpanExporter, SpanExportResult
 
 OTLP_ENDPOINT_ENV = "EXCHANGE_REPLAY_OTLP_ENDPOINT"
-OTLP_HEADERS_ENV = "EXCHANGE_REPLAY_OTLP_HEADERS"
 PHOENIX_PROJECT = "exchange-replay"
 
 _ALLOWED_ATTRS = {
@@ -155,41 +155,46 @@ class RedactingForwardExporter(SpanExporter):
         return self.inner.force_flush(timeout_millis)
 
 
-def _collector_headers(raw: str) -> dict[str, str]:
-    """Parse ``name=value,name2=value2``; values may hold credentials, so errors never quote them."""
-    headers: dict[str, str] = {}
-    for part in filter(None, (p.strip() for p in raw.split(","))):
-        name, sep, value = part.partition("=")
-        if not sep or not name.strip():
-            raise RuntimeError(f"{OTLP_HEADERS_ENV} must look like name=value,name2=value2")
-        headers[name.strip()] = value.strip()
-    return headers
+# Hosts a local Phoenix can have: loopback, or the Compose service name. Anything else is refused so spans
+# cannot be forwarded to an unintended destination.
+LOCAL_COLLECTOR_HOSTS = {"127.0.0.1", "localhost", "::1", "phoenix"}
 
 
-def otlp_exporter_for(endpoint: str, headers: dict[str, str] | None = None) -> SpanExporter:
-    """OTLP/HTTP exporter for a collector such as Phoenix (``http://127.0.0.1:6006/v1/traces``).
+class LocalPhoenixExporter(SpanExporter):
+    """Posts OTLP/HTTP protobuf to a local Phoenix and nothing else.
 
-    Collector credentials belong in ``headers`` (from EXCHANGE_REPLAY_OTLP_HEADERS), which only this
-    exporter receives; an endpoint that embeds them is refused, without echoing it, because the URL
-    ends up in SDK log lines.
+    It does not use the SDK's HTTP exporter, which reads OTEL_EXPORTER_OTLP_* variables (headers, client
+    certificates, compression) and would need process-wide environment edits to ignore them. This sends a fixed
+    content type only, over a session that ignores proxy, netrc and CA-bundle variables and refuses redirects.
     """
-    import requests
-    from urllib.parse import urlsplit
-    from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
 
-    parts = urlsplit(endpoint)
-    if parts.username or parts.password or parts.query:
-        raise RuntimeError(f"{OTLP_ENDPOINT_ENV} must not embed credentials or a query; use {OTLP_HEADERS_ENV}")
-    # The SDK reads OTEL_EXPORTER_OTLP_[TRACES_]HEADERS at construction and, depending on its version, merges
-    # them into explicit headers. Those variables may hold credentials meant for another collector, so they
-    # are hidden while the exporter is built. trust_env=False also stops requests attaching netrc credentials.
-    session = requests.Session()
-    session.trust_env = False
-    hidden = {k: os.environ.pop(k) for k in list(os.environ) if k.upper().startswith("OTEL_EXPORTER_OTLP") and k.upper().endswith("HEADERS")}
-    try:
-        return OTLPSpanExporter(endpoint=endpoint, headers=headers or None, timeout=3, session=session)
-    finally:
-        os.environ.update(hidden)
+    def __init__(self, endpoint: str) -> None:
+        import requests
+
+        parts = urlsplit(endpoint)
+        if parts.scheme != "http" or parts.hostname not in LOCAL_COLLECTOR_HOSTS or parts.username or parts.password or parts.query:
+            raise RuntimeError(f"{OTLP_ENDPOINT_ENV} must be a plain http URL for a local Phoenix (127.0.0.1, localhost or phoenix)")
+        self._endpoint = endpoint
+        self._session = requests.Session()
+        self._session.trust_env = False
+
+    def export(self, spans: Any) -> SpanExportResult:  # type: ignore[override]
+        from opentelemetry.exporter.otlp.proto.common.trace_encoder import encode_spans
+
+        try:
+            response = self._session.post(
+                self._endpoint, data=encode_spans(spans).SerializeToString(),
+                headers={"Content-Type": "application/x-protobuf"}, timeout=3, allow_redirects=False)
+        except Exception:  # noqa: BLE001 - a stopped Phoenix must not break a case
+            return SpanExportResult.FAILURE
+        return SpanExportResult.SUCCESS if response.status_code == 200 else SpanExportResult.FAILURE
+
+    def shutdown(self) -> None:
+        self._session.close()
+
+
+def otlp_exporter_for(endpoint: str) -> SpanExporter:
+    return LocalPhoenixExporter(endpoint)
 
 
 @dataclass
@@ -199,7 +204,6 @@ class TraceManager:
     store: Any | None = None
     provider: TracerProvider | None = None
     otlp_endpoint: str | None = field(default=None, repr=False)
-    otlp_headers: dict[str, str] | None = field(default=None, repr=False)
     exporter: PersistentRedactedExporter = field(init=False)
 
     def __post_init__(self) -> None:
@@ -211,12 +215,10 @@ class TraceManager:
         self.provider.add_span_processor(SimpleSpanProcessor(self.exporter))
         endpoint = self.otlp_endpoint if self.otlp_endpoint is not None else os.environ.get(OTLP_ENDPOINT_ENV, "")
         # Read-only rollback must not write anywhere new, so it forwards nothing; existing traces stay readable.
-        # Collector settings are not even parsed unless forwarding is on, so SQLite-only startup cannot fail on them.
         if endpoint and not getattr(self.store, "read_only", False):
-            headers = self.otlp_headers if self.otlp_headers is not None else _collector_headers(os.environ.get(OTLP_HEADERS_ENV, ""))
             # Batched so a slow or stopped collector never delays a case.
             self.provider.add_span_processor(
-                BatchSpanProcessor(RedactingForwardExporter(otlp_exporter_for(endpoint, headers)), schedule_delay_millis=500))
+                BatchSpanProcessor(RedactingForwardExporter(otlp_exporter_for(endpoint)), schedule_delay_millis=500))
         self.tracer = self.provider.get_tracer("exchange_replay")
 
     def flush(self) -> None:
