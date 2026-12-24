@@ -133,6 +133,21 @@ def test_sandboxes_run_the_scripted_driver_even_when_the_environment_asks_for_a_
     app.pool.close_all()
 
 
+def test_sandboxes_never_export_traces_and_discarding_one_closes_its_tracer(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from exchange_replay import tracing
+
+    built: list[str] = []
+    monkeypatch.setattr(tracing, "otlp_exporter_for", lambda endpoint: built.append(endpoint))
+    monkeypatch.setenv("EXCHANGE_REPLAY_OTLP_ENDPOINT", "http://127.0.0.1:6006/v1/traces")
+    app = create_public_app(tmp_path)
+    _visitor(app)
+    (sandbox,) = app.pool._sandboxes.values()
+    tracer = sandbox.app.state.tracer
+    assert built == []
+    app.pool.close_all()
+    assert tracer._owns_provider is False
+
+
 def test_writes_and_new_sandboxes_are_rate_limited_per_address(tmp_path: Path) -> None:
     clock = FakeClock()
     app = PublicDemoApp(tmp_path, DemoLimits(writes_per_minute=3, new_sandboxes_per_ip_per_minute=2), clock=clock)

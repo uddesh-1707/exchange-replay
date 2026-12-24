@@ -1,4 +1,4 @@
-"""Queue trace timeline (EXR-4 part trace-debugging, goal b): bars with durations, slowest and blocked steps flagged."""
+"""Queue trace timeline: bars with durations, with the slowest and blocked steps flagged."""
 
 from pathlib import Path
 
@@ -74,7 +74,7 @@ def test_equal_durations_draw_equal_bars_whatever_the_row_flags_or_depth() -> No
 
 
 def test_model_call_span_covers_the_provider_call(tmp_path: Path) -> None:
-    """EXR-4 part trace-debugging: model latency is the span duration, so the slowest-step flag is right."""
+    """Model latency is the span duration, so the slowest-step flag is right."""
     import time
     from langchain_core.messages import AIMessage
     from exchange_replay.agent.live import LiveToolCallingDriver

@@ -1,4 +1,4 @@
-"""OTLP export to a local collector (EXR-4 part trace-debugging, goal a): redacted spans leave, SQLite keeps its copy."""
+"""OTLP export to a local Phoenix: only redacted spans leave, and SQLite keeps its copy."""
 
 import os
 import threading
@@ -150,7 +150,7 @@ def test_environment_variable_turns_export_on_and_its_absence_keeps_spans_local(
 
 
 def test_export_request_carries_no_ambient_credentials_and_leaves_the_environment_alone(tmp_path: Path, monkeypatch) -> None:
-    """Review of df77200: ambient OTLP headers and proxy settings never reach the local Phoenix, and no variable is edited."""
+    """Ambient OTLP headers and proxy settings never reach the local Phoenix, and no variable is edited."""
     monkeypatch.setenv("OTEL_EXPORTER_OTLP_HEADERS", "authorization=Bearer generic-marker")
     monkeypatch.setenv("OTEL_EXPORTER_OTLP_TRACES_HEADERS", "x-api-key=traces-marker")
     monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:9")
@@ -185,16 +185,31 @@ def test_a_redirecting_collector_gets_no_second_send(tmp_path: Path) -> None:
         elsewhere.close()
 
 
-def test_only_a_local_phoenix_endpoint_is_accepted_and_the_error_does_not_echo_it(tmp_path: Path) -> None:
+def test_only_a_local_phoenix_endpoint_is_accepted_and_the_error_does_not_echo_it(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.delenv(tracing.PRIVATE_HOST_ENV, raising=False)
     for endpoint in ("http://user:url-secret-9@127.0.0.1:6006/v1/traces", "https://127.0.0.1:6006/v1/traces",
-                     "http://collector.example.com:4318/v1/traces", "http://127.0.0.1:6006/v1/traces?key=url-secret-9"):
+                     "http://collector.example.com:4318/v1/traces", "http://127.0.0.1:6006/v1/traces?key=url-secret-9",
+                     "http://localhost:6006/v1/traces", "http://phoenix:6006/v1/traces",
+                     "http://[::1url-secret-9", "http://127.0.0.1:url-secret-9/v1/traces", "http://127.0.0.1/v1/traces"):
         try:
             TraceManager(store=ExchangeStore(tmp_path / "ex.db"), otlp_endpoint=endpoint)
         except RuntimeError as exc:
             assert "url-secret-9" not in str(exc) and "example.com" not in str(exc)
         else:
             raise AssertionError(f"endpoint {endpoint.split('@')[-1]} must be refused")
+    TraceManager(store=ExchangeStore(tmp_path / "ex.db"), otlp_endpoint="http://[::1]:6006/v1/traces").close()
+
+
+def test_the_compose_service_name_is_accepted_only_when_the_compose_file_names_it(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv(tracing.PRIVATE_HOST_ENV, "phoenix")
     TraceManager(store=ExchangeStore(tmp_path / "ex.db"), otlp_endpoint="http://phoenix:6006/v1/traces").close()
+    try:
+        TraceManager(store=ExchangeStore(tmp_path / "ex.db"), otlp_endpoint="http://other:6006/v1/traces")
+    except RuntimeError:
+        pass
+    else:
+        raise AssertionError("a host other than the named service must be refused")
+    assert "EXCHANGE_REPLAY_OTLP_PRIVATE_HOST=phoenix" in Path("compose.yaml").read_text(encoding="utf-8")
 
 
 def test_read_only_rollback_forwards_nothing(tmp_path: Path, monkeypatch) -> None:

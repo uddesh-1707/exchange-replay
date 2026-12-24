@@ -1,4 +1,4 @@
-"""Approval and commit spans keep request text out of traces (EXR-4 part trace-debugging; review of the span repairs)."""
+"""Approval and commit spans keep request text out of traces."""
 
 import sqlite3
 from pathlib import Path
@@ -78,7 +78,7 @@ def test_unexpected_store_error_marks_the_span_without_its_text(tmp_path: Path, 
 
 
 def test_original_error_surfaces_when_failure_tracing_itself_fails(tmp_path: Path, monkeypatch, caplog) -> None:
-    """Review of f2391c4: a second store error while tracing a failure never replaces the original error."""
+    """A second store error while tracing a failure never replaces the original error."""
     app = create_app(db_path=tmp_path / "ex.db", checkpoint_db_path=tmp_path / "ckpt.db")
     client = TestClient(app, follow_redirects=False, raise_server_exceptions=False)
 
@@ -111,7 +111,7 @@ def test_original_error_surfaces_when_failure_tracing_itself_fails(tmp_path: Pat
 
 
 def test_stale_direct_commit_span_omits_the_unverified_proposal_version(tmp_path: Path) -> None:
-    """Review of 8dae847 and df77200: a blocked stale commit returns a result, so its span must not echo the caller's version."""
+    """A blocked stale commit returns a result rather than raising, so its span must not echo the caller's version."""
     app, client = _client(tmp_path)
     client.post("/ui/session", data={"cap_token": "cap_supervisor_local"}, headers=ORIGIN)
     client.post(f"/ui/cases/{CASE0_ID}/start", headers=ORIGIN)

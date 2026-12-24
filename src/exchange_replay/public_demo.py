@@ -120,6 +120,7 @@ class SandboxPool:
         sandbox = self._sandboxes.pop(sandbox_id, None)
         if sandbox is not None:
             sandbox.app.state.runner.close()
+            sandbox.app.state.tracer.close()
             shutil.rmtree(sandbox.path, ignore_errors=True)
 
     def close_all(self) -> None:

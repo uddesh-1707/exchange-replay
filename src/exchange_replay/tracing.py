@@ -155,9 +155,11 @@ class RedactingForwardExporter(SpanExporter):
         return self.inner.force_flush(timeout_millis)
 
 
-# Hosts a local Phoenix can have: loopback, or the Compose service name. Anything else is refused so spans
-# cannot be forwarded to an unintended destination.
-LOCAL_COLLECTOR_HOSTS = {"127.0.0.1", "localhost", "::1", "phoenix"}
+# Numeric loopback only: a name such as "localhost" or "phoenix" goes through DNS and could resolve off-machine.
+# The supplied Compose file sets PRIVATE_HOST to its Phoenix service name, the one named destination allowed.
+LOOPBACK_HOSTS = {"127.0.0.1", "::1"}
+PRIVATE_HOST_ENV = "EXCHANGE_REPLAY_OTLP_PRIVATE_HOST"
+_BAD_ENDPOINT = f"{OTLP_ENDPOINT_ENV} must be a plain http URL with a port for a local Phoenix (127.0.0.1 or the Compose service)"
 
 
 class LocalPhoenixExporter(SpanExporter):
@@ -171,9 +173,15 @@ class LocalPhoenixExporter(SpanExporter):
     def __init__(self, endpoint: str) -> None:
         import requests
 
-        parts = urlsplit(endpoint)
-        if parts.scheme != "http" or parts.hostname not in LOCAL_COLLECTOR_HOSTS or parts.username or parts.password or parts.query:
-            raise RuntimeError(f"{OTLP_ENDPOINT_ENV} must be a plain http URL for a local Phoenix (127.0.0.1, localhost or phoenix)")
+        try:
+            parts = urlsplit(endpoint)
+            host, port = parts.hostname, parts.port
+        except ValueError:
+            raise RuntimeError(_BAD_ENDPOINT) from None  # the parser's own message can quote the input
+        private_host = os.environ.get(PRIVATE_HOST_ENV, "")
+        local = host in LOOPBACK_HOSTS or (bool(private_host) and host == private_host)
+        if parts.scheme != "http" or not local or port is None or parts.username or parts.password or parts.query:
+            raise RuntimeError(_BAD_ENDPOINT)
         self._endpoint = endpoint
         self._session = requests.Session()
         self._session.trust_env = False

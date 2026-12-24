@@ -109,7 +109,8 @@ def create_app(
     store = ExchangeStore(resolved_db, read_only=resolved_read_only)
     if seed_demo and not resolved_read_only:
         seed_case0(store)
-    tracer = TraceManager(store=store)
+    # A hosted sandbox never exports: an inherited endpoint would start a forwarding worker per visitor.
+    tracer = TraceManager(store=store, otlp_endpoint="" if public_demo else None)
     runner = ExchangeWorkflowRunner(
         store=store,
         checkpoint_db_path=str(resolved_ckpt),
