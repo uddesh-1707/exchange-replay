@@ -371,13 +371,17 @@ def test_unbounded_spend_settings_are_refused_before_any_call(live, flag, value)
     assert code == 2 and summary["status"] == "not_run" and live.calls == []
 
 
-def _reply(prompt_tokens, completion_tokens, text="Hello."):
-    """The shape litellm returns for Gemini: a zero count stands for a count the provider omitted."""
-    usage = SimpleNamespace(prompt_tokens=prompt_tokens, completion_tokens=completion_tokens)
+def _reply(prompt_tokens, completion_tokens, text="Hello.", total=None):
+    """The shape litellm returns for Gemini: a zero count stands for a count the provider omitted, and the total is
+    Gemini's own, so it exceeds the two counts when thinking tokens were billed."""
+    total = prompt_tokens + completion_tokens if total is None else total
+    usage = SimpleNamespace(prompt_tokens=prompt_tokens, completion_tokens=completion_tokens, total_tokens=total)
     return SimpleNamespace(usage=usage, choices=[SimpleNamespace(message=SimpleNamespace(content=text, tool_calls=None))])
 
 
-@pytest.mark.parametrize("response", [_reply(0, 25), _reply(120, 0), _reply(0, 0)])
+@pytest.mark.parametrize("response", [_reply(0, 25), _reply(120, 0), _reply(0, 0),
+                                      _reply(120, 0, text="", total=135),  # thinking billed, nothing visible
+                                      _reply(120, 25, total=150), _reply(120, 25, total="145")])
 def test_a_zero_filled_partial_usage_keeps_the_reservation_as_unreconciled(monkeypatch, response):
     monkeypatch.setattr(llm_utils, "completion", lambda *a, **k: response)
     guard = SpendGuard(ceiling_usd=10.0, price_in=1.5, price_out=7.5, reserve_usd=0.3)
@@ -388,7 +392,7 @@ def test_a_zero_filled_partial_usage_keeps_the_reservation_as_unreconciled(monke
 
 
 def test_complete_usage_is_settled_at_the_reported_counts_and_an_empty_reply_may_report_zero_output(monkeypatch):
-    replies = iter([_reply(120, 25), _reply(80, 0, text="")])
+    replies = iter([_reply(120, 25), _reply(80, 0, text="", total=80)])
     monkeypatch.setattr(llm_utils, "completion", lambda *a, **k: next(replies))
     guard = SpendGuard(ceiling_usd=10.0, price_in=1.5, price_out=7.5, reserve_usd=0.3)
     with _metered(guard):
@@ -405,6 +409,46 @@ def test_the_input_bound_counts_every_argument_not_only_messages_and_tools(monke
         llm_utils.completion(model="m", messages=[], system_instruction="y" * 5000)
 
     assert guard.tokens_by_role["customer"][0] >= 5000 + tau2_runner.REQUEST_FRAMING_BYTES
+
+
+def _adapter_body(monkeypatch, messages, tools):
+    """The request body the real Gemini adapter builds, captured at the HTTP layer with no network."""
+    import litellm
+    import litellm.llms.custom_httpx.http_handler as http
+
+    seen = {}
+
+    def capture(self, url, data=None, json=None, **kwargs):
+        seen["body"] = data if data is not None else json
+        raise ConnectionError("no network in tests")
+
+    monkeypatch.setattr(http.HTTPHandler, "post", capture)
+    with pytest.raises(Exception):
+        litellm.completion(model="gemini/gemini-3.8-flash", messages=messages, tools=tools, api_key="stand-in",
+                           max_tokens=100, num_retries=0)
+    return len(json.dumps(seen["body"]).encode("utf-8"))
+
+
+def _transcript(turns):
+    messages = [{"role": "system", "content": "Policy. " * 800}]
+    for i in range(turns):
+        messages += [{"role": "user", "content": "ok"},
+                     {"role": "assistant", "content": None,
+                      "tool_calls": [{"id": f"c{i}", "type": "function", "function": {"name": "f", "arguments": "{}"}}]},
+                     {"role": "tool", "tool_call_id": f"c{i}", "content": "\u00e9\n"}]
+    tools = [{"type": "function", "function": {"name": f"f{i}", "description": "d",
+                                               "parameters": {"type": "object", "properties": {}}}} for i in range(30)]
+    return messages, tools
+
+
+@pytest.mark.parametrize("turns", [1, 20, 120])
+def test_the_input_bound_covers_the_request_the_real_gemini_adapter_builds(monkeypatch, turns):
+    messages, tools = _transcript(turns)
+
+    built = _adapter_body(monkeypatch, messages, tools)
+
+    bound = tau2_runner.request_bytes_bound({"messages": messages, "tools": tools, "model": "m", "max_tokens": 100})
+    assert bound >= built
 
 
 @pytest.mark.parametrize("flags,named", [(["--agent-model", "gemini/gemini-9-pro"], "agent"),

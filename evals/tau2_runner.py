@@ -50,8 +50,19 @@ DEFAULT_PRICE_IN, DEFAULT_PRICE_OUT = 1.50, 7.50
 # conservative ceiling. These are not read from the provider; a model outside this table, or prices entered below it,
 # are refused before any paid call.
 PRICED_MODELS = {DEFAULT_MODEL: (DEFAULT_PRICE_IN, DEFAULT_PRICE_OUT)}
-# Bytes added to the serialized request for the system text and framing the provider adapter builds around it.
+# Bytes the provider adapter adds around the serialized request: a fixed allowance for its envelope, and more for each
+# message and tool, since it wraps each one in role and part structures. tests/test_tau2_runner.py measures the body
+# the real Gemini adapter builds against this bound.
 REQUEST_FRAMING_BYTES = 4096
+FRAMING_BYTES_PER_ITEM = 256
+
+
+def request_bytes_bound(kwargs: dict[str, Any]) -> int:
+    """An upper bound, in bytes, on the request the adapter builds from these call arguments. A token covers at least
+    one byte, so this also bounds the input tokens. Every argument is counted, not only messages and tools."""
+    sent = {k: v for k, v in kwargs.items() if k != "mock_response"}
+    items = len(kwargs.get("messages") or []) + len(kwargs.get("tools") or [])
+    return len(json.dumps(sent, default=str).encode("utf-8")) + REQUEST_FRAMING_BYTES + FRAMING_BYTES_PER_ITEM * items
 
 
 def unsupported_profile(cfg: Any) -> str | None:
@@ -161,7 +172,9 @@ def _produced_output(response: Any) -> bool:
 def _usage_counts(response: Any) -> tuple[int, int] | None:
     """The reported token counts, or None when they cannot be trusted: missing, non-integer, negative, or zero where
     the call plainly used tokens. litellm fills a count the Gemini response omits with 0, so a zero prompt count, or a
-    zero output count beside a reply, is an omission rather than a measurement."""
+    zero output count beside a reply, is an omission rather than a measurement. Gemini also bills thinking tokens that
+    can leave the visible counts short, so the total must be present and equal the two counts; a zero output count
+    stands only when the total affirmatively shows nothing else was billed."""
     usage = getattr(response, "usage", None)
     counts = []
     for name in ("prompt_tokens", "completion_tokens"):
@@ -169,6 +182,9 @@ def _usage_counts(response: Any) -> tuple[int, int] | None:
         if isinstance(value, bool) or not isinstance(value, int) or value < 0:
             return None
         counts.append(value)
+    total = getattr(usage, "total_tokens", None)
+    if isinstance(total, bool) or not isinstance(total, int) or total != counts[0] + counts[1]:
+        return None
     if counts[0] == 0 or (counts[1] == 0 and _produced_output(response)):
         return None
     return counts[0], counts[1]
@@ -193,10 +209,7 @@ def metered_provider(guard: SpendGuard, run: _Run) -> Any:
             _ROLE.reset(token)
 
     def completion(*args: Any, **kwargs: Any) -> Any:
-        # A token covers at least one byte of the request, so its serialized size, plus framing the adapter adds,
-        # bounds the input tokens. Every argument is counted, not only messages and tools.
-        sent = {k: v for k, v in kwargs.items() if k != "mock_response"}
-        input_tokens = len(json.dumps(sent, default=str).encode("utf-8")) + REQUEST_FRAMING_BYTES
+        input_tokens = request_bytes_bound(kwargs)
         try:
             bound = guard.begin_call(input_tokens)
         except BudgetExceeded:
