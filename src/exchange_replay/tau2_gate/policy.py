@@ -20,10 +20,12 @@ DECLINE = re.compile(r"^\W*(no|nope|nah|don't|do not|never mind|nevermind|cancel
 def read_customer_reply(text: str) -> str:
     """'confirm' only for an unqualified yes to the terms just shown, 'decline' for a clear no, else 'unclear'.
 
-    Every word must be a yes word or plain filler, so a condition, a question, a change or a second request ("yes, but
-    also...", "yes if it is free") is never a yes and the terms are put to the customer again."""
-    words = re.findall(r"[a-z']+", text.lower())
-    if words and all(w in YES_WORDS or w in FILLER_WORDS for w in words) and any(w in YES_WORDS for w in words):
+    Every word must be a yes word or plain filler and nothing but commas, full stops and exclamation marks may sit
+    between them, so a question ("Yes?"), a number, a condition or a second request is never a yes."""
+    lowered = text.lower()
+    words = re.findall(r"[a-z']+", lowered)
+    leftover = re.sub(r"[a-z']+", lambda m: "" if m.group() in YES_WORDS | FILLER_WORDS else "x", lowered)
+    if any(w in YES_WORDS for w in words) and re.fullmatch(r"[\s,.!]*", leftover):
         return "confirm"
     if DECLINE.match(text) and not any(w in YES_WORDS for w in words):
         return "decline"

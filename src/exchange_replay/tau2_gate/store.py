@@ -155,7 +155,7 @@ class GateStore:
                         terms_text: str, snapshot: dict[str, Any]) -> dict[str, Any]:
         """Record one immutable proposal. The same open terms are returned instead of duplicated; a new proposal on the
         same target replaces an open older one, because the customer has changed what they are asked to approve."""
-        terms_hash = canonical_hash({"kind": action_kind, "args": arguments, "snapshot": snapshot,
+        terms_hash = canonical_hash({"kind": action_kind, "args": arguments, "snapshot": snapshot, "terms": terms_text,
                                      "policy": GATE_POLICY_VERSION})
         with self._tx() as conn:
             marks = ",".join("?" * len(OPEN_STATUSES))
@@ -273,8 +273,6 @@ class GateStore:
             customer, supervisor = decisions.get("customer_confirm"), decisions.get("supervisor_approve")
             if customer is None or supervisor is None:
                 return block("missing_approvals", "Both the customer yes and the supervisor approval are required", False)
-            if customer["consumed"] or supervisor["consumed"]:
-                return block("approvals_already_consumed", "The approvals were already used", False)
             if customer["terms_hash"] != row["terms_hash"] or supervisor["terms_hash"] != row["terms_hash"]:
                 return block("decision_terms_mismatch", "The approvals are for other terms", True)
             if canonical_hash(current_snapshot) != canonical_hash(json.loads(row["snapshot_json"])):

@@ -73,11 +73,12 @@ class BudgetExceeded(Exception):
 
 
 class SpendGuard:
-    """Meters every billable model call and refuses one that could pass the ceiling.
+    """Meters model calls and refuses one whose estimate would pass the ceiling.
 
-    A call reserves its worst case before it is made and settles to its real token use after, so workers running at
-    once share one ceiling. Calls count by role (agent, customer, judge) and stay counted when their trial later fails.
-    Cost is token use times the plan's prices: an estimate of the bill, not the bill."""
+    A call holds an estimate (input approximated, output a fixed allowance) before it is made and settles to its
+    reported token use after, so workers running at once share one ceiling. The estimate is not a bound: no output cap
+    is sent, and a call that raises is released uncounted. Calls that returned stay counted by role (agent, customer,
+    judge) when their trial later fails. Cost is token use times the plan's prices: an estimate of the bill."""
 
     def __init__(self, ceiling_usd: float, price_in: float, price_out: float, reserve_usd: float,
                  call_output_tokens: int = 8192) -> None:
@@ -197,7 +198,7 @@ def render_report(summary: dict[str, Any]) -> str:
         f"judge `{summary['models']['judge']}`.",
         f"- Trials per task: {summary['trials_per_task']}. Spend ceiling ${summary['ceiling_usd']:.2f}. Metered "
         f"model-call cost ${summary['recorded_cost_usd']:.2f} over {summary['model_calls']} calls ({roles}), "
-        f"including trials that later failed; estimated from token use at ${summary['prices']['input']}/M input "
+        f"including calls of trials that later failed (a call that raised is not counted); estimated from token use at ${summary['prices']['input']}/M input "
         f"and ${summary['prices']['output']}/M output tokens, not read from a bill.",
         f"- Cohort: {summary['outside_development']} of the {summary['intended_tasks']} test tasks are outside the "
         f"original eight-case development set; the other "

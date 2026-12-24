@@ -68,6 +68,7 @@ def test_commit_with_unchanged_state_gives_one_ticket_then_one_receipt():
     p = _approved(store)
     first = store.begin_commit(p["proposal_id"], current_snapshot=SNAPSHOT, idempotency_key="k1")
     assert first.ticket is not None and first.ticket.arguments == ARGS
+    assert all(d["consumed"] == 1 for d in store.decisions(p["proposal_id"]))
     receipt = store.complete_commit(first.ticket, result_hash="h")
 
     second = store.begin_commit(p["proposal_id"], current_snapshot=SNAPSHOT, idempotency_key="k2")
@@ -109,6 +110,8 @@ def test_same_terms_open_twice_is_one_proposal_and_a_newer_one_on_the_target_rep
     ("Sure, and can you also cancel my other order?", "unclear"),
     ("I think so, maybe yes.", "unclear"),
     ("Okay, thanks.", "confirm"),
+    ("Yes?", "unclear"),
+    ("Sure, 2 of them.", "unclear"),
 ])
 def test_only_an_unqualified_yes_confirms_the_terms_and_anything_else_is_asked_again(reply, expected):
     assert read_customer_reply(reply) == expected

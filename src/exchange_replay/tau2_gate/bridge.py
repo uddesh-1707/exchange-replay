@@ -15,15 +15,18 @@ from exchange_replay.tau2_gate.store import CommitDecision, GateStore, canonical
 
 AUTH_TOOLS = ("find_user_id_by_email", "find_user_id_by_name_zip")
 # tau2's agent builder hands a factory the tools but not the environment, so the bridge is found from the toolkit.
-_BRIDGES: "weakref.WeakKeyDictionary[Any, GateBridge]" = weakref.WeakKeyDictionary()
+# Keyed by toolkit id with weak values: a bridge holds its toolkit, so the id cannot be reused while the entry lives,
+# and a finished session's database and store are freed instead of kept by this table.
+_BRIDGES: "weakref.WeakValueDictionary[int, GateBridge]" = weakref.WeakValueDictionary()
 
 
 def bridge_for_tools(tools: list[Any]) -> "GateBridge | None":
     """The bridge of the toolkit that these tau2 tool objects are bound to."""
     for tool in tools:
         toolkit = getattr(getattr(tool, "_func", None), "__self__", None)
-        if toolkit is not None and toolkit in _BRIDGES:
-            return _BRIDGES[toolkit]
+        bridge = _BRIDGES.get(id(toolkit)) if toolkit is not None else None
+        if bridge is not None:
+            return bridge
     return None
 
 
@@ -62,7 +65,7 @@ class GateBridge:
         self._last_shown: list[str] = []
         # call id -> proposal id for the calls this engine issued; a commit also needs its proposal to still be approved, which one commit consumes.
         self._commit_calls: dict[str, str] = {}
-        _BRIDGES[tools] = self
+        _BRIDGES[id(tools)] = self
         self._committed: list[tuple[str, str]] = []
         store.open_conversation(conversation_id)
 
@@ -95,8 +98,7 @@ class GateBridge:
                 self.stats.invalid_proposals += 1
                 self.stats.invalid_actions.append(f"{kind} {target_of(kind, args)}")
                 return ProposeResult(None, f"Error: {outcome['error']}")
-            _, dry = self.adapter.dry_run(kind, args)
-            terms = self.adapter.terms_text(kind, args, dry)
+            terms = self.adapter.terms_text(kind, args, outcome["result"])
             proposal = self.store.create_proposal(conversation_id=self.conversation_id, action_kind=kind,
                                                   target=target_of(kind, args), arguments=args, terms_text=terms,
                                                   snapshot=snapshot)

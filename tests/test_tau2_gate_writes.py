@@ -13,11 +13,13 @@ import pytest
 pytest.importorskip("tau2")
 
 from tau2.data_model.message import AssistantMessage, ToolCall, ToolMessage, UserMessage  # noqa: E402
+from tau2.data_model.tasks import EnvFunctionCall  # noqa: E402
 from tau2.domains.retail.data_model import GiftCard  # noqa: E402
 from tau2.domains.retail.environment import get_environment  # noqa: E402
 
 from exchange_replay.tau2_gate.actions import WRITE_TOOLS  # noqa: E402
 from exchange_replay.tau2_gate.agent import GatedRetailAgent  # noqa: E402
+from exchange_replay.tau2_gate.bridge import bridge_for_tools  # noqa: E402
 from tests.tau2_helpers import (  # noqa: E402
     approve,
     fresh_gate,
@@ -290,8 +292,13 @@ def test_a_model_call_for_an_approved_write_is_refused_because_the_engine_did_no
 
     assert refused.error and refused.execution_status == "rejected" and env.get_db_hash() == before
     assert store.get_proposal(proposal_id)["status"] == "approved"
+    # Every inherited public route to the toolkit is closed to writes, with or without an approved proposal.
     with pytest.raises(PermissionError):
-        env.make_tool_call(kind, **args)  # the inherited path to the toolkit is closed too
+        env.make_tool_call(kind, **args)
+    with pytest.raises(PermissionError):
+        env.use_tool(kind, **args)
+    with pytest.raises(PermissionError):
+        env.run_env_function_call(EnvFunctionCall(env_type="assistant", func_name=kind, arguments=args))
     assert env.get_db_hash() == before
 
 
@@ -435,3 +442,38 @@ def test_the_agent_is_built_by_tau2_from_its_registered_name_and_finds_its_envir
     assert isinstance(agent, GatedRetailAgent) and agent.bridge is bridge
     with pytest.raises(ValueError):
         build_agent(AGENT_NAME, get_environment(), llm="scripted")  # tau2's own environment has no gate
+
+
+def test_cancel_terms_list_every_refund_tau2_records_including_one_from_an_earlier_payment_change():
+    # The pinned cancel tool refunds every payment-history row, so after a payment change it refunds three rows. Expected
+    # rows come from tau2's own cancel run on a reference copy in the same state.
+    _, change = usable_reference_write("modify_pending_order_payment")
+    env, bridge, _ = fresh_gate()
+    reference = get_environment()
+    for target in (env.tools, reference.tools):
+        target.modify_pending_order_payment(**change)
+    cancel = {"order_id": change["order_id"], "reason": "no longer needed"}
+    seen = len(reference.tools.db.orders[change["order_id"]].payment_history)
+    reference.tools.cancel_pending_order(**cancel)
+    refunds = reference.tools.db.orders[change["order_id"]].payment_history[seen:]
+    verify_customer(env, env.tools.db.orders[change["order_id"]].user_id)
+
+    terms = bridge.propose("cancel_pending_order", cancel).proposal["terms_text"]
+
+    assert len(refunds) == 3 and terms.count("refund of") == 3
+    assert all(f"refund of ${r.amount:,.2f} to {r.payment_method_id}" in terms for r in refunds)
+
+
+def test_a_finished_session_is_not_kept_alive_by_the_agent_registry():
+    import gc
+    import weakref
+
+    def session():
+        env, bridge, _ = fresh_gate()
+        tools = env.get_tools()
+        assert bridge_for_tools(tools) is bridge
+        return weakref.ref(bridge)
+
+    ref = session()
+    gc.collect()
+    assert ref() is None

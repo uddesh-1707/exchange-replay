@@ -42,7 +42,7 @@ def test_every_billable_role_is_metered_at_the_provider_call_by_role():
 
 
 def test_a_call_that_could_pass_the_ceiling_is_stopped_before_the_provider_and_flags_the_trial():
-    guard = SpendGuard(ceiling_usd=0.01, price_in=1.5, price_out=7.5, reserve_usd=0.0)  # one worst case is $0.06
+    guard = SpendGuard(ceiling_usd=0.01, price_in=1.5, price_out=7.5, reserve_usd=0.0)  # one call's estimate is $0.06
     with tau2_runner.metered_provider(guard):
         tau2_runner._BUDGET_HIT.hit = False
         with pytest.raises(BudgetExceeded):

@@ -79,7 +79,7 @@ def test_per_action_counts_group_trials_by_the_writes_a_task_uses():
 def test_spend_guard_costs_a_call_at_the_plan_prices_and_attributes_it_to_its_role():
     guard = SpendGuard(ceiling_usd=1.0, price_in=1.5, price_out=7.5, reserve_usd=0.3)
     held = guard.begin_call(input_tokens=200_000)
-    assert held == pytest.approx(200_000 * 1.5 / 1e6 + 8_192 * 7.5 / 1e6)  # worst case: 8,192 output tokens
+    assert held == pytest.approx(200_000 * 1.5 / 1e6 + 8_192 * 7.5 / 1e6)  # estimate: 8,192 output tokens
     guard.settle_call(held, "judge", 200_000, 10_000)
     # 200,000 input and 10,000 output tokens at $1.50 and $7.50 per million: $0.30 + $0.075.
     assert guard.spent == pytest.approx(0.375) and guard.held == pytest.approx(0.0)

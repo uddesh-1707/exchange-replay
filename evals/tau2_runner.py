@@ -140,8 +140,9 @@ _BUDGET_HIT = threading.local()
 
 @contextmanager
 def metered_provider(guard: SpendGuard) -> Any:
-    """Meter every model call tau2 makes (agent, customer and judge all go through one `completion`), reserving the
-    worst case before the call and settling to the real token use after it, so workers share one ceiling."""
+    """Meter every model call tau2 makes (agent, customer and judge all go through one `completion`): hold an estimate
+    before the call and settle to the reported token use after it, so workers share one ceiling. The estimate is not a
+    bound on what one call can cost."""
     import tau2.utils.llm_utils as llm_utils
 
     real_completion, real_generate_once = llm_utils.completion, llm_utils._generate_once
@@ -154,7 +155,7 @@ def metered_provider(guard: SpendGuard) -> Any:
             _ROLE.reset(token)
 
     def completion(*args: Any, **kwargs: Any) -> Any:
-        # Characters over three is a deliberate overestimate of input tokens for the worst-case reservation.
+        # Characters over three approximates input tokens; it is an estimate, not a bound.
         held = None
         try:
             held = guard.begin_call(len(json.dumps([kwargs.get("messages"), kwargs.get("tools")], default=str)) // 3)

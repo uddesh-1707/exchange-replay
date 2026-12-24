@@ -9,8 +9,6 @@ from __future__ import annotations
 import json
 from typing import Any
 
-from exchange_replay.tau2_gate.store import canonical_hash
-
 WRITE_TOOLS = (
     "cancel_pending_order",
     "exchange_delivered_order_items",
@@ -84,7 +82,9 @@ class RetailAdapter:
 
     def _outcome(self, kind: str, args: dict[str, Any]) -> dict[str, Any]:
         ok, result = self.dry_run(kind, args)
-        return {"ok": ok, "result_hash": canonical_hash(result) if ok else None, "error": None if ok else result}
+        # The one preview: the terms are written from it and the commit-time comparison covers it, so what the customer
+        # is shown and what the tool would do cannot differ.
+        return {"ok": ok, "result": result if ok else None, "error": None if ok else result}
 
     def dry_run(self, kind: str, args: dict[str, Any]) -> tuple[bool, Any]:
         """Run the real tau2 tool on a private copy holding only the records it can read or change."""
@@ -122,9 +122,8 @@ class RetailAdapter:
         order = db.orders[args["order_id"]]
         head = f"order {order.order_id} (status {order.status})"
         if kind == "cancel_pending_order":
-            return (f"Cancel {head} because it was {args['reason']}. The full amount of "
-                    f"{_money(sum(p.amount for p in order.payment_history if p.transaction_type == 'payment'))} "
-                    "is refunded to the original payment method. Reply yes to confirm, or tell me what to change.")
+            return (f"Cancel {head} because it was {args['reason']}. Money moves as follows: "
+                    f"{self._new_payments(order, dry_result)}. Reply yes to confirm, or tell me what to change.")
         if kind == "modify_pending_order_address":
             return (f"Change the shipping address of {head} to {self._address(args)}. "
                     "Reply yes to confirm, or tell me what to change.")
