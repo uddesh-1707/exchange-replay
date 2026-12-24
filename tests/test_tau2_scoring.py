@@ -155,7 +155,8 @@ def test_a_run_missing_the_comparison_agent_or_a_task_is_incomplete_with_no_rate
     summary = _summary(40, summarize(trials, test_ids=ids, outside_dev_ids=set(ids[8:]), inspected_ids=set(ids[:8]),
                                      write_kinds={}, k_max=2, expected_agents=BOTH))
     assert classify(summary) == "incomplete"
-    assert summary["agents"][AGENT_GATED]["pass_hat_k_all"][2]["rate"] == 1.0
+    # The gated agent finished everything, but its rate waits for a valid run of the comparison agent too.
+    assert summary["agents"][AGENT_GATED]["complete"] and summary["agents"][AGENT_GATED]["pass_hat_k_all"][2]["rate"] is None
     assert summary["agents"][AGENT_STOCK]["pass_hat_k_all"][2]["rate"] is None
     assert "Incomplete run" in render_report(summary)
 

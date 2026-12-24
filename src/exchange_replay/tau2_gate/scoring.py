@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import math
 from math import comb
 from typing import Any
 
@@ -70,13 +71,20 @@ class BudgetExceeded(Exception):
 class SpendGuard:
     """Meters model calls one at a time against a ceiling.
 
-    Each call is bounded: the runner sends an output-token cap and no retries, so a call's cost cannot pass the input
-    estimate plus the cap at the plan's prices. A call is refused when that bound would pass the ceiling. A call that
-    raises, or that returns without usage, is charged at its bound because its real cost is unknown, and is counted as
-    unreconciled. Cost is token use times the plan's prices: an estimate of the bill, to reconcile before publishing."""
+    Each call is bounded only under two assumptions the guard cannot check: the caller passes an upper bound on the
+    call's input tokens, and the prices are the provider's real ones (the plan's prices are unverified). Given those, the
+    runner's output-token cap and zero retries keep a call's cost under input bound plus cap, and a call is refused when
+    that bound would pass the ceiling. A call that raises, or whose usage cannot be trusted, is charged at its bound and
+    counted as unreconciled. Cost is token use times those prices: an estimate of the bill, to reconcile before
+    publishing."""
 
     def __init__(self, ceiling_usd: float, price_in: float, price_out: float, reserve_usd: float,
                  output_cap_tokens: int = 8192) -> None:
+        settings = {"ceiling": ceiling_usd, "input price": price_in, "output price": price_out, "reserve": reserve_usd}
+        bad = sorted(name for name, v in settings.items()
+                     if not math.isfinite(v) or v < 0 or (v == 0 and name != "reserve"))
+        if bad or output_cap_tokens <= 0:
+            raise ValueError(f"spend settings must be finite and positive (reserve may be 0): {', '.join(bad)}")
         self.ceiling, self.price_in, self.price_out, self.reserve = ceiling_usd, price_in, price_out, reserve_usd
         self.output_cap_tokens = output_cap_tokens
         self.spent = 0.0
@@ -121,11 +129,12 @@ def summarize(trials: list[Trial], *, test_ids: list[str], outside_dev_ids: set[
               write_kinds: dict[str, list[str]], k_max: int, expected_agents: list[str],
               withhold: bool = False) -> dict[str, Any]:
     """Per expected agent: pass^1..k on the selected test tasks, on those outside the original development set and on
-    the inspected ones. An agent that lacks k_max finished trials on every selected task, an absent agent, and every
-    agent when `withhold` is set (canned or hand-picked runs) has its rates blanked in this one place, so the report and
+    the inspected ones. When any expected agent lacks k_max finished trials on a selected task, or `withhold` is set
+    (canned, hand-picked or single-agent runs), every agent's rates are blanked in this one place, so the report and
     the JSON cannot disagree."""
     selected = set(test_ids)
     out: dict[str, Any] = {}
+    tables_of: dict[str, dict[str, Any]] = {}
     for agent in expected_agents:
         mine = [t for t in trials if t.agent == agent]
         gate_totals: dict[str, int] = {}
@@ -140,10 +149,7 @@ def summarize(trials: list[Trial], *, test_ids: list[str], outside_dev_ids: set[
         }
         complete = bool(tables["pass_hat_k_all"][k_max]["tasks"]) and \
             tables["pass_hat_k_all"][k_max]["covered"] == tables["pass_hat_k_all"][k_max]["tasks"]
-        if withhold or not complete:
-            for table in tables.values():
-                for cell in table.values():
-                    cell["rate"] = None
+        tables_of[agent] = tables
         out[agent] = {
             "trials": len(mine),
             "unfinished": sum(1 for t in mine if t.error == NOT_FINISHED),
@@ -153,6 +159,12 @@ def summarize(trials: list[Trial], *, test_ids: list[str], outside_dev_ids: set[
             "per_action": per_action_counts(mine, write_kinds),
             "gate": gate_totals,
         }
+    # One decision for the whole comparison: a rate of one agent only means something beside a valid run of the other.
+    if withhold or not all(a["complete"] for a in out.values()):
+        for tables in tables_of.values():
+            for table in tables.values():
+                for cell in table.values():
+                    cell["rate"] = None
     return out
 
 

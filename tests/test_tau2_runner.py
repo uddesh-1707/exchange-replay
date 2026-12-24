@@ -128,18 +128,26 @@ def test_a_pass_needs_one_judge_result_for_each_required_assertion_label():
     assert not tau2_runner.graded_completely(task, _graded(task, [wanted[0]] * len(wanted)))
 
 
-@pytest.fixture
-def live(monkeypatch):
-    """A provider stand-in under the real runner: canned text by role, every call recorded."""
+def _stand_in(monkeypatch, restrict):
+    """A provider stand-in under the real runner: canned text by role, every call recorded. The judge answers, for each
+    required assertion that appears in its prompt, that it was met, so a task's required labels match one to one."""
     monkeypatch.setenv("GEMINI_API_KEY", "stand-in")
     monkeypatch.setattr(nl, "DEFAULT_LLM_NL_ASSERTIONS", nl.DEFAULT_LLM_NL_ASSERTIONS)
     monkeypatch.setattr(nl, "DEFAULT_LLM_NL_ASSERTIONS_ARGS", getattr(nl, "DEFAULT_LLM_NL_ASSERTIONS_ARGS", {}),
                         raising=False)
-    # Tasks with no natural-language assertions, so the canned empty judge answer matches their required checks.
-    plain = [t for t in get_tasks("test") if not t.evaluation_criteria.nl_assertions][:2]
-    monkeypatch.setattr(tau2_runner, "load_tasks", lambda which: plain)
-    real = llm_utils.completion
-    state = SimpleNamespace(calls=[], fail_role=None, in_flight=0, max_in_flight=0)
+    tasks = get_tasks("test")
+    assertions = sorted({a for t in tasks for a in t.evaluation_criteria.nl_assertions or []})
+    if restrict:
+        # Tasks with no natural-language assertions, so the empty judge answer matches their required checks.
+        plain = [t for t in tasks if not t.evaluation_criteria.nl_assertions][:2]
+        monkeypatch.setattr(tau2_runner, "load_tasks", lambda which: plain)
+        tasks = plain
+    real, real_trial = llm_utils.completion, tau2_runner._one_trial
+    state = SimpleNamespace(calls=[], fail_role=None, fail_agent=None, agent=None, in_flight=0, max_in_flight=0)
+
+    def one_trial(agent_kind, *args, **kwargs):
+        state.agent = agent_kind
+        return real_trial(agent_kind, *args, **kwargs)
 
     def provider(*args, **kwargs):
         role = tau2_runner._ROLE.get()
@@ -147,12 +155,16 @@ def live(monkeypatch):
         state.in_flight += 1
         state.max_in_flight = max(state.max_in_flight, state.in_flight)
         try:
-            if role == state.fail_role:
+            if role == state.fail_role and state.fail_agent in (state.agent, None):
                 raise ConnectionError("provider down")
+            prompt = json.dumps(kwargs.get("messages"), default=str)
             if role == "customer":
                 # The customer states a need, then hangs up once the agent has answered.
-                answered = CANNED["agent"] in json.dumps(kwargs.get("messages"), default=str)
-                kwargs["mock_response"] = CANNED["customer"] if answered else "I need some help."
+                kwargs["mock_response"] = CANNED["customer"] if CANNED["agent"] in prompt else "I need some help."
+            elif role == "judge":
+                found = [x for x in assertions if json.dumps(x)[1:-1] in prompt]
+                kwargs["mock_response"] = json.dumps({"results": [
+                    {"expectedOutcome": x, "metExpectation": True, "reasoning": "stand-in"} for x in found]})
             else:
                 kwargs["mock_response"] = CANNED[role]
             return real(*args, **kwargs)
@@ -160,7 +172,8 @@ def live(monkeypatch):
             state.in_flight -= 1
 
     monkeypatch.setattr(llm_utils, "completion", provider)
-    state.ids = [str(t.id) for t in plain]
+    monkeypatch.setattr(tau2_runner, "_one_trial", one_trial)
+    state.ids = [str(t.id) for t in tasks]
 
     def go(*flags):
         cfg = tau2_runner.parse_args(["--live", "--spend-approval", "ref", "--extra-trials-approval", "ref", *flags])
@@ -168,6 +181,29 @@ def live(monkeypatch):
 
     state.go = go
     return state
+
+
+@pytest.fixture
+def live(monkeypatch):
+    return _stand_in(monkeypatch, restrict=True)
+
+
+@pytest.fixture
+def live_full(monkeypatch):
+    return _stand_in(monkeypatch, restrict=False)
+
+
+def test_the_pinned_forty_and_thirty_two_are_scored_for_both_agents_with_a_judge(live_full):
+    summary, code = live_full.go("--trials", "1")
+
+    assert code == 0 and summary["run_kind"] == "benchmark" and not summary["stopped_early"]
+    assert summary["intended_tasks"] == summary["selected_tasks"] == 40 and summary["outside_development"] == 32
+    for data in summary["agents"].values():
+        assert data["trials"] == 40 and data["errors"] == 0 and data["pass_hat_k_all"][1]["covered"] == 40
+        assert data["pass_hat_k_outside_development"][1]["tasks"] == 32
+        cells = [c["rate"] for key in ("pass_hat_k_all", "pass_hat_k_outside_development") for c in data[key].values()]
+        assert None not in cells
+    assert {c["role"] for c in live_full.calls} == {"agent", "customer", "judge"}
 
 
 def test_both_agents_run_through_the_stand_in_provider_one_call_at_a_time_with_bounds(live):
@@ -190,17 +226,21 @@ def test_a_full_valid_run_of_both_agents_scores_in_the_json_and_the_report(live)
     assert "| All test tasks |" in tau2_runner.render_report(summary)
 
 
-def test_a_failing_provider_leaves_no_rate_and_charges_every_failed_call_at_its_bound(live):
-    live.fail_role = "agent"
+def test_a_failing_provider_for_one_agent_blanks_every_rate_in_both_formats(live):
+    live.fail_role, live.fail_agent = "agent", "stock"
 
     summary, _ = live.go("--trials", "2")
 
+    gated, stock = summary["agents"]["gated"], summary["agents"]["stock"]
+    assert gated["complete"] and gated["errors"] == 0  # the gated agent finished every trial
+    assert stock["errors"] == stock["trials"] > 0 and not stock["complete"]
     assert summary["run_kind"] == "incomplete"
     for data in summary["agents"].values():
-        assert data["errors"] == data["trials"] > 0
-        assert all(c["rate"] is None for c in data["pass_hat_k_all"].values())
-    assert summary["unreconciled_calls"] == len([c for c in live.calls if c["role"] == "agent"]) > 0
-    assert summary["reconciled"] is False and summary["recorded_cost_usd"] > 0
+        assert all(c["rate"] is None for key in ("pass_hat_k_all", "pass_hat_k_outside_development",
+                                                 "pass_hat_k_inspected") for c in data[key].values())
+    report = tau2_runner.render_report(summary)
+    assert "Incomplete run" in report and "0.000" not in report and "1.000" not in report
+    assert summary["unreconciled_calls"] > 0 and summary["reconciled"] is False and summary["recorded_cost_usd"] > 0
 
 
 def test_a_hand_picked_task_or_a_missing_comparison_agent_is_not_a_valid_run(live):
@@ -264,3 +304,67 @@ def test_a_conversation_tau2_ends_on_an_agent_error_is_not_a_finished_trial(live
 
     assert all(d["errors"] == d["trials"] > 0 for d in summary["agents"].values())
     assert summary["run_kind"] == "incomplete"
+
+
+def _huge_prompt(call_name):
+    return llm_utils.generate(model="gemini/stand-in", messages=[UserMessage(role="user", content="x" * 400_000)],
+                              call_name=call_name, mock_response="Hi there.")
+
+
+def test_a_prompt_whose_bound_exhausts_the_ceiling_is_refused_before_dispatch(monkeypatch):
+    reached = []
+    monkeypatch.setattr(llm_utils, "completion", lambda *a, **k: reached.append(1))
+    guard = SpendGuard(ceiling_usd=0.5, price_in=1.5, price_out=7.5, reserve_usd=0.0)  # the prompt alone bounds $0.60
+    with _metered(guard):
+        with pytest.raises(BudgetExceeded):
+            _huge_prompt("agent_response")
+
+    assert reached == [] and guard.calls == 0
+
+
+def test_unknown_charges_use_up_the_ceiling_and_the_next_call_is_refused_before_dispatch(monkeypatch):
+    reached = []
+
+    def broken(*args, **kwargs):
+        reached.append(1)
+        raise ConnectionError("provider down")
+
+    monkeypatch.setattr(llm_utils, "completion", broken)
+    guard = SpendGuard(ceiling_usd=0.1, price_in=1.5, price_out=7.5, reserve_usd=0.0)  # one bound is about $0.062
+    with _metered(guard):
+        with pytest.raises(Exception):
+            _say("agent_response")
+        with pytest.raises(BudgetExceeded):
+            _say("agent_response")
+
+    assert len(reached) == 1 and guard.unreconciled == 1
+
+
+@pytest.mark.parametrize("usage", [None, SimpleNamespace(prompt_tokens=-5, completion_tokens=10),
+                                   SimpleNamespace(prompt_tokens="12", completion_tokens=10),
+                                   SimpleNamespace(prompt_tokens=float("nan"), completion_tokens=10),
+                                   SimpleNamespace(prompt_tokens=5, completion_tokens=None)])
+def test_usage_that_cannot_be_trusted_keeps_the_reservation_and_never_lowers_spend(monkeypatch, usage):
+    monkeypatch.setattr(llm_utils, "completion", lambda *a, **k: SimpleNamespace(usage=usage))
+    guard = SpendGuard(ceiling_usd=10.0, price_in=1.5, price_out=7.5, reserve_usd=0.3)
+    with _metered(guard):
+        llm_utils.completion(model="m", messages=[{"role": "user", "content": "x"}])
+
+    assert guard.unreconciled == 1 and guard.spent >= guard.cost(0, guard.output_cap_tokens)
+
+
+def test_the_input_bound_counts_bytes_so_non_ascii_text_cannot_undercount(monkeypatch):
+    monkeypatch.setattr(llm_utils, "completion", lambda *a, **k: SimpleNamespace(usage=None))
+    guard = SpendGuard(ceiling_usd=10.0, price_in=1.5, price_out=7.5, reserve_usd=0.0)
+    with _metered(guard):
+        llm_utils.completion(model="m", messages=[{"role": "user", "content": "\u00e9" * 3000}])
+
+    assert guard.tokens_by_role["customer"][0] >= 6000  # two bytes per character, plus the JSON around it
+
+
+@pytest.mark.parametrize("flag,value", [("--max-cost-usd", "nan"), ("--max-cost-usd", "inf"), ("--price-in", "0"),
+                                        ("--price-out", "-1"), ("--price-out", "nan")])
+def test_unbounded_spend_settings_are_refused_before_any_call(live, flag, value):
+    summary, code = live.go(flag + "=" + value)
+
+    assert code == 2 and summary["status"] == "not_run" and live.calls == []

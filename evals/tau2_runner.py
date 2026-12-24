@@ -131,6 +131,18 @@ class _Run:
     budget_hit = False
 
 
+def _usage_counts(response: Any) -> tuple[int, int] | None:
+    """The reported token counts, or None when they cannot be trusted: missing, non-integer or negative."""
+    usage = getattr(response, "usage", None)
+    counts = []
+    for name in ("prompt_tokens", "completion_tokens"):
+        value = getattr(usage, name, None)
+        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+            return None
+        counts.append(value)
+    return counts[0], counts[1]
+
+
 @contextmanager
 def metered_provider(guard: SpendGuard, run: _Run) -> Any:
     """Meter every model call tau2 makes (agent, customer and judge all go through one `completion`), one at a time.
@@ -150,8 +162,8 @@ def metered_provider(guard: SpendGuard, run: _Run) -> Any:
             _ROLE.reset(token)
 
     def completion(*args: Any, **kwargs: Any) -> Any:
-        # Characters over three approximates input tokens.
-        input_tokens = len(json.dumps([kwargs.get("messages"), kwargs.get("tools")], default=str)) // 3
+        # A token covers at least one byte of the serialized request, so the byte count bounds the input tokens.
+        input_tokens = len(json.dumps([kwargs.get("messages"), kwargs.get("tools")], default=str).encode("utf-8"))
         try:
             bound = guard.begin_call(input_tokens)
         except BudgetExceeded:
@@ -165,12 +177,11 @@ def metered_provider(guard: SpendGuard, run: _Run) -> Any:
         except BaseException:
             guard.charge_unknown(role, bound, input_tokens)
             raise
-        usage = getattr(response, "usage", None)
-        prompt, produced = getattr(usage, "prompt_tokens", None), getattr(usage, "completion_tokens", None)
-        if prompt is None or produced is None:
+        counts = _usage_counts(response)
+        if counts is None:
             guard.charge_unknown(role, bound, input_tokens)
         else:
-            guard.settle_call(role, int(prompt), int(produced))
+            guard.settle_call(role, *counts)
         return response
 
     llm_utils._generate_once, llm_utils.completion = generate_once, completion
@@ -280,7 +291,10 @@ def run_live(cfg: argparse.Namespace) -> tuple[dict[str, Any], int]:
     tasks = [t for t in all_tasks if not cfg.task_ids or str(t.id) in cfg.task_ids]
     test_ids = [str(t.id) for t in tasks]
     agents = [AGENT_GATED] + ([AGENT_STOCK] if cfg.with_stock else [])
-    guard = SpendGuard(cfg.max_cost_usd, cfg.price_in, cfg.price_out, cfg.reserve_usd, OUTPUT_CAP_TOKENS)
+    try:
+        guard = SpendGuard(cfg.max_cost_usd, cfg.price_in, cfg.price_out, cfg.reserve_usd, OUTPUT_CAP_TOKENS)
+    except ValueError as exc:
+        return {"status": "not_run", "reason": str(exc)}, 2
     run = _Run()
     trials: list[Trial] = []
     stopped = ""
