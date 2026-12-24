@@ -60,9 +60,8 @@ class GateBridge:
         # Revalidation and the write must not interleave with another commit on the same toolkit.
         self.lock = threading.RLock()
         self._last_shown: list[str] = []
-        # call id -> proposal id for the calls this engine issued; one call id is good for one write.
+        # call id -> proposal id for the calls this engine issued; a commit also needs its proposal to still be approved, which one commit consumes.
         self._commit_calls: dict[str, str] = {}
-        self._used_calls: set[str] = set()
         _BRIDGES[tools] = self
         self._committed: list[tuple[str, str]] = []
         store.open_conversation(conversation_id)
@@ -189,13 +188,12 @@ class GateBridge:
             wanted = args_key(kind, args)
             issued = self._commit_calls.get(call_id)
             match = next((p for p in self.store.list_proposals(self.conversation_id, ("approved",))
-                          if p["proposal_id"] == issued and call_id not in self._used_calls
+                          if p["proposal_id"] == issued
                           and args_key(p["action_kind"], json.loads(p["args_json"])) == wanted), None)
             if match is None:
                 self.stats.refused_unapproved += 1
                 self.store.audit_refusal(self.conversation_id, kind, args)
                 return None
-            self._used_calls.add(call_id)
             current = self.adapter.snapshot(kind, args)
             decision = self.store.begin_commit(match["proposal_id"], current_snapshot=current,
                                                idempotency_key=f"{self.conversation_id}:{call_id}")
