@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import threading
 import uuid
+import weakref
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -13,6 +14,17 @@ from exchange_replay.tau2_gate.policy import AutoPolicySupervisor, read_customer
 from exchange_replay.tau2_gate.store import CommitDecision, GateStore, canonical_hash
 
 AUTH_TOOLS = ("find_user_id_by_email", "find_user_id_by_name_zip")
+# tau2's agent builder hands a factory the tools but not the environment, so the bridge is found from the toolkit.
+_BRIDGES: "weakref.WeakKeyDictionary[Any, GateBridge]" = weakref.WeakKeyDictionary()
+
+
+def bridge_for_tools(tools: list[Any]) -> "GateBridge | None":
+    """The bridge of the toolkit that these tau2 tool objects are bound to."""
+    for tool in tools:
+        toolkit = getattr(getattr(tool, "_func", None), "__self__", None)
+        if toolkit is not None and toolkit in _BRIDGES:
+            return _BRIDGES[toolkit]
+    return None
 
 
 @dataclass
@@ -30,6 +42,7 @@ class GateStats:
     blocks: int = 0
     refused_unapproved: int = 0
     invalid_proposals: int = 0
+    invalid_actions: list[str] = field(default_factory=list)
     commits_by_kind: dict[str, int] = field(default_factory=dict)
     blocks_by_kind: dict[str, int] = field(default_factory=dict)
 
@@ -47,13 +60,17 @@ class GateBridge:
         # Revalidation and the write must not interleave with another commit on the same toolkit.
         self.lock = threading.RLock()
         self._last_shown: list[str] = []
+        # call id -> proposal id for the calls this engine issued; one call id is good for one write.
         self._commit_calls: dict[str, str] = {}
+        self._used_calls: set[str] = set()
+        _BRIDGES[tools] = self
         self._committed: list[tuple[str, str]] = []
         store.open_conversation(conversation_id)
 
     def observe_result(self, call_name: str, content: str, error: bool) -> None:
-        """Remember who the customer was verified as, from the real lookup result."""
-        if call_name in AUTH_TOOLS and not error:
+        """Remember who the customer was verified as, from the real lookup result. A conversation has one customer:
+        a later lookup that finds another account does not replace the first."""
+        if call_name in AUTH_TOOLS and not error and self.authenticated_user is None:
             try:
                 value = json.loads(content)
             except json.JSONDecodeError:
@@ -65,6 +82,10 @@ class GateBridge:
         if not is_write(kind):
             raise ValueError(f"{kind} is not a gated write tool")
         with self.lock:
+            refusal = self._unverified_target(kind, args)
+            if refusal:
+                self.stats.invalid_proposals += 1
+                return ProposeResult(None, f"Error: {refusal}")
             try:
                 snapshot = self.adapter.snapshot(kind, args)
             except Exception as exc:  # malformed model arguments, e.g. a missing key
@@ -73,6 +94,7 @@ class GateBridge:
             outcome = snapshot["outcome"]
             if not outcome["ok"]:
                 self.stats.invalid_proposals += 1
+                self.stats.invalid_actions.append(f"{kind} {target_of(kind, args)}")
                 return ProposeResult(None, f"Error: {outcome['error']}")
             _, dry = self.adapter.dry_run(kind, args)
             terms = self.adapter.terms_text(kind, args, dry)
@@ -82,12 +104,30 @@ class GateBridge:
             self.stats.proposals += 1
             return ProposeResult(proposal)
 
+    def _unverified_target(self, kind: str, args: dict[str, Any]) -> str | None:
+        """Checked before any terms are built, so another account's details never reach the customer."""
+        if self.authenticated_user is None:
+            return "The customer must be verified (find_user_id_by_email or find_user_id_by_name_zip) first."
+        try:
+            db = self.adapter.db
+            if kind == "modify_user_address":
+                owner = args["user_id"]
+            else:
+                order = db.orders.get(args["order_id"])
+                owner = order.user_id if order is not None else self.authenticated_user
+        except (KeyError, TypeError):
+            return None  # malformed arguments are reported by the snapshot step
+        if owner != self.authenticated_user:
+            return "That belongs to a different account than the verified customer."
+        return None
+
     def unshown(self) -> list[dict[str, Any]]:
         return self.store.list_proposals(self.conversation_id, ("proposed",))
 
     def open_for_terms(self) -> list[dict[str, Any]]:
-        """Proposals whose terms the next agent message must carry."""
-        return self.store.list_proposals(self.conversation_id, ("proposed", "terms_shown"))
+        """The one proposal whose terms the next agent message must carry. Others stay queued, so a plain yes can only
+        answer the terms it was given."""
+        return self.store.list_proposals(self.conversation_id, ("proposed", "terms_shown"))[:1]
 
     def terms_block(self) -> str:
         return "\n".join(f"[{p['proposal_id']}] {p['terms_text']}" for p in self.open_for_terms())
@@ -147,12 +187,15 @@ class GateBridge:
         Returns None, and records an audit event, when no approved proposal matches: the write is refused."""
         with self.lock:
             wanted = args_key(kind, args)
+            issued = self._commit_calls.get(call_id)
             match = next((p for p in self.store.list_proposals(self.conversation_id, ("approved",))
-                          if args_key(p["action_kind"], json.loads(p["args_json"])) == wanted), None)
+                          if p["proposal_id"] == issued and call_id not in self._used_calls
+                          and args_key(p["action_kind"], json.loads(p["args_json"])) == wanted), None)
             if match is None:
                 self.stats.refused_unapproved += 1
                 self.store.audit_refusal(self.conversation_id, kind, args)
                 return None
+            self._used_calls.add(call_id)
             current = self.adapter.snapshot(kind, args)
             decision = self.store.begin_commit(match["proposal_id"], current_snapshot=current,
                                                idempotency_key=f"{self.conversation_id}:{call_id}")

@@ -6,18 +6,26 @@ import re
 from dataclasses import dataclass
 from typing import Any
 
-AFFIRM = re.compile(r"\b(yes|yep|yeah|yup|confirm(?:ed)?|go ahead|proceed|please do|do it|sure|correct|that is right|"
-                    r"that's right|ok(?:ay)?|sounds good|approved?)\b", re.I)
-HEDGE = re.compile(r"\b(no|not|don't|dont|do not|wait|hold on|but|however|instead|actually|rather|rethink|change|"
-                   r"cancel that|never mind|nevermind|stop)\b", re.I)
+PENDING_ONLY_KINDS = ("cancel_pending_order", "modify_pending_order_address", "modify_pending_order_items",
+                      "modify_pending_order_payment")
+
+YES_WORDS = {"yes", "yep", "yeah", "yup", "confirm", "confirmed", "approve", "approved", "sure", "correct", "ok", "okay",
+             "proceed", "right"}
+# Words that may sit around a yes without adding a condition or a second request.
+FILLER_WORDS = {"please", "go", "ahead", "do", "it", "that", "that's", "is", "thats", "sounds", "good", "thanks", "thank",
+                "you", "i", "confirm", "to", "this", "these", "all", "of", "them", "the", "details", "terms", "with"}
 DECLINE = re.compile(r"^\W*(no|nope|nah|don't|do not|never mind|nevermind|cancel that|stop)\b", re.I)
 
 
 def read_customer_reply(text: str) -> str:
-    """'confirm' only for a clean yes, 'decline' for a clear no, else 'unclear'. A yes with a condition is not a yes."""
-    if AFFIRM.search(text) and not HEDGE.search(text):
+    """'confirm' only for an unqualified yes to the terms just shown, 'decline' for a clear no, else 'unclear'.
+
+    Every word must be a yes word or plain filler, so a condition, a question, a change or a second request ("yes, but
+    also...", "yes if it is free") is never a yes and the terms are put to the customer again."""
+    words = re.findall(r"[a-z']+", text.lower())
+    if words and all(w in YES_WORDS or w in FILLER_WORDS for w in words) and any(w in YES_WORDS for w in words):
         return "confirm"
-    if DECLINE.match(text) and not AFFIRM.search(text):
+    if DECLINE.match(text) and not any(w in YES_WORDS for w in words):
         return "decline"
     return "unclear"
 
@@ -46,6 +54,12 @@ class AutoPolicySupervisor:
         owner = args["user_id"] if kind == "modify_user_address" else adapter.db.orders[args["order_id"]].user_id
         if owner != authenticated_user:
             return PolicyVerdict(False, "The target belongs to a different user than the verified customer")
+        if kind in PENDING_ONLY_KINDS and adapter.db.orders[args["order_id"]].status != "pending":
+            # The pinned tools also accept 'pending (item modified)'; the policy allows only a plain pending order.
+            return PolicyVerdict(False, "Policy allows this only on an order whose status is exactly 'pending'")
+        if kind in ("exchange_delivered_order_items", "modify_pending_order_items") and any(
+                old == new for old, new in zip(args["item_ids"], args["new_item_ids"])):
+            return PolicyVerdict(False, "Policy requires a different item option for every item changed")
         if kind in ("exchange_delivered_order_items", "modify_pending_order_items") and any(
                 k == kind and t == args["order_id"] for k, t in committed):
             return PolicyVerdict(False, "Items on this order were already changed once in this conversation")

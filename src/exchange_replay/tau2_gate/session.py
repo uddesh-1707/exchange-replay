@@ -6,8 +6,9 @@ from typing import Any, Callable
 
 from tau2.data_model.tasks import Task
 from tau2.orchestrator.orchestrator import Orchestrator
+from tau2.runner.build import build_agent
 
-from exchange_replay.tau2_gate.agent import GatedRetailAgent
+from exchange_replay.tau2_gate.agent import AGENT_NAME, GatedRetailAgent, register
 from exchange_replay.tau2_gate.bridge import GateBridge
 from exchange_replay.tau2_gate.environment import GatedRetailEnvironment, make_gated_environment
 from exchange_replay.tau2_gate.store import GateStore
@@ -26,8 +27,10 @@ def build_gated_simulation(task: Task, *, user: Any, llm: str, llm_args: dict | 
     environment.attach(bridge)
     if callable(user):
         user = user(environment)
-    agent = GatedRetailAgent(tools=environment.get_tools(), domain_policy=environment.get_policy(), llm=llm,
-                             llm_args=llm_args, bridge=bridge, generate_fn=generate_fn)
+    register()
+    agent = build_agent(AGENT_NAME, environment, llm=llm, llm_args=llm_args, task=task)
+    if generate_fn is not None:
+        agent.generate_fn = generate_fn
     orchestrator = Orchestrator(domain="retail", agent=agent, user=user, environment=environment, task=task,
                                 max_steps=max_steps, seed=seed)
     return orchestrator, bridge, agent

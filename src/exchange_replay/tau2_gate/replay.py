@@ -85,6 +85,7 @@ class ReplayResult:
     blocks: int
     termination: str
     write_kinds: list[str] = field(default_factory=list)
+    invalid_actions: list[str] = field(default_factory=list)
 
 
 def replay_task(task: Any, store: GateStore | None = None) -> ReplayResult:
@@ -99,4 +100,5 @@ def replay_task(task: Any, store: GateStore | None = None) -> ReplayResult:
     return ReplayResult(
         task_id=str(task.id), reward=info.reward, db_match=info.db_check.db_match if info.db_check else None,
         writes=sum(1 for a in actions if is_write(a.name)), commits=bridge.stats.commits, invalid=bridge.stats.invalid_proposals, blocks=bridge.stats.blocks,
-        termination=simulation.termination_reason.value, write_kinds=[a.name for a in actions if is_write(a.name)])
+        termination=simulation.termination_reason.value, write_kinds=[a.name for a in actions if is_write(a.name)],
+        invalid_actions=list(bridge.stats.invalid_actions))

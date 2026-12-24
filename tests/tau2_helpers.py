@@ -55,6 +55,14 @@ def approve(env: GatedRetailEnvironment, bridge: GateBridge, kind: str, args: di
     return result.proposal["proposal_id"]
 
 
+def issued_call(bridge: GateBridge, kind: str, args: dict[str, Any], call_id: str = "c1") -> ToolCall:
+    """The call the agent emits for the approved proposal. The engine issues it; a model's own call never is."""
+    approved = bridge.next_approved()
+    assert approved is not None and approved["action_kind"] == kind
+    bridge.register_commit_call(call_id, approved["proposal_id"])
+    return ToolCall(id=call_id, name=kind, arguments=args)
+
+
 def usable_reference_write(kind: str) -> tuple[str, dict[str, Any]]:
     """The first reference write of this kind that tau2's own tool accepts on the untouched database."""
     for task_id, args in reference_writes(kind):
@@ -63,3 +71,19 @@ def usable_reference_write(kind: str) -> tuple[str, dict[str, Any]]:
         if bridge.propose(kind, args).proposal is not None:
             return task_id, args
     raise AssertionError(f"no usable reference write for {kind}")
+
+
+def two_independent_writes() -> list[tuple[str, dict[str, Any]]]:
+    """Two reference writes by one customer on different orders that tau2's tools both accept on the untouched database."""
+    seen: dict[str, tuple[str, dict[str, Any]]] = {}
+    for kind in ("cancel_pending_order", "modify_pending_order_address", "modify_pending_order_payment"):
+        for _, args in reference_writes(kind):
+            env, bridge, _ = fresh_gate()
+            owner = owner_of(env, kind, args)
+            verify_customer(env, owner)
+            if bridge.propose(kind, args).proposal is None:
+                continue
+            if owner in seen and seen[owner][1]["order_id"] != args["order_id"]:
+                return [seen[owner], (kind, args)]
+            seen.setdefault(owner, (kind, args))
+    raise AssertionError("no customer with two independent reference writes")

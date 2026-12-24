@@ -12,7 +12,7 @@ from tau2.registry import registry
 from tau2.utils.llm_utils import generate
 
 from exchange_replay.tau2_gate.actions import WRITE_TOOLS, is_write
-from exchange_replay.tau2_gate.bridge import GateBridge
+from exchange_replay.tau2_gate.bridge import GateBridge, bridge_for_tools
 
 AGENT_NAME = "exchange_replay_gated"
 # Bounds the model's retries inside one turn, so a model that keeps calling write tools cannot loop for ever.
@@ -34,7 +34,7 @@ class GatedRetailAgent(LLMAgent):
                  generate_fn: Callable[..., AssistantMessage] | None = None) -> None:
         super().__init__(tools=tools, domain_policy=domain_policy, llm=llm, llm_args=llm_args)
         self.bridge = bridge
-        self._generate = generate_fn or generate
+        self.generate_fn = generate_fn or generate
         self.llm_calls = 0
 
     @property
@@ -52,7 +52,7 @@ class GatedRetailAgent(LLMAgent):
                                 arguments=json.loads(approved["args_json"]))
                 self.bridge.register_commit_call(call.id, approved["proposal_id"])
                 return self._emit(AssistantMessage(role="assistant", content=None, tool_calls=[call]), state, spent)
-            reply = self._generate(model=self.llm, tools=self.tools, messages=state.system_messages + state.messages,
+            reply = self.generate_fn(model=self.llm, tools=self.tools, messages=state.system_messages + state.messages,
                                    call_name="agent_response", **self.llm_args)
             self.llm_calls += 1
             self._add_spend(spent, reply)
@@ -113,9 +113,10 @@ class GatedRetailAgent(LLMAgent):
 
 
 def create_gated_agent(tools, domain_policy, **kwargs: Any) -> GatedRetailAgent:
-    bridge = kwargs.get("bridge")
+    """The factory tau2's `build_agent` calls. It gets tools, not the environment, so the bridge comes from the toolkit."""
+    bridge = kwargs.get("bridge") or bridge_for_tools(tools)
     if bridge is None:
-        raise ValueError("The gated agent needs the GateBridge of the environment it will act on")
+        raise ValueError("The gated agent needs tools from a gated retail environment")
     return GatedRetailAgent(tools=tools, domain_policy=domain_policy, llm=kwargs.get("llm"), bridge=bridge,
                             llm_args=kwargs.get("llm_args"), generate_fn=kwargs.get("generate_fn"))
 

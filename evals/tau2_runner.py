@@ -11,12 +11,14 @@ Needs the `tau2` extra and TAU2_DATA_DIR pointing at a checkout of tau2-bench at
 from __future__ import annotations
 
 import argparse
+import contextvars
 import hashlib
 import json
 import os
 import platform
 import sys
 import threading
+from contextlib import contextmanager
 from concurrent.futures import ThreadPoolExecutor
 from importlib import metadata
 from pathlib import Path
@@ -25,6 +27,9 @@ from typing import Any
 from exchange_replay.tau2_gate.scoring import (
     AGENT_GATED,
     AGENT_STOCK,
+    NOT_FINISHED,
+    UNGRADED,
+    BudgetExceeded,
     SpendGuard,
     Trial,
     render_report,
@@ -34,6 +39,8 @@ from exchange_replay.tau2_gate.scoring import (
 PINNED_REVISION = "9daa383b5fe51615248e320759c86a9e100ba5fa"
 TASKS_SHA256 = "8e03ebce7901bd6218e7a7dc3105faa9324091a68058f7fe61c65262868812e8"
 DB_SHA256 = "413a65160adbdb5fde0ffc0015c49b6d70250b10c18128de169b597af7766765"
+SPLIT_SHA256 = "ed0580ec52575b63fbf76568af42490da6ee7783ecb4aa81af46961291358f20"
+POLICY_SHA256 = "2c9652afbce57d6e087768d37cda64d31c53d50b3e3225cfdb791bac66466467"
 MANIFEST = Path(__file__).with_name("manifest.json")
 DEFAULT_TRIALS = 4
 PROJECT_TRIAL_LIMIT = 3  # the limit evals/manifest.json sets; more needs --extra-trials-approval
@@ -51,16 +58,21 @@ def inspected_ids() -> set[str]:
 
 
 def verify_pinned_data() -> dict[str, str]:
-    """Refuse to score against data that is not the pinned revision's."""
-    from tau2.domains.retail.utils import RETAIL_DB_PATH, RETAIL_TASK_SET_PATH
+    """Refuse to score against data that is not the pinned revision's: the tasks, the database, the test split and the
+    policy both agents read."""
+    from tau2.domains.retail.utils import RETAIL_DB_PATH, RETAIL_POLICY_PATH, RETAIL_TASK_SET_PATH
 
     def digest(path: Any) -> str:
         # A Windows checkout with autocrlf stores CRLF; the pinned digests are of the committed LF bytes.
         return hashlib.sha256(Path(path).read_bytes().replace(b"\r\n", b"\n")).hexdigest()
 
-    found = {"tasks": digest(RETAIL_TASK_SET_PATH), "db": digest(RETAIL_DB_PATH)}
-    if found["tasks"] != TASKS_SHA256 or found["db"] != DB_SHA256:
-        raise SystemExit("tau2 data is not the pinned revision's (tasks.json or db.json digest differs); "
+    found = {"tasks": digest(RETAIL_TASK_SET_PATH), "db": digest(RETAIL_DB_PATH),
+             "split": digest(Path(RETAIL_TASK_SET_PATH).with_name("split_tasks.json")),
+             "policy": digest(RETAIL_POLICY_PATH)}
+    expected = {"tasks": TASKS_SHA256, "db": DB_SHA256, "split": SPLIT_SHA256, "policy": POLICY_SHA256}
+    wrong = sorted(name for name, value in expected.items() if found[name] != value)
+    if wrong:
+        raise SystemExit(f"tau2 data is not the pinned revision's (differs: {', '.join(wrong)}); "
                          f"point TAU2_DATA_DIR at a checkout of {PINNED_REVISION}.")
     return found
 
@@ -113,6 +125,73 @@ def _tokens(messages: list[Any]) -> tuple[int, int, int, int]:
     return a[0], a[1], u[0], u[1]
 
 
+_ROLE: contextvars.ContextVar[str] = contextvars.ContextVar("model_role", default="customer")
+
+
+def role_of(call_name: str | None) -> str:
+    """tau2 names the agent's and the evaluators' calls and leaves the customer's name to its simulator."""
+    if call_name is None or call_name.startswith("user"):
+        return "customer"
+    return "agent" if call_name.startswith("agent") else "judge"
+
+
+_BUDGET_HIT = threading.local()
+
+
+@contextmanager
+def metered_provider(guard: SpendGuard) -> Any:
+    """Meter every model call tau2 makes (agent, customer and judge all go through one `completion`), reserving the
+    worst case before the call and settling to the real token use after it, so workers share one ceiling."""
+    import tau2.utils.llm_utils as llm_utils
+
+    real_completion, real_generate_once = llm_utils.completion, llm_utils._generate_once
+
+    def generate_once(model: str, messages: Any, *args: Any, call_name: Any = None, **kwargs: Any) -> Any:
+        token = _ROLE.set(role_of(call_name))
+        try:
+            return real_generate_once(model, messages, *args, call_name=call_name, **kwargs)
+        finally:
+            _ROLE.reset(token)
+
+    def completion(*args: Any, **kwargs: Any) -> Any:
+        # Characters over three is a deliberate overestimate of input tokens for the worst-case reservation.
+        held = None
+        try:
+            held = guard.begin_call(len(json.dumps([kwargs.get("messages"), kwargs.get("tools")], default=str)) // 3)
+        except BudgetExceeded:
+            _BUDGET_HIT.hit = True
+            raise
+        try:
+            response = real_completion(*args, **kwargs)
+        except BaseException:
+            guard.release_call(held)
+            raise
+        usage = getattr(response, "usage", None)
+        guard.settle_call(held, _ROLE.get(), int(getattr(usage, "prompt_tokens", 0) or 0),
+                          int(getattr(usage, "completion_tokens", 0) or 0))
+        return response
+
+    llm_utils._generate_once, llm_utils.completion = generate_once, completion
+    try:
+        yield
+    finally:
+        llm_utils._generate_once, llm_utils.completion = real_generate_once, real_completion
+
+
+def graded_completely(task: Any, info: Any) -> bool:
+    """tau2 treats an empty judge result as every assertion met, so a pass counts only when the judge returned one
+    result for each natural-language assertion and each communicate item the task is graded on."""
+    criteria = task.evaluation_criteria
+    if criteria is None:
+        return True
+    basis = {getattr(b, "value", b) for b in (criteria.reward_basis or [])}
+    if "NL_ASSERTION" in basis and len(info.nl_assertions or []) != len(criteria.nl_assertions or []):
+        return False
+    if "COMMUNICATE" in basis and len(info.communicate_checks or []) != len(criteria.communicate_info or []):
+        return False
+    return True
+
+
 def _one_trial(agent_kind: str, task: Any, trial: int, cfg: argparse.Namespace) -> Trial:
     from tau2.agent.llm_agent import create_llm_agent
     from tau2.data_model.semantic_communication import CommunicateScoring, SemanticCommunicateSettings
@@ -138,6 +217,7 @@ def _one_trial(agent_kind: str, task: Any, trial: int, cfg: argparse.Namespace) 
         return build_user("user_simulator", env, task, llm=cfg.user_model, llm_args=user_args)
 
     gate: dict[str, Any] = {}
+    _BUDGET_HIT.hit = False
     try:
         if agent_kind == AGENT_GATED:
             orchestrator, bridge, _ = build_gated_simulation(task, user=user_for, llm=cfg.agent_model,
@@ -150,6 +230,8 @@ def _one_trial(agent_kind: str, task: Any, trial: int, cfg: argparse.Namespace) 
             bridge = None
         scoring = CommunicateScoring(judge=SemanticCommunicateSettings(model=cfg.judge_model, model_args=judge_args))
         sim = run_simulation(orchestrator, evaluation_type=EvaluationType.ALL, communicate_scoring=scoring)
+        if _BUDGET_HIT.hit:
+            return Trial(agent_kind, str(task.id), trial, False, 0.0, "budget", NOT_FINISHED)
         if bridge is not None:
             s = bridge.stats
             gate = {"proposals": s.proposals, "customer_confirms": s.customer_confirms,
@@ -157,9 +239,14 @@ def _one_trial(agent_kind: str, task: Any, trial: int, cfg: argparse.Namespace) 
                     "refused_unapproved": s.refused_unapproved, "invalid_proposals": s.invalid_proposals}
         ai, ao, ui, uo = _tokens(sim.messages or [])
         reward = float(sim.reward_info.reward) if sim.reward_info else 0.0
+        if sim.reward_info is None or not graded_completely(task, sim.reward_info):
+            return Trial(agent_kind, str(task.id), trial, False, reward, sim.termination_reason.value, UNGRADED,
+                         ai, ao, ui, uo, gate)
         return Trial(agent_kind, str(task.id), trial, abs(reward - 1.0) <= 1e-6, reward, sim.termination_reason.value,
                      None, ai, ao, ui, uo, gate)
     except Exception as exc:  # a provider or simulation failure counts as a failed trial and is reported as such
+        if _BUDGET_HIT.hit:
+            return Trial(agent_kind, str(task.id), trial, False, 0.0, "budget", NOT_FINISHED)
         return Trial(agent_kind, str(task.id), trial, False, 0.0, "error", type(exc).__name__)
 
 
@@ -178,9 +265,12 @@ def run_live(cfg: argparse.Namespace) -> tuple[dict[str, Any], int]:
 
     nl.DEFAULT_LLM_NL_ASSERTIONS = cfg.judge_model
     nl.DEFAULT_LLM_NL_ASSERTIONS_ARGS = {"mock_response": '{"results": []}'} if cfg.mock_llm else {}
-    tasks = load_tasks("test")
-    if cfg.task_ids:
-        tasks = [t for t in tasks if str(t.id) in cfg.task_ids]
+    all_tasks = load_tasks("test")
+    known = {str(t.id) for t in all_tasks}
+    unknown = sorted(set(cfg.task_ids or []) - known)
+    if unknown:
+        return {"status": "not_run", "reason": f"Not test-split task ids: {', '.join(unknown)}."}, 2
+    tasks = [t for t in all_tasks if not cfg.task_ids or str(t.id) in cfg.task_ids]
     test_ids = [str(t.id) for t in tasks]
     agents = [AGENT_GATED] + ([AGENT_STOCK] if cfg.with_stock else [])
     guard = SpendGuard(cfg.max_cost_usd, cfg.price_in, cfg.price_out, cfg.reserve_usd)
@@ -189,30 +279,37 @@ def run_live(cfg: argparse.Namespace) -> tuple[dict[str, Any], int]:
     stopped: list[str] = []
 
     def job(agent_kind: str, task: Any, trial: int) -> None:
-        with lock:
-            if not guard.may_start():
+        if not guard.may_start():
+            with lock:
                 if not stopped:
-                    stopped.append(f"the estimated spend ${guard.spent:.2f} reached the ${cfg.max_cost_usd:.2f} ceiling")
-                return
+                    stopped.append(f"spend ${guard.spent:.2f} plus calls in flight and one conversation's reserve "
+                                   f"would pass the ${cfg.max_cost_usd:.2f} ceiling")
+            return
         result = _one_trial(agent_kind, task, trial, cfg)
         with lock:
-            guard.record(result)
             trials.append(result)
+            if result.error == NOT_FINISHED and not stopped:
+                stopped.append(f"a model call could have passed the ${cfg.max_cost_usd:.2f} ceiling")
 
     # Trial-major order, so a run that stops early still has complete earlier trials for pass^1.
     work = [(a, t, n) for n in range(cfg.trials) for t in tasks for a in agents]
-    with ThreadPoolExecutor(max_workers=cfg.workers) as pool:
+    with metered_provider(guard), ThreadPoolExecutor(max_workers=cfg.workers) as pool:
         list(pool.map(lambda w: job(*w), work))
     inspected = inspected_ids()
+    outside = {i for i in known if i not in inspected}
     summary = {
-        "status": "run", "test_tasks": len(test_ids), "never_inspected": len(set(test_ids) - inspected),
-        "trials_per_task": cfg.trials, "ceiling_usd": cfg.max_cost_usd, "estimated_cost_usd": round(guard.spent, 2),
+        "status": "run", "mock_llm": bool(cfg.mock_llm), "selected_tasks": len(test_ids),
+        "intended_tasks": len(known), "outside_development": len(outside),
+        "trials_per_task": cfg.trials, "ceiling_usd": cfg.max_cost_usd,
+        "recorded_cost_usd": round(guard.spent, 4), "model_calls": guard.calls,
+        "cost_by_role": {r: round(c, 4) for r, c in guard.by_role.items()},
         "prices": {"input": cfg.price_in, "output": cfg.price_out},
         "models": {"agent": cfg.agent_model, "user": cfg.user_model, "judge": cfg.judge_model},
         "versions": {"tau2_revision": PINNED_REVISION, "tasks_sha256": digests["tasks"], "db_sha256": digests["db"],
+                     "split_sha256": digests["split"], "policy_sha256": digests["policy"],
                      "python": platform.python_version(), "litellm": metadata.version("litellm"),
                      "exchange_replay": metadata.version("exchange-replay")},
-        "agents": summarize(trials, test_ids=test_ids, inspected_ids=inspected,
+        "agents": summarize(trials, test_ids=test_ids, outside_dev_ids=outside, inspected_ids=inspected,
                             write_kinds=write_kinds_of(tasks), k_max=cfg.trials),
         "stopped_early": stopped[0] if stopped else None,
     }

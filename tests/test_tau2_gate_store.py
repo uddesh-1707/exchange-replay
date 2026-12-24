@@ -105,6 +105,10 @@ def test_same_terms_open_twice_is_one_proposal_and_a_newer_one_on_the_target_rep
     ("Yes, but can you use my PayPal instead?", "unclear"),
     ("Wait, how long does the refund take?", "unclear"),
     ("What is the price difference?", "unclear"),
+    ("Yes if the refund is instant.", "unclear"),
+    ("Sure, and can you also cancel my other order?", "unclear"),
+    ("I think so, maybe yes.", "unclear"),
+    ("Okay, thanks.", "confirm"),
 ])
-def test_customer_replies_read_as_confirm_decline_or_unclear(reply, expected):
+def test_only_an_unqualified_yes_confirms_the_terms_and_anything_else_is_asked_again(reply, expected):
     assert read_customer_reply(reply) == expected

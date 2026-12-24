@@ -18,7 +18,16 @@ from tau2.domains.retail.environment import get_environment  # noqa: E402
 
 from exchange_replay.tau2_gate.actions import WRITE_TOOLS  # noqa: E402
 from exchange_replay.tau2_gate.agent import GatedRetailAgent  # noqa: E402
-from tests.tau2_helpers import approve, fresh_gate, reference_writes, usable_reference_write, verify_customer  # noqa: E402
+from tests.tau2_helpers import (  # noqa: E402
+    approve,
+    fresh_gate,
+    issued_call,
+    owner_of,
+    reference_writes,
+    two_independent_writes,
+    usable_reference_write,
+    verify_customer,
+)
 
 
 def _call(kind, args, call_id="c1"):
@@ -86,7 +95,7 @@ def test_approved_write_commits_once_and_matches_tau2_own_result(kind):
     proposal_id = approve(env, bridge, kind, args)
     assert store.get_proposal(proposal_id)["status"] == "approved"
 
-    response = env.get_response(_call(kind, args))
+    response = env.get_response(issued_call(bridge, kind, args))
     assert not response.error
 
     reference = get_environment()
@@ -108,7 +117,7 @@ def test_state_change_after_approval_blocks_the_commit_and_needs_a_fresh_proposa
     CHANGES[kind](env, args)
     hash_after_change = env.get_db_hash()
 
-    response = env.get_response(_call(kind, args))
+    response = env.get_response(issued_call(bridge, kind, args))
 
     assert response.error and response.execution_status == "rejected"
     assert env.get_db_hash() == hash_after_change
@@ -133,7 +142,7 @@ def test_gift_card_balance_change_after_approval_blocks_the_commit():
     user.payment_methods[args["payment_method_id"]].balance = 0.0
     hash_after_change = env.get_db_hash()
 
-    response = env.get_response(_call(kind, args))
+    response = env.get_response(issued_call(bridge, kind, args))
 
     assert response.error and env.get_db_hash() == hash_after_change
     assert store.get_proposal(proposal_id)["status"] == "blocked"
@@ -180,18 +189,15 @@ def test_reply_that_changes_the_request_is_not_a_yes_and_the_terms_are_asked_aga
     assert bridge.terms_block().startswith(f"[{proposal_id}]")
 
 
-def test_unverified_customer_is_rejected_by_the_supervisor_check_and_nothing_runs():
+def test_unverified_customer_gets_no_proposal_and_no_terms():
     kind = "cancel_pending_order"
     _, args = usable_reference_write(kind)
     env, bridge, store = fresh_gate()
-    proposal_id = bridge.propose(kind, args).proposal["proposal_id"]
-    bridge.record_agent_text(bridge.terms_block())
 
-    notes = bridge.on_customer_reply("Yes")
+    result = bridge.propose(kind, args)
 
-    assert store.get_proposal(proposal_id)["status"] == "rejected"
-    assert "not verified" in notes[0]
-    assert bridge.next_approved() is None
+    assert result.proposal is None and "must be verified" in result.error
+    assert store.list_proposals("conv") == [] and bridge.terms_block() == ""
 
 
 def test_write_the_tool_would_refuse_is_never_proposed():
@@ -245,3 +251,187 @@ def test_agent_holds_a_model_write_then_commits_only_after_the_customers_yes():
     assert final.content == "Your order is updated."
     assert [p["status"] for p in store.list_proposals("conv")] == ["committed"]
     assert isinstance(result, ToolMessage)
+
+
+def test_write_inventory_matches_the_pinned_tau2_tool_metadata():
+    # Intent: "each of the 7 tau2 retail write tools". The expected set is tau2's own WRITE tool type, not our list.
+    from tau2.domains.retail.tools import RetailTools
+    from tau2.environment.toolkit import ToolType
+
+    toolkit = RetailTools(get_environment().tools.db)
+    assert {name for name in toolkit.tools if toolkit.tool_type(name) == ToolType.WRITE} == set(WRITE_TOOLS)
+
+
+def test_a_yes_answers_only_the_proposal_whose_terms_it_was_given():
+    # Intent: the customer's yes is for the exact terms shown; a second queued write needs its own yes.
+    first, second = two_independent_writes()
+    env, bridge, store = fresh_gate()
+    verify_customer(env, owner_of(env, *first))
+    id_one = bridge.propose(*first).proposal["proposal_id"]
+    id_two = bridge.propose(*second).proposal["proposal_id"]
+
+    assert bridge.terms_block().startswith(f"[{id_one}]") and id_two not in bridge.terms_block()
+    bridge.record_agent_text(bridge.terms_block())
+    bridge.on_customer_reply("Yes, please go ahead.")
+
+    assert [store.get_proposal(i)["status"] for i in (id_one, id_two)] == ["approved", "proposed"]
+    env.get_response(issued_call(bridge, *first))
+    assert bridge.terms_block().startswith(f"[{id_two}]")  # now the second one is put to the customer
+
+
+def test_a_model_call_for_an_approved_write_is_refused_because_the_engine_did_not_issue_it():
+    kind = "cancel_pending_order"
+    _, args = usable_reference_write(kind)
+    env, bridge, store = fresh_gate()
+    proposal_id = approve(env, bridge, kind, args)
+    before = env.get_db_hash()
+
+    refused = env.get_response(_call(kind, args, "model_made"))
+
+    assert refused.error and refused.execution_status == "rejected" and env.get_db_hash() == before
+    assert store.get_proposal(proposal_id)["status"] == "approved"
+    with pytest.raises(PermissionError):
+        env.make_tool_call(kind, **args)  # the inherited path to the toolkit is closed too
+    assert env.get_db_hash() == before
+
+
+def test_a_call_issued_for_one_proposal_cannot_commit_another_or_commit_twice():
+    first, second = two_independent_writes()
+    env, bridge, store = fresh_gate()
+    verify_customer(env, owner_of(env, *first))
+    ids = []
+    for kind, args in (first, second):
+        ids.append(bridge.propose(kind, args).proposal["proposal_id"])
+        bridge.record_agent_text(bridge.terms_block())
+        bridge.on_customer_reply("Yes")
+    assert [store.get_proposal(i)["status"] for i in ids] == ["approved", "approved"]
+    bridge.register_commit_call("issued_for_first", ids[0])
+    before = env.get_db_hash()
+
+    wrong = env.get_response(ToolCall(id="issued_for_first", name=second[0], arguments=second[1]))
+
+    assert wrong.error and env.get_db_hash() == before
+    right = env.get_response(ToolCall(id="issued_for_first", name=first[0], arguments=first[1]))
+    assert not right.error
+    reused = env.get_response(ToolCall(id="issued_for_first", name=first[0], arguments=first[1]))
+    assert reused.error and store.get_proposal(ids[1])["status"] == "approved"
+
+
+def test_another_customers_order_is_refused_before_any_terms_exist():
+    kind, args = two_independent_writes()[0]
+    env, bridge, store = fresh_gate()
+    verify_customer(env, next(u for u in env.tools.db.users if u != owner_of(env, kind, args)))
+
+    result = bridge.propose(kind, args)
+
+    assert result.proposal is None and "different account" in result.error
+    assert store.list_proposals("conv") == [] and bridge.terms_block() == ""
+
+
+def test_a_second_lookup_does_not_change_who_the_customer_is():
+    env, bridge, _ = fresh_gate()
+    owner = owner_of(env, *two_independent_writes()[0])
+    verify_customer(env, owner)
+    verify_customer(env, next(u for u in env.tools.db.users if u != owner))
+
+    assert bridge.authenticated_user == owner
+
+
+def test_payment_change_terms_state_the_charge_and_the_refund_tau2_records():
+    kind = "modify_pending_order_payment"
+    _, args = usable_reference_write(kind)
+    env, bridge, _ = fresh_gate()
+    order = env.tools.db.orders[args["order_id"]]
+    amount, old_method = order.payment_history[0].amount, order.payment_history[0].payment_method_id
+    verify_customer(env, order.user_id)
+
+    terms = bridge.propose(kind, args).proposal["terms_text"]
+
+    assert f"payment of ${amount:,.2f} on {args['payment_method_id']}" in terms
+    assert f"refund of ${amount:,.2f} to {old_method}" in terms
+
+
+def test_item_change_terms_describe_the_lines_tau2_will_actually_record():
+    # The pinned tool copies the last new variant's price and options onto every changed line, so the terms must say
+    # what the order will hold afterwards. The expected lines come from running tau2's own tool on a reference copy.
+    kind = "modify_pending_order_items"
+    checked = 0
+    for _, args in reference_writes(kind):
+        env, bridge, _ = fresh_gate()
+        verify_customer(env, owner_of(env, kind, args))
+        proposal = bridge.propose(kind, args).proposal
+        if proposal is None or len(args["item_ids"]) < 2:
+            continue
+        reference = get_environment()
+        reference.make_tool_call(kind, **args)
+        for item in reference.tools.db.orders[args["order_id"]].items:
+            if item.item_id in args["new_item_ids"]:
+                opts = ", ".join(f"{k} {v}" for k, v in item.options.items())
+                assert f"item {item.item_id} as {item.name} ({opts}, ${item.price:,.2f})" in proposal["terms_text"]
+                checked += 1
+    assert checked >= 2
+
+
+@pytest.mark.parametrize("kind", ["exchange_delivered_order_items", "modify_pending_order_items"])
+def test_a_changed_variant_option_after_approval_blocks_the_commit(kind):
+    _, args = usable_reference_write(kind)
+    env, bridge, store = fresh_gate()
+    proposal_id = approve(env, bridge, kind, args)
+    for variant in _variants(env, args):
+        variant.options = {**variant.options, "color": "changed"}
+    before = env.get_db_hash()
+
+    response = env.get_response(issued_call(bridge, kind, args))
+
+    assert response.error and env.get_db_hash() == before
+    assert store.get_proposal(proposal_id)["status"] == "blocked"
+
+
+@pytest.mark.parametrize("kind", ["modify_pending_order_address", "modify_pending_order_payment"])
+def test_supervisor_rejects_an_edit_to_an_order_whose_items_were_already_modified(kind):
+    _, args = usable_reference_write(kind)
+    env, bridge, store = fresh_gate()
+    env.tools.db.orders[args["order_id"]].status = "pending (item modified)"
+    verify_customer(env, env.tools.db.orders[args["order_id"]].user_id)
+    proposal = bridge.propose(kind, args).proposal
+    assert proposal is not None, "the pinned tool is expected to accept this order"
+    bridge.record_agent_text(bridge.terms_block())
+
+    notes = bridge.on_customer_reply("Yes")
+
+    assert store.get_proposal(proposal["proposal_id"])["status"] == "rejected"
+    assert "exactly 'pending'" in notes[0]
+
+
+def test_supervisor_rejects_an_exchange_to_the_same_item_option():
+    kind = "exchange_delivered_order_items"
+    for _, args in reference_writes(kind):
+        same = {**args, "new_item_ids": [args["item_ids"][0], *args["new_item_ids"][1:]]}
+        env, bridge, store = fresh_gate()
+        verify_customer(env, owner_of(env, kind, same))
+        proposal = bridge.propose(kind, same).proposal
+        if proposal is None:  # the pinned tool only accepts the unchanged option when that variant is in stock
+            continue
+        bridge.record_agent_text(bridge.terms_block())
+
+        notes = bridge.on_customer_reply("Yes")
+
+        assert store.get_proposal(proposal["proposal_id"])["status"] == "rejected"
+        assert "different item option" in notes[0]
+        return
+    pytest.fail("no reference exchange whose unchanged option the pinned tool accepts")
+
+
+def test_the_agent_is_built_by_tau2_from_its_registered_name_and_finds_its_environments_bridge():
+    from tau2.runner.build import build_agent
+
+    from exchange_replay.tau2_gate.agent import AGENT_NAME, register
+
+    register()
+    env, bridge, _ = fresh_gate()
+
+    agent = build_agent(AGENT_NAME, env, llm="scripted")
+
+    assert isinstance(agent, GatedRetailAgent) and agent.bridge is bridge
+    with pytest.raises(ValueError):
+        build_agent(AGENT_NAME, get_environment(), llm="scripted")  # tau2's own environment has no gate

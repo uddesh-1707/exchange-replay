@@ -20,6 +20,7 @@ class GatedRetailEnvironment(Environment):
     def __init__(self, inner: Environment) -> None:
         super().__init__(domain_name=inner.domain_name, policy=inner.policy, tools=inner.tools, user_tools=inner.user_tools)
         self.bridge: GateBridge | None = None
+        self._commit_open = False
 
     def attach(self, bridge: GateBridge) -> None:
         self.bridge = bridge
@@ -38,9 +39,19 @@ class GatedRetailEnvironment(Environment):
                 return self._rejected(message, "Write refused: no approved proposal matches this call")
             if decision.ticket is None:
                 return self._rejected(message, decision.blocked_reason or "Write blocked")
-            response = super().get_response(message)
+            self._commit_open = True
+            try:
+                response = super().get_response(message)
+            finally:
+                self._commit_open = False
             bridge.finish(decision, content=response.content, error=bool(response.error))
             return response
+
+    def make_tool_call(self, tool_name: str, requestor: str = "assistant", **kwargs: Any) -> Any:
+        """The inherited path to the toolkit. A write reaches it only from inside an authorized commit."""
+        if requestor == "assistant" and is_write(tool_name) and not self._commit_open:
+            raise PermissionError(f"{tool_name} only runs through the approval gate")
+        return super().make_tool_call(tool_name, requestor, **kwargs)
 
     @staticmethod
     def _rejected(message: ToolCall, text: str) -> ToolMessage:
