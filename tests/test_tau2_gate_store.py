@@ -115,3 +115,14 @@ def test_same_terms_open_twice_is_one_proposal_and_a_newer_one_on_the_target_rep
 ])
 def test_only_an_unqualified_yes_confirms_the_terms_and_anything_else_is_asked_again(reply, expected):
     assert read_customer_reply(reply) == expected
+
+
+def test_the_displayed_terms_are_part_of_what_a_yes_approves():
+    store = GateStore()
+    first = _proposal(store)
+    store.open_conversation("c")
+    shown_differently = store.create_proposal(conversation_id="c", action_kind="cancel_pending_order",
+                                              target=ARGS["order_id"], arguments=ARGS,
+                                              terms_text=TERMS + " Refund goes to a gift card.", snapshot=SNAPSHOT)
+    assert shown_differently["proposal_id"] != first["proposal_id"]
+    assert shown_differently["terms_hash"] != first["terms_hash"]
