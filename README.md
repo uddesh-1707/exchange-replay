@@ -43,9 +43,6 @@ pip install -e ".[dev]"
 # Run the deterministic gate (< 5 minutes, no API key required)
 pytest -v
 
-# Also run the whole tau2 retail split replay and scored-run tests (about 90 seconds more)
-pytest -m full_split
-
 # Disposable fresh replay (allocates a unique temp directory each run)
 $env:EXCHANGE_REPLAY_DATA_DIR = Join-Path $env:TEMP ("exr-" + [guid]::NewGuid().ToString("N").Substring(0,8))
 uvicorn exchange_replay.api:app --host 127.0.0.1 --port 8000
@@ -64,6 +61,17 @@ pytest -v
 export EXCHANGE_REPLAY_DATA_DIR="$(mktemp -d)"
 uvicorn exchange_replay.api:app --host 127.0.0.1 --port 8000
 ```
+
+### Optional: whole tau2 retail split tier
+
+Three tests replay all 114 tau2 retail tasks and score the pinned 40 with stand-in models. They are left out of the default run to keep it under five minutes, and they skip unless the `tau2` extra is installed, which needs Python 3.12 or newer (3.13 is what they were checked on). Add the extra to the same environment on either platform, then run the tier:
+
+```
+pip install -e ".[dev,tau2]"
+pytest -m full_split
+```
+
+Run it when the replay, the gate, the scored runner or its checks, or the pinned data change, and before a release. It takes about two minutes and needs no API key.
 
 To restart against **persistent** data instead of a fresh replay, reuse the same `EXCHANGE_REPLAY_DATA_DIR` path. Open `http://127.0.0.1:8000/?case_id=case_0` and authenticate in the header with a local capability token (`cap_supervisor_local`, `cap_customer_local`, or `cap_demo_fault_local` by default in local sandbox mode).
 
