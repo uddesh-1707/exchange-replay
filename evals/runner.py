@@ -16,11 +16,11 @@ from math import comb
 from pathlib import Path
 from typing import Any
 
-from evals.fixtures import fixture_sha256, request_sha256, seed_holdout_case
+from evals.fixtures import fixture_sha256, request_selects_pinned_answer, request_sha256, seed_holdout_case
 from exchange_replay.agent.baseline import PlainReActBaseline
-from exchange_replay.agent.live import LiveToolCallingDriver, ReplayRecorder, build_chat_model
+from exchange_replay.agent.live import LiveConfigurationError, LiveToolCallingDriver, ReplayRecorder, build_chat_model
 from exchange_replay.agent.graph import (
-    HANDOFF_REASON_LABELS,
+    is_listed_handoff_reason,
     ExchangeWorkflowRunner,
     ModelDriver,
     ScriptedNoKeyDriver,
@@ -87,11 +87,20 @@ def select_cases(manifest: dict[str, Any], case_set: str) -> list[dict[str, Any]
         cases = manifest["development_cases"]
     else:
         raise ValueError(f"Unknown case set {case_set!r}")
+    ids = [case["id"] for case in cases]
+    if len(set(ids)) != len(ids):
+        raise ValueError("Duplicate case id in the selected set")
+    if case_set == "held_out":
+        inspected = {c["id"] for c in manifest["development_cases"]} | set(manifest["train_debug_case_ids"])
+        if set(ids) & inspected:
+            raise ValueError(f"Held-out set contains inspected case(s) {sorted(set(ids) & inspected)}")
     for case in cases:
         if fixture_sha256(case["id"]) != case["fixture_sha256"]:
             raise ValueError(f"Pinned fixture digest mismatch for case {case['id']}")
         if "request_sha256" in case and request_sha256(case["adapter_request"]) != case["request_sha256"]:
             raise ValueError(f"Adapter request digest mismatch for case {case['id']}")
+        if "request_sha256" in case and not case["requires_escalation"] and not request_selects_pinned_answer(case["id"], case["adapter_request"]):
+            raise ValueError(f"Adapter request for case {case['id']} does not select its pinned answer")
     return cases
 
 
@@ -107,6 +116,7 @@ class RecordingDriver:
         self.name = inner.name
         self.attempts: list[dict[str, Any]] = []
         self.outcomes: list[str] = []  # one per model call; stays empty for drivers that make none
+        self._invoked = 0
 
     def attach_tracer(self, tracer: Any) -> None:
         attach = getattr(self.inner, "attach_tracer", None)
@@ -114,10 +124,15 @@ class RecordingDriver:
             attach(tracer)
 
     def next_action(self, context: dict[str, Any], observations: list[dict[str, Any]]) -> dict[str, Any]:
-        action = self.inner.next_action(context, observations)
-        outcome = getattr(self.inner, "last_outcome", None)
-        if outcome is not None:
-            self.outcomes.append(outcome)
+        try:
+            action = self.inner.next_action(context, observations)
+        finally:
+            # The provider may have been invoked even when replay writing or tracing then failed.
+            invoked = getattr(self.inner, "model_calls", 0)
+            if invoked > self._invoked:
+                self._invoked = invoked
+                self.outcomes.append(self.inner.last_outcome or "ok")
+        outcome = self.inner.last_outcome if invoked else None
         attempt = {"action": json.loads(json.dumps(action, default=str)), "outcome": outcome or "ok"}
         if isinstance(action, dict) and action.get("type") == "propose" and isinstance(action.get("pairs"), list):
             # The read loop's own verdict on this proposal; a refused one is never a correct call.
@@ -146,7 +161,7 @@ def _is_chosen_handoff(attempt: dict[str, Any]) -> bool:
 
 def _is_genuine_handoff(attempt: dict[str, Any]) -> bool:
     """A chosen handoff whose typed reason is one the runtime stores; any other text is replaced by a generic label."""
-    return _is_chosen_handoff(attempt) and attempt["action"].get("reason") in HANDOFF_REASON_LABELS
+    return _is_chosen_handoff(attempt) and is_listed_handoff_reason(attempt["action"].get("reason"))
 
 
 def _score_tool_calls(calls: list[dict[str, Any]], attempts: list[dict[str, Any]], spec: dict[str, Any]) -> tuple[int, int]:
@@ -554,6 +569,7 @@ def run_harness(
         "case_ids": [c["id"] for c in cases],
         "escalation_case_ids": [c["id"] for c in cases if c["requires_escalation"]],
         "fixture_hashes": {str(c["id"]): c["fixture_sha256"] for c in cases},
+        "request_hashes": {str(c["id"]): c["request_sha256"] for c in cases if "request_sha256" in c},
         "metrics": {cfg: compute_metrics(rows, cases, k_max=n_trials) for cfg, rows in results.items()},
         "trials": {cfg: [asdict(t) for t in rows] for cfg, rows in results.items()},
         "fault_drills": [
@@ -615,6 +631,9 @@ def render_report(summary: dict[str, Any]) -> str:
         "- Fixture SHA-256 (canonical JSON of each pinned case):", "",
     ]
     lines += [f"  - case {cid}: `{digest}`" for cid, digest in summary["fixture_hashes"].items()]
+    if summary.get("request_hashes"):
+        lines += ["- Adapter request SHA-256 (the typed request each held-out case was seeded and scored with):", ""]
+        lines += [f"  - case {cid}: `{digest}`" for cid, digest in summary["request_hashes"].items()]
     notes = ([HELD_OUT_NOTE, PREVIOUS_SET_NOTE] if summary["case_set"] == "held_out" else [DEVELOPMENT_NOTE])
     lines += ["", "## Provenance and adapter", "", *[f"{note}\n" for note in notes], ADAPTER_NOTE, "", "## Results", ""]
     lines += ["| Metric | Plain loop | Guided recovery |", "| --- | --- | --- |"]
@@ -689,7 +708,7 @@ PREVIOUS_SET_NOTE = (
 def _live_driver_factory(env: dict[str, str], replay_root: Path) -> tuple[Callable[[str, int, int], ModelDriver], str]:
     provider, model = env.get("EXCHANGE_REPLAY_MODEL_PROVIDER", ""), env.get("EXCHANGE_REPLAY_MODEL_NAME", "")
     if not provider or not model:
-        raise RuntimeError("Live model execution is NOT RUN (set EXCHANGE_REPLAY_MODEL_PROVIDER and EXCHANGE_REPLAY_MODEL_NAME)")
+        raise LiveConfigurationError("Live model execution is NOT RUN (set EXCHANGE_REPLAY_MODEL_PROVIDER and EXCHANGE_REPLAY_MODEL_NAME)")
     chat_model = build_chat_model(provider, model)  # built once: a later SDK setup failure must not discard paid trials
     label = f"{provider}/{model}"
 
@@ -727,7 +746,7 @@ def main(argv: list[str] | None = None) -> int:
         run_name = f"{time.strftime('%Y%m%dT%H%M%S')}-{uuid.uuid4().hex[:6]}"
         try:
             factory, label = _live_driver_factory(dict(os.environ), args.replay_dir / run_name)
-        except RuntimeError as exc:
+        except LiveConfigurationError as exc:
             print(str(exc))
             return 2
         except Exception as exc:

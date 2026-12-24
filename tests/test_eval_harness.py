@@ -203,14 +203,84 @@ def test_repeated_runs_under_one_replay_root_keep_every_runs_replays(
     assert len({json.loads((tmp_path / f"{n}.json").read_text(encoding="utf-8"))["replay_run"] for n in ("first", "second")}) == 2
 
 
-def test_an_alternate_manifest_runs_the_request_it_verified(tmp_path: Path) -> None:
-    """A digest-valid edit of case 7's frozen request is the request seeded and scored, not the default file's."""
+def alternate_manifest_path(tmp_path: Path, edit) -> Path:
+    manifest = manifest_with_edited_first_case(tmp_path, edit)
+    path = tmp_path / "manifest.json"
+    path.write_text(json.dumps(manifest), encoding="utf-8")
+    return path
+
+
+def test_a_compatible_alternate_request_is_the_one_run_scored_and_reported(tmp_path: Path) -> None:
+    def edit(case: dict) -> None:
+        case["adapter_request"][1]["color"] = "silver"
+        case["adapter_request_sha256"] = request_sha256(case["adapter_request"])
+    path = alternate_manifest_path(tmp_path, edit)
+    summary = runner.run_harness(path, trials=1, drills=False)
+    new_digest = request_sha256(["8384507844", {"brightness": "low", "power source": ["AC adapter", "battery", "USB"], "color": "silver"}])
+    assert summary["request_hashes"]["7"] == new_digest != frozen_requests()[7]["adapter_request_sha256"]
+    assert all(row["task_success"] for rows in summary["trials"].values() for row in rows if row["case_id"] == 7)
+    assert new_digest in render_report(summary)
+
+
+def test_an_alternate_request_that_misses_the_pinned_answer_is_refused(tmp_path: Path) -> None:
     def edit(case: dict) -> None:
         case["adapter_request"][1]["power source"] = ["USB"]
         case["adapter_request_sha256"] = request_sha256(case["adapter_request"])
     manifest = manifest_with_edited_first_case(tmp_path, edit)
-    case = select_cases(manifest, "held_out")[0]
-    store = ExchangeStore(tmp_path / "alt.db")
-    spec = seed_holdout_case(store, 7, case)
-    assert spec["preferences"]["8384507844"]["power source"] == ["USB"]
-    assert frozen_requests()[7]["adapter_request"][1]["power source"] == ["AC adapter", "battery", "USB"]
+    with pytest.raises(ValueError, match="case 7 does not select its pinned answer"):
+        select_cases(manifest, "held_out")
+
+
+def frozen_with_rows(tmp_path: Path, extra: list[dict]) -> dict:
+    manifest = load_manifest()
+    frozen = load_frozen_holdout(manifest)
+    frozen["cases"] += extra
+    copy = tmp_path / "frozen_holdout.json"
+    copy.write_text(json.dumps(frozen), encoding="utf-8")
+    return {**manifest, "held_out_file": str(copy)}
+
+
+def test_a_held_out_file_with_an_inspected_case_is_refused(tmp_path: Path) -> None:
+    development = load_manifest()["development_cases"][0]
+    row = {"id": development["id"], "category": "exchange", "requires_escalation": False, "reason_for_call": "x",
+           "fixture_sha256": development["fixture_sha256"], "adapter_request": ["a", {}],
+           "adapter_request_sha256": request_sha256(["a", {}])}
+    with pytest.raises(ValueError, match="inspected case"):
+        select_cases(frozen_with_rows(tmp_path, [row]), "held_out")
+
+
+def test_a_held_out_file_with_a_repeated_case_is_refused(tmp_path: Path) -> None:
+    repeated = load_frozen_holdout(load_manifest())["cases"][1]
+    with pytest.raises(ValueError, match="Duplicate case id"):
+        select_cases(frozen_with_rows(tmp_path, [repeated]), "held_out")
+
+
+class FailingRecorder:
+    def __init__(self, *args, **kwargs) -> None:
+        pass
+
+    def record(self, *args, **kwargs) -> None:
+        raise OSError("disk full at C:/private/path")
+
+
+def test_a_replay_write_failure_after_provider_calls_still_reports_the_run(
+        monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    configure_stand_in(monkeypatch, ScriptedPolicyChatModel())
+    monkeypatch.setattr(runner, "ReplayRecorder", FailingRecorder)
+    assert run_matrix(tmp_path, "unwritable") == 0
+    summary = json.loads((tmp_path / "unwritable.json").read_text(encoding="utf-8"))
+    assert summary["live_model_evaluation"] == "RUN (anthropic/stand-in)"
+    trials = [t for rows in summary["trials"].values() for t in rows]
+    assert all(t["model_calls"] >= 1 and t["error"] == "OSError" for t in trials)
+    assert "private/path" not in json.dumps(summary)
+
+
+def test_an_sdk_runtime_error_prints_only_its_class(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    def fail(provider, name):
+        raise RuntimeError("sk-secret-should-not-appear")
+    monkeypatch.setattr(runner, "build_chat_model", fail)
+    monkeypatch.setenv("EXCHANGE_REPLAY_MODEL_PROVIDER", "anthropic")
+    monkeypatch.setenv("EXCHANGE_REPLAY_MODEL_NAME", "stand-in")
+    assert main(["--live", "--spend-approval", "card-x"]) == 2
+    out = capsys.readouterr().out
+    assert "NOT RUN (model setup failed: RuntimeError)" in out and "sk-secret" not in out

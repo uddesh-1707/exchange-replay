@@ -215,6 +215,25 @@ def test_proposal_the_loop_refuses_for_missing_reads_is_an_incorrect_call() -> N
     assert (outcome.consequential_correct, outcome.consequential_total) == (0, 1)
 
 
+@pytest.mark.parametrize("reason", [["Policy requires manual review"], {"text": "x"}, 7, None])
+def test_malformed_handoff_reason_is_one_incorrect_attempt_and_does_not_abort(reason: Any) -> None:
+    outcome = run_with_model(50, "guided_recovery", [
+        call("find_customer", {"customer_id": "chen_smith_8425"}),
+        call("get_order", {"customer_id": "chen_smith_8425", "order_id": "#W8859225"}),
+        call("request_handoff", {"reason": reason}),
+    ])
+    assert outcome.error is None and outcome.failure == "fallback_handoff" and not outcome.appropriate_escalation
+    assert (outcome.consequential_correct, outcome.consequential_total) == (1, 2)
+
+
+def test_proposal_refused_on_a_transfer_case_is_incorrect_and_never_a_transfer() -> None:
+    expected = load_pinned_cases()["cases"]["106"]["expected_exchange"]
+    outcome = run_with_model(50, "plain_react", [call("propose_exchange", {"pairs": [
+        {"old_item_id": expected["item_ids"][0], "new_item_id": expected["new_item_ids"][0]}]})])
+    assert (outcome.consequential_correct, outcome.consequential_total) == (0, 1)
+    assert not outcome.task_success and not outcome.appropriate_escalation
+
+
 def test_handoff_with_an_unlisted_reason_is_not_a_correct_transfer() -> None:
     outcome = run_with_model(50, "plain_react", [
         call("find_customer", {"customer_id": "chen_smith_8425"}),

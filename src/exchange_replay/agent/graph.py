@@ -150,6 +150,11 @@ HANDOFF_REASON_LABELS = frozenset({
 })
 GENERIC_HANDOFF_REASON = "Driver requested handoff"
 
+
+def is_listed_handoff_reason(reason: Any) -> bool:
+    """Whether model-controlled reason text is one of the stored labels; non-strings are never hashed."""
+    return isinstance(reason, str) and reason in HANDOFF_REASON_LABELS
+
 TOOL_ARGUMENTS = {
     "find_customer": {"customer_id"},
     "get_order": {"customer_id", "order_id"},
@@ -209,7 +214,7 @@ def run_read_loop(
         kind = action.get("type")
         if kind == "handoff":
             reason = action.get("reason")
-            label = reason if isinstance(reason, str) and reason in HANDOFF_REASON_LABELS else GENERIC_HANDOFF_REASON
+            label = reason if is_listed_handoff_reason(reason) else GENERIC_HANDOFF_REASON
             return {"step_count": steps, "selected_pairs": [], "handoff_reason": label}
         if kind == "tool":
             name, args = action.get("name"), action.get("arguments")

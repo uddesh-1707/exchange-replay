@@ -17,6 +17,7 @@ from typing import Any
 from exchange_replay.agent.graph import (
     GENERIC_HANDOFF_REASON,
     HANDOFF_REASON_LABELS,
+    is_listed_handoff_reason,
     TOOL_ARGUMENTS,
     ModelDriver,
     is_valid_read_request,
@@ -131,6 +132,7 @@ class LiveToolCallingDriver:
         self._calls: dict[str, int] = {}
         # "ok", "model_error", "no_tool_call" or "refused" for the latest model call; evaluations keep the history.
         self.last_outcome: str | None = None
+        self.model_calls = 0  # provider invocations, counted before any replay or span work can fail
 
     def attach_tracer(self, tracer: TraceManager) -> None:
         self.tracer = tracer
@@ -163,6 +165,8 @@ class LiveToolCallingDriver:
                 response = self._model.invoke(self._messages(context, observations))
             except Exception:  # noqa: BLE001 - provider errors can echo request details; keep only the failure class
                 outcome = "model_error"
+            self.model_calls += 1
+            self.last_outcome = outcome
             latency_ms = round((time.perf_counter() - started) * 1000, 3)
 
             calls = list(getattr(response, "tool_calls", None) or [])
@@ -221,7 +225,7 @@ def _redact_action(context: dict[str, Any], action: dict[str, Any], outcome: str
                  for pair in pairs if isinstance(pair, dict)] if isinstance(pairs, list) else []
         return {"type": "propose", "pairs": clean}
     reason = action.get("reason")
-    return {"type": "handoff", "reason": reason if reason in HANDOFF_REASON_LABELS else GENERIC_HANDOFF_REASON}
+    return {"type": "handoff", "reason": reason if is_listed_handoff_reason(reason) else GENERIC_HANDOFF_REASON}
 
 
 class ReplayRecorder:
@@ -283,17 +287,21 @@ class RecordedReplayDriver:
         return raw
 
 
+class LiveConfigurationError(RuntimeError):
+    """A missing key, provider or extra: its message is written here and safe to print, unlike an SDK failure's."""
+
+
 def build_chat_model(provider: str, model_name: str) -> Any:
     """Create the chat model for one provider; the SDK reads the key from the environment."""
     key_var = PROVIDER_KEY_VARS.get(provider)
     if key_var is None:
-        raise RuntimeError(f"Live model execution is NOT RUN (unsupported provider {provider!r})")
+        raise LiveConfigurationError(f"Live model execution is NOT RUN (unsupported provider {provider!r})")
     if not os.environ.get(key_var):
-        raise RuntimeError(f"Live model execution is NOT RUN ({key_var} is not set)")
+        raise LiveConfigurationError(f"Live model execution is NOT RUN ({key_var} is not set)")
     try:
         from langchain.chat_models import init_chat_model
     except ImportError as exc:
-        raise RuntimeError("Live model execution is NOT RUN (install the 'live' extra)") from exc
+        raise LiveConfigurationError("Live model execution is NOT RUN (install the 'live' extra)") from exc
     return init_chat_model(model_name, model_provider=provider, temperature=0)
 
 
@@ -310,7 +318,7 @@ def driver_from_env(env: dict[str, str] | None = None, *, data_dir: str | Path =
         provider = env.get("EXCHANGE_REPLAY_MODEL_PROVIDER", "")
         model_name = env.get("EXCHANGE_REPLAY_MODEL_NAME", "")
         if not provider or not model_name:
-            raise RuntimeError("Live model execution is NOT RUN (set EXCHANGE_REPLAY_MODEL_PROVIDER and EXCHANGE_REPLAY_MODEL_NAME)")
+            raise LiveConfigurationError("Live model execution is NOT RUN (set EXCHANGE_REPLAY_MODEL_PROVIDER and EXCHANGE_REPLAY_MODEL_NAME)")
         return LiveToolCallingDriver(
             build_chat_model(provider, model_name), model_label=f"{provider}/{model_name}",
             recorder=ReplayRecorder(replay_dir, provider=provider, model=model_name),

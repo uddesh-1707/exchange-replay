@@ -48,6 +48,20 @@ def request_sha256(request: Any) -> str:
     return hashlib.sha256(json.dumps(request, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")).hexdigest()
 
 
+def request_selects_pinned_answer(holdout_id: int, request: Any) -> bool:
+    """Whether an exchange request still points at the pinned answer: its item, and options the expected variant satisfies."""
+    source = load_pinned_cases()["cases"][str(holdout_id)]
+    expected = source.get("expected_exchange")
+    if expected is None or not isinstance(request, list) or len(request) != 2 or not isinstance(request[1], dict):
+        return False
+    item_id, wanted = request
+    if [item_id] != expected["item_ids"]:
+        return False
+    variants = {v["item_id"]: v for p in source["products"] for v in p["variants"]}
+    options = variants[expected["new_item_ids"][0]]["options"]
+    return all(options.get(key) == value or (isinstance(value, list) and options.get(key) in value) for key, value in wanted.items())
+
+
 def seed_holdout_case(store: ExchangeStore, holdout_id: int, verified: dict[str, Any] | None = None) -> dict[str, Any]:
     """Seed one case. ``verified`` is the digest-checked selection record; without it the frozen file is the source."""
     source = load_pinned_cases()["cases"][str(holdout_id)]
