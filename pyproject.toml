@@ -29,6 +29,10 @@ live = [
     "langchain-openai>=1.0.0",
     "langchain-google-genai>=3.0.0",
 ]
+tau2 = [
+    "tau2 @ git+https://github.com/sierra-research/tau2-bench@9daa383b5fe51615248e320759c86a9e100ba5fa ; python_version >= '3.12'",
+    "audioop-lts ; python_version >= '3.13'",
+]
 dev = [
     "pytest>=8.0.0",
 ]
