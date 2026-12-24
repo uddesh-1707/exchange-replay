@@ -7,8 +7,8 @@ services:
       - EXCHANGE_REPLAY_DATA_DIR=/data
       # Empty by default (SQLite only). With the tracing profile, set it to http://phoenix:6006/v1/traces.
       - EXCHANGE_REPLAY_OTLP_ENDPOINT=${EXCHANGE_REPLAY_OTLP_ENDPOINT:-}
-      # The Phoenix service below is the one named host the exporter accepts besides numeric loopback.
-      - EXCHANGE_REPLAY_OTLP_PRIVATE_HOST=phoenix
+      # Opts in to the Phoenix service below, the one named host the exporter accepts besides numeric loopback.
+      - EXCHANGE_REPLAY_OTLP_COMPOSE=1
     volumes:
       - exchange_replay_data:/data
 

@@ -597,4 +597,11 @@ def create_app(
     return app
 
 
-app = create_app()
+def __getattr__(name: str) -> FastAPI:
+    # ``uvicorn exchange_replay.api:app`` builds the app on first lookup. Building it at import would make the
+    # hosted entry point, which only imports create_app, read local tracing settings it never uses.
+    if name == "app":
+        built = create_app()
+        globals()["app"] = built
+        return built
+    raise AttributeError(name)

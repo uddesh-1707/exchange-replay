@@ -186,7 +186,7 @@ def test_a_redirecting_collector_gets_no_second_send(tmp_path: Path) -> None:
 
 
 def test_only_a_local_phoenix_endpoint_is_accepted_and_the_error_does_not_echo_it(tmp_path: Path, monkeypatch) -> None:
-    monkeypatch.delenv(tracing.PRIVATE_HOST_ENV, raising=False)
+    monkeypatch.delenv(tracing.COMPOSE_FLAG_ENV, raising=False)
     for endpoint in ("http://user:url-secret-9@127.0.0.1:6006/v1/traces", "https://127.0.0.1:6006/v1/traces",
                      "http://collector.example.com:4318/v1/traces", "http://127.0.0.1:6006/v1/traces?key=url-secret-9",
                      "http://localhost:6006/v1/traces", "http://phoenix:6006/v1/traces",
@@ -200,16 +200,17 @@ def test_only_a_local_phoenix_endpoint_is_accepted_and_the_error_does_not_echo_i
     TraceManager(store=ExchangeStore(tmp_path / "ex.db"), otlp_endpoint="http://[::1]:6006/v1/traces").close()
 
 
-def test_the_compose_service_name_is_accepted_only_when_the_compose_file_names_it(tmp_path: Path, monkeypatch) -> None:
-    monkeypatch.setenv(tracing.PRIVATE_HOST_ENV, "phoenix")
+def test_the_compose_service_name_is_accepted_only_with_the_compose_opt_in_and_no_other_name_is(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv(tracing.COMPOSE_FLAG_ENV, "1")
     TraceManager(store=ExchangeStore(tmp_path / "ex.db"), otlp_endpoint="http://phoenix:6006/v1/traces").close()
-    try:
-        TraceManager(store=ExchangeStore(tmp_path / "ex.db"), otlp_endpoint="http://other:6006/v1/traces")
-    except RuntimeError:
-        pass
-    else:
-        raise AssertionError("a host other than the named service must be refused")
-    assert "EXCHANGE_REPLAY_OTLP_PRIVATE_HOST=phoenix" in Path("compose.yaml").read_text(encoding="utf-8")
+    for endpoint in ("http://other:6006/v1/traces", "http://collector.example.com:6006/v1/traces"):
+        try:
+            TraceManager(store=ExchangeStore(tmp_path / "ex.db"), otlp_endpoint=endpoint)
+        except RuntimeError:
+            pass
+        else:
+            raise AssertionError("a host other than the fixed service must be refused")
+    assert "EXCHANGE_REPLAY_OTLP_COMPOSE=1" in Path("compose.yaml").read_text(encoding="utf-8")
 
 
 def test_read_only_rollback_forwards_nothing(tmp_path: Path, monkeypatch) -> None:

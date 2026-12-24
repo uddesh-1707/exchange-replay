@@ -8,6 +8,9 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import os
+import subprocess
+import sys
 import pytest
 from fastapi.testclient import TestClient
 
@@ -146,6 +149,13 @@ def test_sandboxes_never_export_traces_and_discarding_one_closes_its_tracer(tmp_
     assert built == []
     app.pool.close_all()
     assert tracer._owns_provider is False
+
+
+def test_the_hosted_entry_point_starts_with_a_malformed_inherited_tracing_endpoint() -> None:
+    env = {**os.environ, "EXCHANGE_REPLAY_OTLP_ENDPOINT": "http://[::1url-secret-9"}
+    done = subprocess.run([sys.executable, "-c", "import exchange_replay.public_demo"], env=env, capture_output=True, text=True, timeout=120)
+    assert done.returncode == 0, done.stderr
+    assert "url-secret-9" not in done.stdout + done.stderr
 
 
 def test_writes_and_new_sandboxes_are_rate_limited_per_address(tmp_path: Path) -> None:
