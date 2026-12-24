@@ -46,6 +46,25 @@ PROJECT_TRIAL_LIMIT = 3  # the limit evals/manifest.json sets; more needs --extr
 DEFAULT_MODEL = "gemini/gemini-3.8-flash"
 # Plan ceilings for Gemini 3.8 Flash, USD per million tokens, no caching.
 DEFAULT_PRICE_IN, DEFAULT_PRICE_OUT = 1.50, 7.50
+# The only paid profile the ceiling is built for: model -> (input, output) USD per million tokens, as the plan's
+# conservative ceiling. These are not read from the provider; a model outside this table, or prices entered below it,
+# are refused before any paid call.
+PRICED_MODELS = {DEFAULT_MODEL: (DEFAULT_PRICE_IN, DEFAULT_PRICE_OUT)}
+# Bytes added to the serialized request for the system text and framing the provider adapter builds around it.
+REQUEST_FRAMING_BYTES = 4096
+
+
+def unsupported_profile(cfg: Any) -> str | None:
+    """Why this run's models and prices cannot be held to the ceiling, or None. Canned replies cost nothing."""
+    if cfg.mock_llm:
+        return None
+    for role, model in (("agent", cfg.agent_model), ("customer", cfg.user_model), ("judge", cfg.judge_model)):
+        if model not in PRICED_MODELS:
+            return f"The {role} model {model} has no verified price profile; paid runs support {', '.join(PRICED_MODELS)}."
+        floor_in, floor_out = PRICED_MODELS[model]
+        if cfg.price_in < floor_in or cfg.price_out < floor_out:
+            return f"Prices for {model} must be at least ${floor_in}/M input and ${floor_out}/M output tokens."
+    return None
 DEFAULT_CEILING_USD = 93.0
 # One conversation's ceiling cost at the plan's token use, so a run never starts one it cannot afford.
 DEFAULT_RESERVE_USD = 0.30
@@ -131,8 +150,18 @@ class _Run:
     budget_hit = False
 
 
+def _produced_output(response: Any) -> bool:
+    for choice in getattr(response, "choices", None) or []:
+        message = getattr(choice, "message", None)
+        if getattr(message, "content", None) or getattr(message, "tool_calls", None):
+            return True
+    return False
+
+
 def _usage_counts(response: Any) -> tuple[int, int] | None:
-    """The reported token counts, or None when they cannot be trusted: missing, non-integer or negative."""
+    """The reported token counts, or None when they cannot be trusted: missing, non-integer, negative, or zero where
+    the call plainly used tokens. litellm fills a count the Gemini response omits with 0, so a zero prompt count, or a
+    zero output count beside a reply, is an omission rather than a measurement."""
     usage = getattr(response, "usage", None)
     counts = []
     for name in ("prompt_tokens", "completion_tokens"):
@@ -140,6 +169,8 @@ def _usage_counts(response: Any) -> tuple[int, int] | None:
         if isinstance(value, bool) or not isinstance(value, int) or value < 0:
             return None
         counts.append(value)
+    if counts[0] == 0 or (counts[1] == 0 and _produced_output(response)):
+        return None
     return counts[0], counts[1]
 
 
@@ -162,8 +193,10 @@ def metered_provider(guard: SpendGuard, run: _Run) -> Any:
             _ROLE.reset(token)
 
     def completion(*args: Any, **kwargs: Any) -> Any:
-        # A token covers at least one byte of the serialized request, so the byte count bounds the input tokens.
-        input_tokens = len(json.dumps([kwargs.get("messages"), kwargs.get("tools")], default=str).encode("utf-8"))
+        # A token covers at least one byte of the request, so its serialized size, plus framing the adapter adds,
+        # bounds the input tokens. Every argument is counted, not only messages and tools.
+        sent = {k: v for k, v in kwargs.items() if k != "mock_response"}
+        input_tokens = len(json.dumps(sent, default=str).encode("utf-8")) + REQUEST_FRAMING_BYTES
         try:
             bound = guard.begin_call(input_tokens)
         except BudgetExceeded:
@@ -295,6 +328,9 @@ def run_live(cfg: argparse.Namespace) -> tuple[dict[str, Any], int]:
         guard = SpendGuard(cfg.max_cost_usd, cfg.price_in, cfg.price_out, cfg.reserve_usd, OUTPUT_CAP_TOKENS)
     except ValueError as exc:
         return {"status": "not_run", "reason": str(exc)}, 2
+    refused = unsupported_profile(cfg)
+    if refused:
+        return {"status": "not_run", "reason": refused}, 2
     run = _Run()
     trials: list[Trial] = []
     stopped = ""

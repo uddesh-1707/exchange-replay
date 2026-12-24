@@ -369,3 +369,49 @@ def test_unbounded_spend_settings_are_refused_before_any_call(live, flag, value)
     summary, code = live.go(flag + "=" + value)
 
     assert code == 2 and summary["status"] == "not_run" and live.calls == []
+
+
+def _reply(prompt_tokens, completion_tokens, text="Hello."):
+    """The shape litellm returns for Gemini: a zero count stands for a count the provider omitted."""
+    usage = SimpleNamespace(prompt_tokens=prompt_tokens, completion_tokens=completion_tokens)
+    return SimpleNamespace(usage=usage, choices=[SimpleNamespace(message=SimpleNamespace(content=text, tool_calls=None))])
+
+
+@pytest.mark.parametrize("response", [_reply(0, 25), _reply(120, 0), _reply(0, 0)])
+def test_a_zero_filled_partial_usage_keeps_the_reservation_as_unreconciled(monkeypatch, response):
+    monkeypatch.setattr(llm_utils, "completion", lambda *a, **k: response)
+    guard = SpendGuard(ceiling_usd=10.0, price_in=1.5, price_out=7.5, reserve_usd=0.3)
+    with _metered(guard):
+        llm_utils.completion(model="m", messages=[{"role": "user", "content": "x"}])
+
+    assert guard.unreconciled == 1 and guard.spent >= guard.cost(0, guard.output_cap_tokens)
+
+
+def test_complete_usage_is_settled_at_the_reported_counts_and_an_empty_reply_may_report_zero_output(monkeypatch):
+    replies = iter([_reply(120, 25), _reply(80, 0, text="")])
+    monkeypatch.setattr(llm_utils, "completion", lambda *a, **k: next(replies))
+    guard = SpendGuard(ceiling_usd=10.0, price_in=1.5, price_out=7.5, reserve_usd=0.3)
+    with _metered(guard):
+        llm_utils.completion(model="m", messages=[{"role": "user", "content": "x"}])
+        llm_utils.completion(model="m", messages=[{"role": "user", "content": "x"}])
+
+    assert guard.unreconciled == 0 and guard.tokens_by_role["customer"] == [200, 25]
+
+
+def test_the_input_bound_counts_every_argument_not_only_messages_and_tools(monkeypatch):
+    monkeypatch.setattr(llm_utils, "completion", lambda *a, **k: SimpleNamespace(usage=None))
+    guard = SpendGuard(ceiling_usd=10.0, price_in=1.5, price_out=7.5, reserve_usd=0.0)
+    with _metered(guard):
+        llm_utils.completion(model="m", messages=[], system_instruction="y" * 5000)
+
+    assert guard.tokens_by_role["customer"][0] >= 5000 + tau2_runner.REQUEST_FRAMING_BYTES
+
+
+@pytest.mark.parametrize("flags,named", [(["--agent-model", "gemini/gemini-9-pro"], "agent"),
+                                         (["--user-model", "openai/gpt-x"], "customer"),
+                                         (["--judge-model", "gemini/other"], "judge"),
+                                         (["--price-in", "0.01"], "Prices"), (["--price-out", "0.5"], "Prices")])
+def test_a_model_without_a_price_profile_or_understated_prices_is_refused_before_any_call(live, flags, named):
+    summary, code = live.go(*flags)
+
+    assert code == 2 and summary["status"] == "not_run" and named in summary["reason"] and live.calls == []
