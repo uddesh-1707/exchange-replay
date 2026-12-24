@@ -7,6 +7,8 @@ confirms, and tau2-bench tasks 45 and 70 require the amounts 9.89 and 22.55 to b
 import sqlite3
 from pathlib import Path
 
+import pytest
+
 from evals.fixtures import seed_holdout_case
 from evals.runner import _approve_active
 from exchange_replay.agent.baseline import PlainReActBaseline
@@ -56,7 +58,9 @@ def test_case_45_customer_is_told_the_9_89_refund_before_and_after_commit(tmp_pa
 
 def test_case_70_customer_is_told_the_22_55_additional_payment(tmp_path: Path) -> None:
     store, spec = propose_and_commit(tmp_path, 70)
-    texts = [m["text"] for m in store.get_case_bundle(spec["case_id"])["customer_messages"]]
+    messages = store.get_case_bundle(spec["case_id"])["customer_messages"]
+    assert [m["kind"] for m in messages] == ["proposal", "receipt"]
+    texts = [m["text"] for m in messages]
     assert all("additional payment of $22.55 from" in text for text in texts)
     assert not any("refund of" in text for text in texts)
 
@@ -148,3 +152,11 @@ def test_read_only_snapshot_from_before_customer_messages_still_loads(tmp_path: 
         conn.execute("DROP TABLE customer_messages")
     legacy = ExchangeStore(db_path, read_only=True)
     assert legacy.get_case_bundle(CASE0_ID)["customer_messages"] == []
+
+
+def test_a_missing_message_table_is_an_error_when_the_store_is_writable(tmp_path: Path) -> None:
+    store, _ = proposed_case0(tmp_path)
+    with sqlite3.connect(tmp_path / "case0.db") as conn:
+        conn.execute("DROP TABLE customer_messages")
+    with pytest.raises(sqlite3.OperationalError, match="customer_messages"):
+        store.get_case_bundle(CASE0_ID)

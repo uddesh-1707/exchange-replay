@@ -11,7 +11,7 @@ import pytest
 
 import evals.runner as runner
 from evals.build_pinned import PINNED_REVISION
-from evals.fixtures import frozen_requests, load_pinned_cases, seed_holdout_case
+from evals.fixtures import frozen_requests, load_pinned_cases, request_sha256, seed_holdout_case
 from evals.runner import load_frozen_holdout, load_manifest, main, render_report, run_offline_harness, select_cases
 from exchange_replay.domain.db import ExchangeStore
 from tests.chat_fakes import ScriptedPolicyChatModel
@@ -149,3 +149,68 @@ def test_configured_model_matrix_runs_both_loops_to_a_model_labeled_report(
     assert "| pass^3 | 0.86 over 7 cases | 1.00 over 7 cases |" in report
     exported = summary_path.read_text(encoding="utf-8")
     assert not any(raw in exported for raw in ("chen_smith_8425", "#W8859225"))
+
+
+def run_matrix(tmp_path: Path, name: str) -> int:
+    return main(["--live", "--spend-approval", "card-x", "--set", "development", "--json", str(tmp_path / f"{name}.json"),
+                 "--report", str(tmp_path / f"{name}.md"), "--replay-dir", str(tmp_path / "replays")])
+
+
+class UnbindableChatModel:
+    def bind_tools(self, tools):
+        raise RuntimeError("sk-secret-should-not-appear")
+
+
+def configure_stand_in(monkeypatch: pytest.MonkeyPatch, model) -> None:
+    monkeypatch.setattr(runner, "build_chat_model", lambda provider, name: model)
+    monkeypatch.setenv("EXCHANGE_REPLAY_MODEL_PROVIDER", "anthropic")
+    monkeypatch.setenv("EXCHANGE_REPLAY_MODEL_NAME", "stand-in")
+
+
+def test_a_run_where_no_trial_reached_the_model_is_labeled_not_run(
+        monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    configure_stand_in(monkeypatch, UnbindableChatModel())
+    assert run_matrix(tmp_path, "unbound") == 1
+    summary = json.loads((tmp_path / "unbound.json").read_text(encoding="utf-8"))
+    report = (tmp_path / "unbound.md").read_text(encoding="utf-8")
+    assert summary["live_model_evaluation"].startswith("NOT RUN (the model was never invoked")
+    assert "Live model evaluation: RUN" not in report and "NOT RUN (the model was never invoked" in report
+    assert "sk-secret-should-not-appear" not in report + json.dumps(summary)
+
+
+def test_an_sdk_setup_failure_is_a_not_run_message_with_only_the_error_class(
+        monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    def fail(provider, name):
+        raise ImportError("sk-secret-should-not-appear")
+    monkeypatch.setattr(runner, "build_chat_model", fail)
+    monkeypatch.setenv("EXCHANGE_REPLAY_MODEL_PROVIDER", "anthropic")
+    monkeypatch.setenv("EXCHANGE_REPLAY_MODEL_NAME", "stand-in")
+    assert main(["--live", "--spend-approval", "card-x"]) == 2
+    out = capsys.readouterr().out
+    assert "NOT RUN (model setup failed: ImportError)" in out and "sk-secret" not in out
+
+
+def test_repeated_runs_under_one_replay_root_keep_every_runs_replays(
+        monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    configure_stand_in(monkeypatch, ScriptedPolicyChatModel())
+    assert run_matrix(tmp_path, "first") == 0
+    assert run_matrix(tmp_path, "second") == 0
+    runs = sorted(p.name for p in (tmp_path / "replays").iterdir())
+    assert len(runs) == 2
+    for name in ("first", "second"):
+        run = json.loads((tmp_path / f"{name}.json").read_text(encoding="utf-8"))["replay_run"]
+        assert (tmp_path / "replays" / run / "plain_react" / "case9" / "trial1").exists()
+    assert len({json.loads((tmp_path / f"{n}.json").read_text(encoding="utf-8"))["replay_run"] for n in ("first", "second")}) == 2
+
+
+def test_an_alternate_manifest_runs_the_request_it_verified(tmp_path: Path) -> None:
+    """A digest-valid edit of case 7's frozen request is the request seeded and scored, not the default file's."""
+    def edit(case: dict) -> None:
+        case["adapter_request"][1]["power source"] = ["USB"]
+        case["adapter_request_sha256"] = request_sha256(case["adapter_request"])
+    manifest = manifest_with_edited_first_case(tmp_path, edit)
+    case = select_cases(manifest, "held_out")[0]
+    store = ExchangeStore(tmp_path / "alt.db")
+    spec = seed_holdout_case(store, 7, case)
+    assert spec["preferences"]["8384507844"]["power source"] == ["USB"]
+    assert frozen_requests()[7]["adapter_request"][1]["power source"] == ["AC adapter", "battery", "USB"]

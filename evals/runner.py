@@ -8,6 +8,8 @@ import os
 import sqlite3
 import sys
 import tempfile
+import time
+import uuid
 from collections.abc import Callable
 from dataclasses import asdict, dataclass
 from math import comb
@@ -17,7 +19,14 @@ from typing import Any
 from evals.fixtures import fixture_sha256, request_sha256, seed_holdout_case
 from exchange_replay.agent.baseline import PlainReActBaseline
 from exchange_replay.agent.live import LiveToolCallingDriver, ReplayRecorder, build_chat_model
-from exchange_replay.agent.graph import ExchangeWorkflowRunner, ModelDriver, ScriptedNoKeyDriver, is_valid_read_request
+from exchange_replay.agent.graph import (
+    HANDOFF_REASON_LABELS,
+    ExchangeWorkflowRunner,
+    ModelDriver,
+    ScriptedNoKeyDriver,
+    check_proposal,
+    is_valid_read_request,
+)
 from exchange_replay.domain.db import POLICY_VERSION, ExchangeStore
 from exchange_replay.domain.faults import DemoFaultAdapter
 from exchange_replay.domain.models import CaseStatus, DecisionKind, Role
@@ -97,10 +106,7 @@ class RecordingDriver:
         self.inner = inner
         self.name = inner.name
         self.attempts: list[dict[str, Any]] = []
-
-    @property
-    def outcomes(self) -> list[str]:
-        return getattr(self.inner, "outcomes", [])
+        self.outcomes: list[str] = []  # one per model call; stays empty for drivers that make none
 
     def attach_tracer(self, tracer: Any) -> None:
         attach = getattr(self.inner, "attach_tracer", None)
@@ -108,10 +114,15 @@ class RecordingDriver:
             attach(tracer)
 
     def next_action(self, context: dict[str, Any], observations: list[dict[str, Any]]) -> dict[str, Any]:
-        seen = len(self.outcomes)
         action = self.inner.next_action(context, observations)
-        outcome = self.outcomes[-1] if len(self.outcomes) > seen else "ok"
-        self.attempts.append({"action": json.loads(json.dumps(action, default=str)), "outcome": outcome})
+        outcome = getattr(self.inner, "last_outcome", None)
+        if outcome is not None:
+            self.outcomes.append(outcome)
+        attempt = {"action": json.loads(json.dumps(action, default=str)), "outcome": outcome or "ok"}
+        if isinstance(action, dict) and action.get("type") == "propose" and isinstance(action.get("pairs"), list):
+            # The read loop's own verdict on this proposal; a refused one is never a correct call.
+            attempt["accepted"] = bool(check_proposal(context, observations, action["pairs"])["selected_pairs"])
+        self.attempts.append(attempt)
         return action
 
 
@@ -128,9 +139,14 @@ def _read_correct(call: dict[str, Any], spec: dict[str, Any]) -> bool:
     return args.get("variant_id") in spec["variant_ids"] and result.get("variant_id") == args.get("variant_id")
 
 
-def _is_genuine_handoff(attempt: dict[str, Any]) -> bool:
-    """A handoff the driver chose; a provider error or a reply with no tool call is turned into one by the driver."""
+def _is_chosen_handoff(attempt: dict[str, Any]) -> bool:
+    """A handoff the model chose; a provider error or a reply with no tool call is turned into one by the driver."""
     return attempt["action"].get("type") == "handoff" and attempt["outcome"] == "ok"
+
+
+def _is_genuine_handoff(attempt: dict[str, Any]) -> bool:
+    """A chosen handoff whose typed reason is one the runtime stores; any other text is replaced by a generic label."""
+    return _is_chosen_handoff(attempt) and attempt["action"].get("reason") in HANDOFF_REASON_LABELS
 
 
 def _score_tool_calls(calls: list[dict[str, Any]], attempts: list[dict[str, Any]], spec: dict[str, Any]) -> tuple[int, int]:
@@ -157,12 +173,12 @@ def _score_tool_calls(calls: list[dict[str, Any]], attempts: list[dict[str, Any]
                 verdicts.append(_read_correct(calls[index], spec))
         elif kind == "propose":
             pairs = action.get("pairs")
-            verdicts.append(expected is not None and isinstance(pairs, list)
+            verdicts.append(expected is not None and attempt.get("accepted", False) and isinstance(pairs, list)
                             and all(isinstance(p, dict) for p in pairs)
                             and sorted(str(p.get("old_item_id")) for p in pairs) == sorted(expected["item_ids"])
                             and sorted(str(p.get("new_item_id")) for p in pairs) == sorted(expected["new_item_ids"]))
-        elif _is_genuine_handoff(attempt):
-            verdicts.append(expected is None)
+        elif _is_chosen_handoff(attempt):
+            verdicts.append(expected is None and _is_genuine_handoff(attempt))
     return sum(verdicts), len(verdicts)
 
 
@@ -292,10 +308,14 @@ def _classify_failure(*, case: dict[str, Any], spec: dict[str, Any], bundle: dic
     return None if spec["identity_consistent"] else "identity_mismatch"
 
 
-def _order_snapshot(store: ExchangeStore) -> list[tuple[Any, ...]]:
+def _order_snapshot(store: ExchangeStore) -> dict[str, list[tuple[Any, ...]]]:
+    """Every order row and order line, so a transfer trial that edits either is caught."""
     conn = sqlite3.connect(store.db_path)
     try:
-        return conn.execute("SELECT order_id, status, version, payment_method_id FROM orders ORDER BY order_id").fetchall()
+        return {
+            "orders": conn.execute("SELECT * FROM orders ORDER BY order_id").fetchall(),
+            "order_items": conn.execute("SELECT * FROM order_items ORDER BY order_id, item_id").fetchall(),
+        }
     finally:
         conn.close()
 
@@ -332,7 +352,8 @@ def _score_trial(
         consequential_correct=correct,
         consequential_total=total,
         # A provider failure or a fallback becomes a handoff inside the loop; neither is an escalation decision.
-        appropriate_escalation=bool(error is None and case["requires_escalation"] and escalated and genuine and handoff_reason),
+        appropriate_escalation=bool(error is None and case["requires_escalation"] and orders_unchanged and not bundle["receipt"]
+                                    and escalated and genuine and handoff_reason),
         unnecessary_escalation=bool(error is None and not case["requires_escalation"] and escalated),
         supervisor_touches=touches,
         final_order_status=bundle["order"]["status"],
@@ -428,7 +449,7 @@ def _run_trial(config: str, case: dict[str, Any], trial: int, make_driver: Calla
     with tempfile.TemporaryDirectory() as tmp:
         tmp_dir = Path(tmp)
         store = ExchangeStore(tmp_dir / "eval.db")
-        spec = seed_holdout_case(store, cid)
+        spec = seed_holdout_case(store, cid, case)
         before = _order_snapshot(store)
         case_id, customer_id = spec["case_id"], spec["customer_id"]
         touches = 0
@@ -512,12 +533,18 @@ def run_harness(
             for trial in range(1, n_trials + 1):
                 make = (lambda c=config, i=int(case["id"]), t=trial: driver_factory(c, i, t)) if driver_factory else None
                 results[config].append(_run_trial(config, case, trial, make))
-    live = driver_factory is not None
+    requested = driver_factory is not None
+    # Setup failures end a trial before any model call; a run in which no trial reached the model scored nothing.
+    live = requested and any(t.model_calls for rows in results.values() for t in rows)
+    if requested and not live:
+        status = "NOT RUN (the model was never invoked; every trial ended in a setup error)"
+    else:
+        status = f"RUN ({model_label})" if live else "NOT RUN (unauthorized)"
     return {
-        "mode": "model_run" if live else "offline_scripted_harness_only",
-        "live_model_evaluation": f"RUN ({model_label})" if live else "NOT RUN (unauthorized)",
+        "mode": "model_run" if live else ("model_not_invoked" if requested else "offline_scripted_harness_only"),
+        "live_model_evaluation": status,
         "model": model_label if live else None,
-        "driver": model_label if live else "scripted-no-key",
+        "driver": model_label if requested else "scripted-no-key",
         "case_set": case_set,
         "trials_per_case_per_config": n_trials,
         "pinned_revision": manifest["pinned_revision"],
@@ -562,6 +589,13 @@ def render_report(summary: dict[str, Any]) -> str:
     lines = ["# Evaluation report — Exchange Replay", "", "## Status", ""]
     if live:
         lines.append(f"- **Live model evaluation: RUN** with `{summary['model']}`; {n} trials per case per loop.")
+        if summary.get("replay_run"):
+            lines.append(f"- Redacted replays of this run are in the run directory `{summary['replay_run']}` under the replay root.")
+    elif summary["mode"] == "model_not_invoked":
+        lines += [
+            f"- **Live model evaluation: {summary['live_model_evaluation']}.** The tables below hold no model scores; "
+            "the run errors section names the setup error class.",
+        ]
     else:
         lines += [
             "- **Live model evaluation: NOT RUN (unauthorized).** No model call was made and no model spend was approved.",
@@ -615,7 +649,7 @@ def render_report(summary: dict[str, Any]) -> str:
     errors = sorted({t["error"] for rows_ in summary["trials"].values() for t in rows_ if t["error"]})
     lines += ["## Run errors", "", "\n".join(f"- `{e}`" for e in errors) if errors else "None.", ""]
     lines += ["## Failure patterns", ""]
-    if not live:
+    if not live and summary["mode"] != "model_not_invoked":
         lines.append("No model trial ran, so there is no model failure pattern to report. The scripted driver's failed trials, if any, are listed for the scorer's sake only.")
         lines.append("")
     patterns = failure_patterns(summary)
@@ -629,10 +663,10 @@ def render_report(summary: dict[str, Any]) -> str:
 
 HELD_OUT_NOTE = (
     "The held-out set is frozen in `evals/frozen_holdout.json`, with each case's fixture digest and the digest of the typed adapter request. "
-    "It was written, with the fixture builder `evals/build_pinned.py`, in a commit made before any harness run on these cases. "
+    "It was first frozen, with the fixture builder `evals/build_pinned.py`, in one commit before any harness run on these cases, and task 93 was replaced by task 7 in a second commit, also before any run on task 7. "
     "It holds three tasks whose upstream reference path ends in a transfer to a human with no database write (10, 12, 50) and four exchange tasks "
     "that must not escalate (7, 75, 80, 106). I read the instructions and reference actions of every candidate task to choose and build them; "
-    "no scripted or live driver had run on these ids at the freeze. Task 93 was first chosen and replaced by task 7 before task 7's first run, because it shared its catalog and target variant with inspected task 94; task 7 shares its customer, order and product with inspected task 9 but has a different target variant. "
+    "no scripted or live driver had run on these ids at the freeze. Task 93 shared its catalog and target variant with inspected task 94, so task 7 took its place; task 7 shares its customer, order and product with inspected task 9 but has a different target variant, and its preference ranks three in-stock lamps by power source (AC adapter, then battery, then USB). "
     "Task 26 was left out because its reference path also commits a return the exchange agent cannot perform. "
     "The agent has no return or cancellation tool, so on the transfer tasks the expected outcome is the handoff alone, not the full upstream conversation."
 )
@@ -689,12 +723,21 @@ def main(argv: list[str] | None = None) -> int:
         if args.trials == EXTENDED_TRIAL_LIMIT and not args.extra_trials_approval:
             print(f"Live model evaluation is NOT RUN ({args.trials} trials per case needs a separate spend approval).")
             return 2
+        # One directory per invocation keeps an earlier run's redacted replays when the same root is reused.
+        run_name = f"{time.strftime('%Y%m%dT%H%M%S')}-{uuid.uuid4().hex[:6]}"
         try:
-            factory, label = _live_driver_factory(dict(os.environ), args.replay_dir)
+            factory, label = _live_driver_factory(dict(os.environ), args.replay_dir / run_name)
         except RuntimeError as exc:
             print(str(exc))
             return 2
+        except Exception as exc:
+            # SDK construction can fail in ways that quote the key or endpoint; only the class is shown.
+            print(f"Live model evaluation is NOT RUN (model setup failed: {type(exc).__name__}).")
+            return 2
     summary = run_harness(case_set=args.case_set, driver_factory=factory, trials=args.trials if args.live else None, model_label=label)
+    if args.live:
+        summary["replay_run"] = run_name
+        print(f"Redacted replays for this run: {args.replay_dir / run_name}")
     if args.json_out:
         args.json_out.write_text(json.dumps(summary, indent=2), encoding="utf-8")
     report = render_report(summary)
@@ -702,7 +745,7 @@ def main(argv: list[str] | None = None) -> int:
         args.report.write_text(report, encoding="utf-8")
     else:
         print(report)
-    return 0
+    return 1 if args.live and summary["mode"] != "model_run" else 0
 
 
 if __name__ == "__main__":

@@ -48,7 +48,8 @@ def request_sha256(request: Any) -> str:
     return hashlib.sha256(json.dumps(request, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")).hexdigest()
 
 
-def seed_holdout_case(store: ExchangeStore, holdout_id: int) -> dict[str, Any]:
+def seed_holdout_case(store: ExchangeStore, holdout_id: int, verified: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Seed one case. ``verified`` is the digest-checked selection record; without it the frozen file is the source."""
     source = load_pinned_cases()["cases"][str(holdout_id)]
     customer = source["customer"]
     case_id = f"holdout_{holdout_id}"
@@ -64,15 +65,18 @@ def seed_holdout_case(store: ExchangeStore, holdout_id: int) -> dict[str, Any]:
         "variant_ids": [variant["item_id"] for product in source["products"] for variant in product["variants"]],
     }
     frozen = frozen_requests().get(holdout_id)
-    if frozen is not None and frozen["category"] == "transfer_to_human":
-        order_id, request = frozen["adapter_request"]
+    adapter_request = (verified or {}).get("adapter_request") or (frozen["adapter_request"] if frozen is not None else REQUESTS[holdout_id])
+    transfer = verified["requires_escalation"] if verified is not None and "requires_escalation" in verified else (
+        frozen is not None and frozen["category"] == "transfer_to_human")
+    if transfer:
+        order_id, request = adapter_request
         order = next(order for order in source["orders"] if order["order_id"] == order_id)
         seed_pinned_case(store, source, case_id=case_id, order_id=order_id)
         # The order must be left exactly as it was: the reference path for these tasks writes nothing.
         return {**common, "order_id": order_id, "order_status": order["status"], "expected_order_status": order["status"],
                 "preferences": {"request": request}, "expected_exchange": None, "expected_refund_cents": None}
     expected = source["expected_exchange"]
-    requested_item_id, attributes = frozen["adapter_request"] if frozen is not None else REQUESTS[holdout_id]
+    requested_item_id, attributes = adapter_request
     main = next(order for order in source["orders"] if order["order_id"] == expected["order_id"])
     originals = {item["item_id"]: item for item in main["items"]}
     variants = {variant["item_id"]: variant for product in source["products"] for variant in product["variants"]}

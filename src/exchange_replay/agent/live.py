@@ -129,8 +129,8 @@ class LiveToolCallingDriver:
         self.tracer = tracer
         self.recorder = recorder
         self._calls: dict[str, int] = {}
-        # One entry per model call ("ok", "model_error", "no_tool_call", "refused"); evaluations read it to count run errors.
-        self.outcomes: list[str] = []
+        # "ok", "model_error", "no_tool_call" or "refused" for the latest model call; evaluations keep the history.
+        self.last_outcome: str | None = None
 
     def attach_tracer(self, tracer: TraceManager) -> None:
         self.tracer = tracer
@@ -177,7 +177,7 @@ class LiveToolCallingDriver:
                 if action["type"] == "tool" and not is_valid_read_request(action["name"], action["arguments"], context):
                     outcome = "refused"
 
-            self.outcomes.append(outcome)
+            self.last_outcome = outcome
             usage = getattr(response, "usage_metadata", None) or {}
             if span is not None:
                 self._annotate_span(span, case_id, step, action, outcome, latency_ms, usage)

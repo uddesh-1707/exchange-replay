@@ -1198,8 +1198,11 @@ class ExchangeStore:
                         "WHERE case_id = ? ORDER BY created_at ASC, rowid ASC", (case_id,),
                     ).fetchall()
                 ]
-            except sqlite3.OperationalError:
-                # A read-only snapshot taken before this table existed is never migrated; it has no messages.
+            except sqlite3.OperationalError as exc:
+                # Only a read-only snapshot taken before this table existed has no messages; it is never migrated.
+                # Any other failure must surface rather than look like an empty conversation.
+                if not (self.read_only and "no such table: customer_messages" in str(exc)):
+                    raise
                 messages = []
             return {
                 "customer_messages": messages,

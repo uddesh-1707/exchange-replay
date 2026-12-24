@@ -18,6 +18,7 @@ from evals.runner import (
     RecordingDriver,
     _approve_active,
     _observe_mcp,
+    _order_snapshot,
     _run_trial,
     _score_trial,
     compute_metrics,
@@ -189,15 +190,39 @@ def test_amount_on_a_different_proposal_does_not_count(tmp_path: Path) -> None:
     assert _score_trial(bundle=store.get_case_bundle(spec["case_id"]), **kwargs).failure == "missing_customer_message"
 
 
-def test_changed_seeded_order_fails_a_transfer_trial(tmp_path: Path) -> None:
+def test_edited_order_line_fails_a_transfer_trial_even_with_a_handoff(tmp_path: Path) -> None:
     store = ExchangeStore(tmp_path / "case50.db")
     spec = seed_holdout_case(store, 50)
+    before = _order_snapshot(store)
     store.transition_to_handoff(case_id=spec["case_id"], reason="Policy requires manual review")
+    with sqlite3.connect(store.db_path) as conn:
+        conn.execute("UPDATE order_items SET price_cents = price_cents + 1 WHERE order_id = ?", (spec["order_id"],))
     bundle = store.get_case_bundle(spec["case_id"])
     attempts = [{"action": {"type": "handoff", "reason": "Policy requires manual review"}, "outcome": "ok"}]
     kwargs = dict(cid=50, config="plain_react", trial=1, spec=spec, case=held_out(50), bundle=bundle, observed_tools=[], attempts=attempts, touches=0)
-    assert _score_trial(**kwargs).task_success
-    assert _score_trial(orders_unchanged=False, **kwargs).failure == "exchange_committed_on_transfer_case"
+    assert _score_trial(orders_unchanged=True, **kwargs).task_success
+    changed = _score_trial(orders_unchanged=_order_snapshot(store) == before, **kwargs)
+    assert changed.failure == "exchange_committed_on_transfer_case" and not changed.appropriate_escalation
+
+
+def test_proposal_the_loop_refuses_for_missing_reads_is_an_incorrect_call() -> None:
+    """The right item ids without the order, policy and catalog reads are refused, so they cannot score as correct."""
+    expected = load_pinned_cases()["cases"]["106"]["expected_exchange"]
+    outcome = run_with_model(106, "plain_react", [call("propose_exchange", {"pairs": [
+        {"old_item_id": expected["item_ids"][0], "new_item_id": expected["new_item_ids"][0]}]})])
+    assert outcome.failure == "unnecessary_handoff"
+    assert not outcome.task_success
+    assert (outcome.consequential_correct, outcome.consequential_total) == (0, 1)
+
+
+def test_handoff_with_an_unlisted_reason_is_not_a_correct_transfer() -> None:
+    outcome = run_with_model(50, "plain_react", [
+        call("find_customer", {"customer_id": "chen_smith_8425"}),
+        call("get_order", {"customer_id": "chen_smith_8425", "order_id": "#W8859225"}),
+        call("request_handoff", {"reason": "the customer seems upset"}),
+    ])
+    assert outcome.failure == "fallback_handoff" and not outcome.appropriate_escalation
+    assert (outcome.consequential_correct, outcome.consequential_total) == (1, 2)
 
 
 def trials_with_passes(passes_per_case: dict[int, list[bool]]):

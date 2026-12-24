@@ -166,6 +166,37 @@ def is_valid_read_request(name: Any, args: Any, context: dict[str, Any]) -> bool
             and ("customer_id" not in args or args["customer_id"] == context["customer_id"]))
 
 
+def check_proposal(context: dict[str, Any], observations: list[dict[str, Any]], selected: list[Any]) -> dict[str, Any]:
+    """The read loop's verdict on a proposed exchange: its pairs and order, or the handoff reason that refuses it.
+
+    The evaluation scorer calls this too, so a refused proposal is never scored as a correct one.
+    """
+    customers = [o["result"] for o in observations if o["name"] == "find_customer"]
+    orders = [o["result"] for o in observations if o["name"] == "get_order" and o["arguments"]["order_id"] == context["order_id"]]
+    policies = [o["result"] for o in observations if o["name"] == "get_policy_rules"]
+    if not customers or not orders or not policies or customers[-1].get("customer_id") != context["customer_id"] or orders[-1].get("status") != "delivered" or "error" in policies[-1]:
+        return {"selected_pairs": [], "handoff_reason": "Required facts not observed"}
+    order = orders[-1]
+    items = {item["item_id"]: item for item in order["items"]}
+    requested = context.get("preferences", {}).get("requested_item_ids")
+    expected_ids = set(items) if requested is None else set(requested)
+    if (not expected_ids or not expected_ids <= items.keys() or len(selected) != len(expected_ids)
+            or any(not isinstance(pair, dict) or set(pair) != {"old_item_id", "new_item_id"}
+                   or any(not isinstance(value, str) for value in pair.values()) for pair in selected)
+            or {pair["old_item_id"] for pair in selected} != expected_ids):
+        return {"selected_pairs": [], "handoff_reason": "Proposal does not match requested items"}
+    catalogs = {o["arguments"]["category"]: o["result"] for o in observations if o["name"] == "search_catalog"}
+    pairs = []
+    for pair in selected:
+        item = items[pair["old_item_id"]]
+        candidates = catalogs.get(item["category"], [])
+        chosen = next((c for c in candidates if c["variant_id"] == pair["new_item_id"] and c["available"] and c["variant_id"] != item["variant_id"]), None)
+        if chosen is None:
+            return {"selected_pairs": [], "handoff_reason": "Replacement was not observed in stock"}
+        pairs.append(ItemPair(item["item_id"], chosen["variant_id"], item["title"], chosen["title"], item["price_cents"], chosen["price_cents"]).to_dict())
+    return {"selected_pairs": pairs, "order_snapshot": order}
+
+
 def run_read_loop(
     *, mcp: ReadOnlyMCPClient, driver: ModelDriver, context: dict[str, Any],
     steps: int, max_steps: int, tracer: TraceManager | None = None,
@@ -193,31 +224,7 @@ def run_read_loop(
             continue
         if kind != "propose" or not isinstance(action.get("pairs"), list):
             return {"step_count": steps, "selected_pairs": [], "handoff_reason": "Invalid driver action"}
-        customers = [o["result"] for o in observations if o["name"] == "find_customer"]
-        orders = [o["result"] for o in observations if o["name"] == "get_order" and o["arguments"]["order_id"] == context["order_id"]]
-        policies = [o["result"] for o in observations if o["name"] == "get_policy_rules"]
-        if not customers or not orders or not policies or customers[-1].get("customer_id") != context["customer_id"] or orders[-1].get("status") != "delivered" or "error" in policies[-1]:
-            return {"step_count": steps, "selected_pairs": [], "handoff_reason": "Required facts not observed"}
-        order = orders[-1]
-        items = {item["item_id"]: item for item in order["items"]}
-        requested = context.get("preferences", {}).get("requested_item_ids")
-        expected_ids = set(items) if requested is None else set(requested)
-        selected = action["pairs"]
-        if (not expected_ids or not expected_ids <= items.keys() or len(selected) != len(expected_ids)
-                or any(not isinstance(pair, dict) or set(pair) != {"old_item_id", "new_item_id"}
-                       or any(not isinstance(value, str) for value in pair.values()) for pair in selected)
-                or {pair["old_item_id"] for pair in selected} != expected_ids):
-            return {"step_count": steps, "selected_pairs": [], "handoff_reason": "Proposal does not match requested items"}
-        catalogs = {o["arguments"]["category"]: o["result"] for o in observations if o["name"] == "search_catalog"}
-        pairs = []
-        for pair in selected:
-            item = items[pair["old_item_id"]]
-            candidates = catalogs.get(item["category"], [])
-            chosen = next((c for c in candidates if c["variant_id"] == pair["new_item_id"] and c["available"] and c["variant_id"] != item["variant_id"]), None)
-            if chosen is None:
-                return {"step_count": steps, "selected_pairs": [], "handoff_reason": "Replacement was not observed in stock"}
-            pairs.append(ItemPair(item["item_id"], chosen["variant_id"], item["title"], chosen["title"], item["price_cents"], chosen["price_cents"]).to_dict())
-        return {"step_count": steps, "selected_pairs": pairs, "order_snapshot": order}
+        return {"step_count": steps, **check_proposal(context, observations, action["pairs"])}
 
 
 class ExchangeGraphState(TypedDict, total=False):
