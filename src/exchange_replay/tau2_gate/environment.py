@@ -9,7 +9,7 @@ from tau2.domains.retail.environment import get_environment as get_retail_enviro
 from tau2.environment.environment import Environment
 
 from exchange_replay.tau2_gate.actions import is_write
-from exchange_replay.tau2_gate.bridge import AUTH_TOOLS, GateBridge
+from exchange_replay.tau2_gate.bridge import GateBridge
 
 
 class GatedRetailEnvironment(Environment):
