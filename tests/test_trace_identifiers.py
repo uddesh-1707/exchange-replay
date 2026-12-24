@@ -85,7 +85,7 @@ def test_original_error_surfaces_when_failure_tracing_itself_fails(tmp_path: Pat
     def broken_lookup(case_id):
         raise sqlite3.OperationalError("tracing-lookup-failure")
 
-    monkeypatch.setattr(app.state.store, "get_case_bundle", broken_lookup)
+    monkeypatch.setattr(app.state.store, "case_exists", broken_lookup)
     body = {"proposal_id": "p", "proposal_version": 1, "terms_hash": "h", "idempotency_key": "k"}
     caplog.set_level("WARNING")
     resp = client.post(f"/api/cases/{CASE0_ID}/commit", json=body, headers={"X-Capability-Token": "cap_supervisor_local"})
@@ -108,3 +108,16 @@ def test_original_error_surfaces_when_failure_tracing_itself_fails(tmp_path: Pat
         assert str(exc) == "original-store-failure"
     else:
         raise AssertionError("the original RuntimeError must surface")
+
+
+def test_stale_direct_commit_span_omits_the_unverified_proposal_version(tmp_path: Path) -> None:
+    """Review of 8dae847 and df77200: a blocked stale commit returns a result, so its span must not echo the caller's version."""
+    app, client = _client(tmp_path)
+    client.post("/ui/session", data={"cap_token": "cap_supervisor_local"}, headers=ORIGIN)
+    client.post(f"/ui/cases/{CASE0_ID}/start", headers=ORIGIN)
+    prop = app.state.store.get_case_bundle(CASE0_ID)["proposals"][0]
+    body = {"proposal_id": prop["proposal_id"], "proposal_version": 987654, "terms_hash": prop["terms_hash"], "idempotency_key": "k"}
+    resp = client.post(f"/api/cases/{CASE0_ID}/commit", json=body, headers={"X-Capability-Token": "cap_supervisor_local"})
+    assert resp.status_code == 409 and resp.json()["committed"] is False  # a blocked result, not a raised guard error
+    (row,) = _span_rows(tmp_path)
+    assert row[0] == "api.commit_exchange" and "987654" not in row[2] and "proposal_version" not in row[2]

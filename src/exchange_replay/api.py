@@ -247,10 +247,8 @@ def create_app(
                 span.set_attribute("guard.outcome", exc.code)
             else:
                 span.set_status(Status(StatusCode.ERROR))  # no description: exception text can echo request data
-            store.get_case_bundle(case_id)
-            span.set_attribute("case_id", case_id)
-        except DomainGuardError:
-            return
+            if store.case_exists(case_id):
+                span.set_attribute("case_id", case_id)
         except Exception as tracing_exc:  # noqa: BLE001 - see docstring
             span.set_attribute("trace.error", type(tracing_exc).__name__)
             _log.warning("failure tracing skipped: %s", type(tracing_exc).__name__)  # class only: text can echo request data
@@ -387,10 +385,11 @@ def create_app(
             # The store returned a result, so it found this proposal in this case.
             span.set_attribute("case_id", case_id)
             span.set_attribute("proposal_id", body.proposal_id)
-            span.set_attribute("proposal_version", body.proposal_version)
             span.set_attribute("commit.committed", res.committed)
             span.set_attribute("commit.idempotent_replay", res.idempotent_replay)
             if res.receipt:
+                # The version comes from the stored receipt: a blocked stale request's own version is unverified.
+                span.set_attribute("proposal_version", res.receipt.proposal_version)
                 span.set_attribute("receipt_id", res.receipt.receipt_id)
             if res.blocked_reason:
                 span.set_attribute("commit.blocked_reason", res.blocked_reason)

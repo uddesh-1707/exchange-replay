@@ -211,9 +211,9 @@ class TraceManager:
         self.provider.add_span_processor(SimpleSpanProcessor(self.exporter))
         endpoint = self.otlp_endpoint if self.otlp_endpoint is not None else os.environ.get(OTLP_ENDPOINT_ENV, "")
         # Read-only rollback must not write anywhere new, so it forwards nothing; existing traces stay readable.
-        headers = self.otlp_headers if self.otlp_headers is not None else _collector_headers(os.environ.get(OTLP_HEADERS_ENV, ""))
-        self.exports_otlp = bool(endpoint) and not getattr(self.store, "read_only", False)
-        if self.exports_otlp:
+        # Collector settings are not even parsed unless forwarding is on, so SQLite-only startup cannot fail on them.
+        if endpoint and not getattr(self.store, "read_only", False):
+            headers = self.otlp_headers if self.otlp_headers is not None else _collector_headers(os.environ.get(OTLP_HEADERS_ENV, ""))
             # Batched so a slow or stopped collector never delays a case.
             self.provider.add_span_processor(
                 BatchSpanProcessor(RedactingForwardExporter(otlp_exporter_for(endpoint, headers)), schedule_delay_millis=500))

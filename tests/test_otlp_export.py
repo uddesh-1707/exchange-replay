@@ -123,15 +123,18 @@ def test_environment_variable_turns_export_on_and_its_absence_keeps_spans_local(
     collector = _Collector()
     try:
         monkeypatch.delenv(OTLP_ENDPOINT_ENV, raising=False)
+        built: list[str] = []
+        real_factory = tracing.otlp_exporter_for
+        monkeypatch.setattr(tracing, "otlp_exporter_for", lambda endpoint, headers=None: built.append(endpoint) or real_factory(endpoint, headers))
         off = TraceManager(store=ExchangeStore(tmp_path / "off.db"))
-        assert off.exports_otlp is False
+        assert built == []  # no exporter is even built without an endpoint
         _emit(off)
         off.flush()
         off.close()
         assert collector.bodies == []
         monkeypatch.setenv(OTLP_ENDPOINT_ENV, collector.endpoint)
         on = TraceManager(store=ExchangeStore(tmp_path / "on.db"))
-        assert on.exports_otlp is True
+        assert built == [collector.endpoint]
         _emit(on)
         on.flush()
         on.close()
@@ -156,12 +159,14 @@ def test_export_request_carries_no_ambient_otlp_credentials(tmp_path: Path, monk
         collector.close()
 
 
-def test_read_only_rollback_forwards_nothing(tmp_path: Path) -> None:
+def test_read_only_rollback_forwards_nothing(tmp_path: Path, monkeypatch) -> None:
     ExchangeStore(tmp_path / "ex.db")
     collector = _Collector()
+    built: list[str] = []
+    monkeypatch.setattr(tracing, "otlp_exporter_for", lambda endpoint, headers=None: built.append(endpoint))
     try:
         manager = TraceManager(store=ExchangeStore(tmp_path / "ex.db", read_only=True), otlp_endpoint=collector.endpoint)
-        assert manager.exports_otlp is False
+        assert built == []
         _emit(manager)
         manager.flush()
         manager.close()
@@ -224,3 +229,17 @@ def test_endpoint_with_embedded_credentials_is_refused_without_echoing_them(tmp_
         assert "url-secret-9" not in str(exc) and tracing.OTLP_HEADERS_ENV in str(exc)
     else:
         raise AssertionError("an endpoint embedding credentials must be refused")
+
+
+def test_malformed_collector_headers_do_not_break_sqlite_only_or_read_only_startup(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv(tracing.OTLP_HEADERS_ENV, "not-a-header")
+    monkeypatch.delenv(OTLP_ENDPOINT_ENV, raising=False)
+    TraceManager(store=ExchangeStore(tmp_path / "a.db")).close()
+    ExchangeStore(tmp_path / "b.db")
+    TraceManager(store=ExchangeStore(tmp_path / "b.db", read_only=True), otlp_endpoint="http://127.0.0.1:9/v1/traces").close()
+    try:
+        TraceManager(store=ExchangeStore(tmp_path / "c.db"), otlp_endpoint="http://127.0.0.1:9/v1/traces")
+    except RuntimeError as exc:
+        assert tracing.OTLP_HEADERS_ENV in str(exc)
+    else:
+        raise AssertionError("malformed headers must be refused once forwarding is on")

@@ -1066,6 +1066,14 @@ class ExchangeStore:
                 (span_id, case_id, trace_id, parent_span_id, name, duration_ms, attributes_json, status, created_at),
             )
 
+    def case_exists(self, case_id: str) -> bool:
+        """Identifier-only lookup, so tracing a failed write never loads a case's history."""
+        conn = self._connect()
+        try:
+            return conn.execute("SELECT 1 FROM cases WHERE case_id = ?", (case_id,)).fetchone() is not None
+        finally:
+            conn.close()
+
     def get_trace_spans(self, case_id: str) -> list[dict[str, Any]]:
         conn = self._connect()
         try:
