@@ -245,3 +245,22 @@ def test_three_trials_need_only_the_spend_approval_and_four_need_the_extra_one(m
 
     # Past the consent checks, the run stops at the missing key, naming it.
     assert code == 2 and "GEMINI_API_KEY" in json.loads(out.read_text(encoding="utf-8"))["reason"]
+
+
+def test_a_conversation_tau2_ends_on_an_agent_error_is_not_a_finished_trial(live, monkeypatch):
+    import tau2.runner.simulation as simulation
+    from tau2.data_model.simulation import TerminationReason
+
+    real = simulation.run_simulation
+
+    def broken_ending(*args, **kwargs):
+        sim = real(*args, **kwargs)
+        sim.termination_reason = TerminationReason.AGENT_ERROR
+        return sim
+
+    monkeypatch.setattr(simulation, "run_simulation", broken_ending)
+
+    summary, _ = live.go("--trials", "1")
+
+    assert all(d["errors"] == d["trials"] > 0 for d in summary["agents"].values())
+    assert summary["run_kind"] == "incomplete"
