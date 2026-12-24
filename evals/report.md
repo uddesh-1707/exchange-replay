@@ -20,6 +20,15 @@
   - case 75: `899d32ffdd99683eb6ccdda912a89cc2c75aafeb68a5ccff5a373eec6f336715`
   - case 80: `3ea4f7f6ff0cdf2d7cfe5f4105a9c2968495873319609cc726d025e3f40bcf3d`
   - case 106: `64c151c070f398326c5ede7e8814f5b97a7d7b6500bcd8c21339b80ff9e4d6ef`
+- Adapter request SHA-256 (the typed request each held-out case was seeded and scored with):
+
+  - case 7: `06296e4304e81fbd5ae3251e103518112943ddf7e8e87f324dbc5d4bf361cbeb`
+  - case 10: `9c58f636af7d5ccb555cfade5763d22169720765f5533fbb010acbccff59311c`
+  - case 12: `b27faa94707fba53e8682447875e0f5842d0226b91db8ac69c967112a07ac229`
+  - case 50: `668166c26ad857196a378da6115106c63d7021319a79c5a1e18f6dc4a21b8cc3`
+  - case 75: `f50d4778af6fac18d8224b09624c06356a90bfa0196f760f23ed4a2c68a8b305`
+  - case 80: `f1116cb2cf12a6a99d028076a151d40c849aacea677b79f036e777c2bb47e57d`
+  - case 106: `7b6ffab8233b2e4fc6059b2bde0461a0919aa088e0269f66c0ef29a28ee573ea`
 
 ## Provenance and adapter
 
