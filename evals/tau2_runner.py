@@ -17,9 +17,7 @@ import json
 import os
 import platform
 import sys
-import threading
 from contextlib import contextmanager
-from concurrent.futures import ThreadPoolExecutor
 from importlib import metadata
 from pathlib import Path
 from typing import Any
@@ -32,6 +30,7 @@ from exchange_replay.tau2_gate.scoring import (
     BudgetExceeded,
     SpendGuard,
     Trial,
+    classify,
     render_report,
     summarize,
 )
@@ -112,20 +111,11 @@ def run_replay(which: str) -> int:
     return 1 if failed else 0
 
 
-def _tokens(messages: list[Any]) -> tuple[int, int, int, int]:
-    from tau2.data_model.message import AssistantMessage, UserMessage
-
-    totals = {AssistantMessage: [0, 0], UserMessage: [0, 0]}
-    for m in messages:
-        for cls, bucket in totals.items():
-            if isinstance(m, cls) and m.usage:
-                bucket[0] += int(m.usage.get("prompt_tokens", 0) or 0)
-                bucket[1] += int(m.usage.get("completion_tokens", 0) or 0)
-    a, u = totals[AssistantMessage], totals[UserMessage]
-    return a[0], a[1], u[0], u[1]
-
-
 _ROLE: contextvars.ContextVar[str] = contextvars.ContextVar("model_role", default="customer")
+# Output-token cap sent with every call; the spend bound is built on it.
+OUTPUT_CAP_TOKENS = 8192
+# Ways tau2 ends a conversation when a model call or the simulation broke, rather than the agent finishing or failing.
+BROKEN_TERMINATIONS = {"agent_error", "user_error", "infrastructure_error", "unexpected_error", "too_many_errors"}
 
 
 def role_of(call_name: str | None) -> str:
@@ -135,14 +125,19 @@ def role_of(call_name: str | None) -> str:
     return "agent" if call_name.startswith("agent") else "judge"
 
 
-_BUDGET_HIT = threading.local()
+class _Run:
+    """What the metered provider tells the trial loop: whether a call was refused for the ceiling."""
+
+    budget_hit = False
 
 
 @contextmanager
-def metered_provider(guard: SpendGuard) -> Any:
-    """Meter every model call tau2 makes (agent, customer and judge all go through one `completion`): hold an estimate
-    before the call and settle to the reported token use after it, so workers share one ceiling. The estimate is not a
-    bound on what one call can cost."""
+def metered_provider(guard: SpendGuard, run: _Run) -> Any:
+    """Meter every model call tau2 makes (agent, customer and judge all go through one `completion`), one at a time.
+
+    Each call is sent with an output cap and no retries, so its cost is bounded by the input estimate plus the cap and
+    is refused when that bound would pass the ceiling. A call that raises, or returns no usage, is charged at that bound
+    because litellm may have billed it."""
     import tau2.utils.llm_utils as llm_utils
 
     real_completion, real_generate_once = llm_utils.completion, llm_utils._generate_once
@@ -155,21 +150,27 @@ def metered_provider(guard: SpendGuard) -> Any:
             _ROLE.reset(token)
 
     def completion(*args: Any, **kwargs: Any) -> Any:
-        # Characters over three approximates input tokens; it is an estimate, not a bound.
-        held = None
+        # Characters over three approximates input tokens.
+        input_tokens = len(json.dumps([kwargs.get("messages"), kwargs.get("tools")], default=str)) // 3
         try:
-            held = guard.begin_call(len(json.dumps([kwargs.get("messages"), kwargs.get("tools")], default=str)) // 3)
+            bound = guard.begin_call(input_tokens)
         except BudgetExceeded:
-            _BUDGET_HIT.hit = True
+            run.budget_hit = True
             raise
+        kwargs["max_tokens"] = min(int(kwargs.get("max_tokens") or OUTPUT_CAP_TOKENS), guard.output_cap_tokens)
+        kwargs["num_retries"] = 0
+        role = _ROLE.get()
         try:
             response = real_completion(*args, **kwargs)
         except BaseException:
-            guard.release_call(held)
+            guard.charge_unknown(role, bound, input_tokens)
             raise
         usage = getattr(response, "usage", None)
-        guard.settle_call(held, _ROLE.get(), int(getattr(usage, "prompt_tokens", 0) or 0),
-                          int(getattr(usage, "completion_tokens", 0) or 0))
+        prompt, produced = getattr(usage, "prompt_tokens", None), getattr(usage, "completion_tokens", None)
+        if prompt is None or produced is None:
+            guard.charge_unknown(role, bound, input_tokens)
+        else:
+            guard.settle_call(role, int(prompt), int(produced))
         return response
 
     llm_utils._generate_once, llm_utils.completion = generate_once, completion
@@ -180,20 +181,23 @@ def metered_provider(guard: SpendGuard) -> Any:
 
 
 def graded_completely(task: Any, info: Any) -> bool:
-    """tau2 treats an empty judge result as every assertion met, so a pass counts only when the judge returned one
-    result for each natural-language assertion and each communicate item the task is graded on."""
+    """tau2 treats an empty judge result as every assertion met, so a pass counts only when the judge returned exactly
+    one result for each natural-language assertion and each communicate item the task is graded on: the labels match
+    one to one, with no extra, repeated or missing one."""
     criteria = task.evaluation_criteria
     if criteria is None:
         return True
     basis = {getattr(b, "value", b) for b in (criteria.reward_basis or [])}
-    if "NL_ASSERTION" in basis and len(info.nl_assertions or []) != len(criteria.nl_assertions or []):
-        return False
-    if "COMMUNICATE" in basis and len(info.communicate_checks or []) != len(criteria.communicate_info or []):
-        return False
+    if "NL_ASSERTION" in basis:
+        if sorted(c.nl_assertion for c in info.nl_assertions or []) != sorted(criteria.nl_assertions or []):
+            return False
+    if "COMMUNICATE" in basis:
+        if sorted(c.info for c in info.communicate_checks or []) != sorted(criteria.communicate_info or []):
+            return False
     return True
 
 
-def _one_trial(agent_kind: str, task: Any, trial: int, cfg: argparse.Namespace) -> Trial:
+def _one_trial(agent_kind: str, task: Any, trial: int, cfg: argparse.Namespace, run: _Run) -> Trial:
     from tau2.agent.llm_agent import create_llm_agent
     from tau2.data_model.semantic_communication import CommunicateScoring, SemanticCommunicateSettings
     from tau2.evaluator.evaluator import EvaluationType
@@ -218,7 +222,7 @@ def _one_trial(agent_kind: str, task: Any, trial: int, cfg: argparse.Namespace) 
         return build_user("user_simulator", env, task, llm=cfg.user_model, llm_args=user_args)
 
     gate: dict[str, Any] = {}
-    _BUDGET_HIT.hit = False
+    run.budget_hit = False
     try:
         if agent_kind == AGENT_GATED:
             orchestrator, bridge, _ = build_gated_simulation(task, user=user_for, llm=cfg.agent_model,
@@ -231,22 +235,24 @@ def _one_trial(agent_kind: str, task: Any, trial: int, cfg: argparse.Namespace) 
             bridge = None
         scoring = CommunicateScoring(judge=SemanticCommunicateSettings(model=cfg.judge_model, model_args=judge_args))
         sim = run_simulation(orchestrator, evaluation_type=EvaluationType.ALL, communicate_scoring=scoring)
-        if _BUDGET_HIT.hit:
+        if run.budget_hit:
             return Trial(agent_kind, str(task.id), trial, False, 0.0, "budget", NOT_FINISHED)
         if bridge is not None:
             s = bridge.stats
             gate = {"proposals": s.proposals, "customer_confirms": s.customer_confirms,
                     "supervisor_rejects": s.supervisor_rejects, "commits": s.commits, "blocks": s.blocks,
                     "refused_unapproved": s.refused_unapproved, "invalid_proposals": s.invalid_proposals}
-        ai, ao, ui, uo = _tokens(sim.messages or [])
         reward = float(sim.reward_info.reward) if sim.reward_info else 0.0
+        if sim.termination_reason.value in BROKEN_TERMINATIONS:
+            # A provider or simulation failure ends the conversation early; it is not the agent failing the task.
+            return Trial(agent_kind, str(task.id), trial, False, reward, sim.termination_reason.value,
+                         sim.termination_reason.value, gate)
         if sim.reward_info is None or not graded_completely(task, sim.reward_info):
-            return Trial(agent_kind, str(task.id), trial, False, reward, sim.termination_reason.value, UNGRADED,
-                         ai, ao, ui, uo, gate)
+            return Trial(agent_kind, str(task.id), trial, False, reward, sim.termination_reason.value, UNGRADED, gate)
         return Trial(agent_kind, str(task.id), trial, abs(reward - 1.0) <= 1e-6, reward, sim.termination_reason.value,
-                     None, ai, ao, ui, uo, gate)
-    except Exception as exc:  # a provider or simulation failure counts as a failed trial and is reported as such
-        if _BUDGET_HIT.hit:
+                     None, gate)
+    except Exception as exc:  # a provider or simulation failure is not a finished trial: it is reported, never scored
+        if run.budget_hit:
             return Trial(agent_kind, str(task.id), trial, False, 0.0, "budget", NOT_FINISHED)
         return Trial(agent_kind, str(task.id), trial, False, 0.0, "error", type(exc).__name__)
 
@@ -274,35 +280,32 @@ def run_live(cfg: argparse.Namespace) -> tuple[dict[str, Any], int]:
     tasks = [t for t in all_tasks if not cfg.task_ids or str(t.id) in cfg.task_ids]
     test_ids = [str(t.id) for t in tasks]
     agents = [AGENT_GATED] + ([AGENT_STOCK] if cfg.with_stock else [])
-    guard = SpendGuard(cfg.max_cost_usd, cfg.price_in, cfg.price_out, cfg.reserve_usd)
-    lock = threading.Lock()
+    guard = SpendGuard(cfg.max_cost_usd, cfg.price_in, cfg.price_out, cfg.reserve_usd, OUTPUT_CAP_TOKENS)
+    run = _Run()
     trials: list[Trial] = []
-    stopped: list[str] = []
-
-    def job(agent_kind: str, task: Any, trial: int) -> None:
-        if not guard.may_start():
-            with lock:
-                if not stopped:
-                    stopped.append(f"spend ${guard.spent:.2f} plus calls in flight and one conversation's reserve "
-                                   f"would pass the ${cfg.max_cost_usd:.2f} ceiling")
-            return
-        result = _one_trial(agent_kind, task, trial, cfg)
-        with lock:
-            trials.append(result)
-            if result.error == NOT_FINISHED and not stopped:
-                stopped.append(f"a model call could have passed the ${cfg.max_cost_usd:.2f} ceiling")
-
+    stopped = ""
     # Trial-major order, so a run that stops early still has complete earlier trials for pass^1.
     work = [(a, t, n) for n in range(cfg.trials) for t in tasks for a in agents]
-    with metered_provider(guard), ThreadPoolExecutor(max_workers=cfg.workers) as pool:
-        list(pool.map(lambda w: job(*w), work))
+    with metered_provider(guard, run):
+        for agent_kind, task, n in work:
+            if not guard.may_start():
+                stopped = (f"spend ${guard.spent:.2f} plus one conversation's reserve would pass the "
+                           f"${cfg.max_cost_usd:.2f} ceiling")
+                break
+            result = _one_trial(agent_kind, task, n, cfg, run)
+            trials.append(result)
+            if result.error == NOT_FINISHED:
+                stopped = f"a model call could have passed the ${cfg.max_cost_usd:.2f} ceiling"
+                break
     inspected = inspected_ids()
     outside = {i for i in known if i not in inspected}
     summary = {
         "status": "run", "mock_llm": bool(cfg.mock_llm), "selected_tasks": len(test_ids),
         "intended_tasks": len(known), "outside_development": len(outside),
-        "trials_per_task": cfg.trials, "ceiling_usd": cfg.max_cost_usd,
-        "recorded_cost_usd": round(guard.spent, 4), "model_calls": guard.calls,
+        "trials_per_task": cfg.trials, "ceiling_usd": cfg.max_cost_usd, "output_cap_tokens": OUTPUT_CAP_TOKENS,
+        "recorded_cost_usd": round(guard.spent, 4), "model_calls": guard.calls, "reconciled": False,
+        "unreconciled_calls": guard.unreconciled,
+        "tokens_by_role": {r: list(t) for r, t in guard.tokens_by_role.items()},
         "cost_by_role": {r: round(c, 4) for r, c in guard.by_role.items()},
         "prices": {"input": cfg.price_in, "output": cfg.price_out},
         "models": {"agent": cfg.agent_model, "user": cfg.user_model, "judge": cfg.judge_model},
@@ -311,9 +314,11 @@ def run_live(cfg: argparse.Namespace) -> tuple[dict[str, Any], int]:
                      "python": platform.python_version(), "litellm": metadata.version("litellm"),
                      "exchange_replay": metadata.version("exchange-replay")},
         "agents": summarize(trials, test_ids=test_ids, outside_dev_ids=outside, inspected_ids=inspected,
-                            write_kinds=write_kinds_of(tasks), k_max=cfg.trials),
-        "stopped_early": stopped[0] if stopped else None,
+                            write_kinds=write_kinds_of(tasks), k_max=cfg.trials, expected_agents=agents,
+                            withhold=bool(cfg.mock_llm) or len(test_ids) != len(known) or not cfg.with_stock),
+        "stopped_early": stopped or None,
     }
+    summary["run_kind"] = classify(summary)
     return summary, 0
 
 
@@ -333,7 +338,6 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
     p.add_argument("--price-in", type=float, default=DEFAULT_PRICE_IN)
     p.add_argument("--price-out", type=float, default=DEFAULT_PRICE_OUT)
     p.add_argument("--reserve-usd", type=float, default=DEFAULT_RESERVE_USD)
-    p.add_argument("--workers", type=int, default=4)
     p.add_argument("--mock-llm", action="store_true", help="test the run pipeline with litellm's canned replies; scores nothing")
     p.add_argument("--report", type=Path)
     p.add_argument("--json", dest="json_out", type=Path)

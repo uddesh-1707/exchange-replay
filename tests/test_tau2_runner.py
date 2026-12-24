@@ -1,12 +1,16 @@
-"""The tau2 runner's provider boundary, pinned-data check and no-key pipeline.
+"""The tau2 runner's provider boundary, pinned-data check, judge matching and its runs against provider stand-ins.
 
 Intent source: the ask for a spend-guarded runner whose report scores the pinned retail test split, and the review's
-rulings that every billable role is metered at the call, a pass needs a complete judge result, and the split, policy
-and task ids are checked against the pinned revision.
+rulings that calls run one at a time with bounded tokens and no retries, an unknown charge stays reserved, a pass needs
+one judge result per required check, and a score exists only for a valid run of both agents.
+
+The stand-ins replace litellm's network call only: tau2's simulator, evaluator, both agents and the runner run for real,
+and a stand-in provider answers with canned text by role, so a run costs nothing and needs no key.
 """
 
 from __future__ import annotations
 
+import json
 from types import SimpleNamespace
 
 import pytest
@@ -22,34 +26,81 @@ from evals import tau2_runner  # noqa: E402
 from exchange_replay.tau2_gate.scoring import BudgetExceeded, SpendGuard, classify  # noqa: E402
 from tests import tau2_helpers  # noqa: E402,F401  (silences tau2's debug log)
 
+CANNED = {"customer": "###STOP###", "agent": "Hello, how can I help?", "judge": '{"results": []}'}
+
 
 def _say(call_name, **kwargs):
     return llm_utils.generate(model="gemini/stand-in", messages=[UserMessage(role="user", content="hello")],
                               call_name=call_name, mock_response="Hi there.", **kwargs)
 
 
+def _metered(guard):
+    return tau2_runner.metered_provider(guard, tau2_runner._Run())
+
+
 def test_every_billable_role_is_metered_at_the_provider_call_by_role():
     guard = SpendGuard(ceiling_usd=10.0, price_in=1.5, price_out=7.5, reserve_usd=0.3)
-    with tau2_runner.metered_provider(guard):
+    with _metered(guard):
         _say("agent_response")
         _say(None)  # tau2's customer simulator names no call
         _say("nl_assertions_eval")
         _say("communicate_info_eval")
 
-    assert guard.calls == 4 and guard.held == pytest.approx(0.0)
+    assert guard.calls == 4
     assert set(guard.by_role) == {"agent", "customer", "judge"}
     assert guard.spent > 0
 
 
-def test_a_call_that_could_pass_the_ceiling_is_stopped_before_the_provider_and_flags_the_trial():
-    guard = SpendGuard(ceiling_usd=0.01, price_in=1.5, price_out=7.5, reserve_usd=0.0)  # one call's estimate is $0.06
-    with tau2_runner.metered_provider(guard):
-        tau2_runner._BUDGET_HIT.hit = False
+def test_every_call_carries_an_output_cap_and_no_retries(monkeypatch):
+    seen = []
+    real = llm_utils.completion
+
+    def spy(*args, **kwargs):
+        seen.append((kwargs.get("max_tokens"), kwargs.get("num_retries")))
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(llm_utils, "completion", spy)
+    guard = SpendGuard(ceiling_usd=10.0, price_in=1.5, price_out=7.5, reserve_usd=0.3)
+    with _metered(guard):
+        _say("agent_response")
+        _say("agent_response", max_tokens=100_000)  # a caller's larger cap is lowered to the guard's
+
+    assert seen == [(guard.output_cap_tokens, 0), (guard.output_cap_tokens, 0)]
+
+
+def test_a_call_that_could_pass_the_ceiling_is_stopped_before_the_provider_and_flags_the_run(monkeypatch):
+    reached = []
+    monkeypatch.setattr(llm_utils, "completion", lambda *a, **k: reached.append(1))
+    guard = SpendGuard(ceiling_usd=0.01, price_in=1.5, price_out=7.5, reserve_usd=0.0)  # one call's bound is $0.06
+    run = tau2_runner._Run()
+    with tau2_runner.metered_provider(guard, run):
         with pytest.raises(BudgetExceeded):
             _say("agent_response")
-        assert tau2_runner._BUDGET_HIT.hit
 
-    assert guard.calls == 0 and guard.spent == 0.0 and guard.held == 0.0
+    assert run.budget_hit and reached == [] and guard.calls == 0 and guard.spent == 0.0
+
+
+def test_a_call_that_raises_is_charged_at_its_bound_and_counted_unreconciled(monkeypatch):
+    def broken(*args, **kwargs):
+        raise ConnectionError("provider down")
+
+    monkeypatch.setattr(llm_utils, "completion", broken)
+    guard = SpendGuard(ceiling_usd=10.0, price_in=1.5, price_out=7.5, reserve_usd=0.3)
+    with _metered(guard):
+        with pytest.raises(Exception):
+            _say("agent_response")
+
+    assert guard.calls == 1 and guard.unreconciled == 1
+    assert guard.spent == pytest.approx(guard.by_role["agent"]) and guard.spent >= guard.cost(0, guard.output_cap_tokens)
+
+
+def test_a_response_without_usage_is_charged_at_its_bound(monkeypatch):
+    monkeypatch.setattr(llm_utils, "completion", lambda *a, **k: SimpleNamespace(usage=None))
+    guard = SpendGuard(ceiling_usd=10.0, price_in=1.5, price_out=7.5, reserve_usd=0.3)
+    with _metered(guard):
+        llm_utils.completion(model="m", messages=[{"role": "user", "content": "x"}])
+
+    assert guard.unreconciled == 1 and guard.spent >= guard.cost(0, guard.output_cap_tokens)
 
 
 def test_the_pinned_data_check_covers_tasks_database_split_and_policy(monkeypatch):
@@ -61,49 +112,136 @@ def test_the_pinned_data_check_covers_tasks_database_split_and_policy(monkeypatc
         tau2_runner.verify_pinned_data()
 
 
-def test_a_pass_needs_a_judge_result_for_each_natural_language_assertion():
-    task = next(t for t in get_tasks("test") if t.evaluation_criteria.nl_assertions)
-    wanted = len(task.evaluation_criteria.nl_assertions)
-    graded = SimpleNamespace(nl_assertions=[object()] * wanted, communicate_checks=None)
-    empty = SimpleNamespace(nl_assertions=[], communicate_checks=None)
+def _graded(task, labels):
+    return SimpleNamespace(nl_assertions=[SimpleNamespace(nl_assertion=x) for x in labels], communicate_checks=None)
+
+
+def test_a_pass_needs_one_judge_result_for_each_required_assertion_label():
+    task = next(t for t in get_tasks("test") if len(t.evaluation_criteria.nl_assertions or []) >= 2)
+    wanted = list(task.evaluation_criteria.nl_assertions)
     assert "NL_ASSERTION" in {getattr(b, "value", b) for b in task.evaluation_criteria.reward_basis}
-    assert tau2_runner.graded_completely(task, graded)
-    assert not tau2_runner.graded_completely(task, empty)
+    assert tau2_runner.graded_completely(task, _graded(task, reversed(wanted)))
+    assert not tau2_runner.graded_completely(task, _graded(task, []))
+    assert not tau2_runner.graded_completely(task, _graded(task, wanted[:-1]))
+    assert not tau2_runner.graded_completely(task, _graded(task, wanted + ["an extra check"]))
+    # Right count, wrong labels: one required check answered twice and another never.
+    assert not tau2_runner.graded_completely(task, _graded(task, [wanted[0]] * len(wanted)))
 
 
-def _run(monkeypatch, *flags):
+@pytest.fixture
+def live(monkeypatch):
+    """A provider stand-in under the real runner: canned text by role, every call recorded."""
+    monkeypatch.setenv("GEMINI_API_KEY", "stand-in")
     monkeypatch.setattr(nl, "DEFAULT_LLM_NL_ASSERTIONS", nl.DEFAULT_LLM_NL_ASSERTIONS)
     monkeypatch.setattr(nl, "DEFAULT_LLM_NL_ASSERTIONS_ARGS", getattr(nl, "DEFAULT_LLM_NL_ASSERTIONS_ARGS", {}),
                         raising=False)
-    cfg = tau2_runner.parse_args(["--live", "--mock-llm", "--spend-approval", "ref", "--extra-trials-approval", "ref",
-                                  "--no-stock", *flags])
-    return tau2_runner.run_live(cfg)
+    # Tasks with no natural-language assertions, so the canned empty judge answer matches their required checks.
+    plain = [t for t in get_tasks("test") if not t.evaluation_criteria.nl_assertions][:2]
+    monkeypatch.setattr(tau2_runner, "load_tasks", lambda which: plain)
+    real = llm_utils.completion
+    state = SimpleNamespace(calls=[], fail_role=None, in_flight=0, max_in_flight=0)
+
+    def provider(*args, **kwargs):
+        role = tau2_runner._ROLE.get()
+        state.calls.append({"role": role, "max_tokens": kwargs.get("max_tokens"), "num_retries": kwargs.get("num_retries")})
+        state.in_flight += 1
+        state.max_in_flight = max(state.max_in_flight, state.in_flight)
+        try:
+            if role == state.fail_role:
+                raise ConnectionError("provider down")
+            if role == "customer":
+                # The customer states a need, then hangs up once the agent has answered.
+                answered = CANNED["agent"] in json.dumps(kwargs.get("messages"), default=str)
+                kwargs["mock_response"] = CANNED["customer"] if answered else "I need some help."
+            else:
+                kwargs["mock_response"] = CANNED[role]
+            return real(*args, **kwargs)
+        finally:
+            state.in_flight -= 1
+
+    monkeypatch.setattr(llm_utils, "completion", provider)
+    state.ids = [str(t.id) for t in plain]
+
+    def go(*flags):
+        cfg = tau2_runner.parse_args(["--live", "--spend-approval", "ref", "--extra-trials-approval", "ref", *flags])
+        return tau2_runner.run_live(cfg)
+
+    state.go = go
+    return state
 
 
-def test_a_canned_run_of_two_tasks_runs_the_gated_agent_end_to_end_and_reports_a_pipeline_check(monkeypatch):
-    ids = [str(t.id) for t in get_tasks("test")][:2]
+def test_both_agents_run_through_the_stand_in_provider_one_call_at_a_time_with_bounds(live):
+    summary, code = live.go("--trials", "2")
 
-    summary, code = _run(monkeypatch, "--trials", "2", "--task-ids", *ids, "--workers", "2")
-
-    assert code == 0 and summary["status"] == "run" and summary["mock_llm"] is True
-    assert summary["selected_tasks"] == 2 and summary["intended_tasks"] == 40
-    assert summary["model_calls"] > 0 and set(summary["cost_by_role"]) <= {"agent", "customer", "judge"}
-    assert summary["agents"]["gated"]["trials"] == 4 and classify(summary) == "smoke"
-
-
-def test_a_ceiling_below_one_call_leaves_every_trial_unfinished_and_no_cell_scored(monkeypatch):
-    ids = [str(t.id) for t in get_tasks("test")][:2]
-
-    summary, _ = _run(monkeypatch, "--trials", "1", "--task-ids", *ids, "--max-cost-usd", "0.01", "--reserve-usd", "0")
-
-    gated = summary["agents"]["gated"]
-    assert gated["unfinished"] == 2 and summary["recorded_cost_usd"] == 0.0
-    assert gated["pass_hat_k_all"][1]["rate"] is None and summary["stopped_early"]
+    assert code == 0 and summary["status"] == "run"
+    assert {a: d["trials"] for a, d in summary["agents"].items()} == {"gated": 4, "stock": 4}
+    assert {c["role"] for c in live.calls} == {"agent", "customer"}  # judge is called only when a task has assertions
+    assert all(c["max_tokens"] == summary["output_cap_tokens"] and c["num_retries"] == 0 for c in live.calls)
+    assert live.max_in_flight == 1
+    assert summary["model_calls"] == len(live.calls) and summary["reconciled"] is False
 
 
-def test_an_id_outside_the_test_split_is_refused(monkeypatch):
+def test_a_full_valid_run_of_both_agents_scores_in_the_json_and_the_report(live):
+    summary, _ = live.go("--trials", "2")
+
+    assert summary["run_kind"] == classify(summary) == "benchmark"
+    rates = [c["rate"] for a in summary["agents"].values() for c in a["pass_hat_k_all"].values()]
+    assert None not in rates and len(rates) == 4
+    assert "| All test tasks |" in tau2_runner.render_report(summary)
+
+
+def test_a_failing_provider_leaves_no_rate_and_charges_every_failed_call_at_its_bound(live):
+    live.fail_role = "agent"
+
+    summary, _ = live.go("--trials", "2")
+
+    assert summary["run_kind"] == "incomplete"
+    for data in summary["agents"].values():
+        assert data["errors"] == data["trials"] > 0
+        assert all(c["rate"] is None for c in data["pass_hat_k_all"].values())
+    assert summary["unreconciled_calls"] == len([c for c in live.calls if c["role"] == "agent"]) > 0
+    assert summary["reconciled"] is False and summary["recorded_cost_usd"] > 0
+
+
+def test_a_hand_picked_task_or_a_missing_comparison_agent_is_not_a_valid_run(live):
+    only_one, _ = live.go("--trials", "1", "--task-ids", live.ids[0])
+    no_stock, _ = live.go("--trials", "1", "--no-stock")
+
+    for summary in (only_one, no_stock):
+        assert summary["run_kind"] != "benchmark"
+        assert all(c["rate"] is None for a in summary["agents"].values() for c in a["pass_hat_k_all"].values())
+
+
+def test_a_ceiling_below_one_call_stops_the_run_before_any_provider_call(live):
+    summary, _ = live.go("--trials", "1", "--max-cost-usd", "0.01", "--reserve-usd", "0")
+
+    assert live.calls == [] and summary["recorded_cost_usd"] == 0.0 and summary["stopped_early"]
+    assert summary["run_kind"] == "incomplete"
+
+
+def test_a_ceiling_that_fits_some_calls_stops_at_the_first_call_that_could_pass_it(live):
+    summary, _ = live.go("--trials", "1", "--max-cost-usd", "0.07", "--reserve-usd", "0")
+
+    assert summary["stopped_early"] and summary["recorded_cost_usd"] <= 0.07
+    assert sum(a["unfinished"] for a in summary["agents"].values()) == 1
+
+
+def test_an_id_outside_the_test_split_is_refused(live, monkeypatch):
+    monkeypatch.undo()  # the real split, not the two-task stand-in
     train_only = next(str(t.id) for t in get_tasks(None) if str(t.id) not in {str(x.id) for x in get_tasks("test")})
+    cfg = tau2_runner.parse_args(["--live", "--mock-llm", "--spend-approval", "ref", "--task-ids", train_only])
 
-    summary, code = _run(monkeypatch, "--task-ids", train_only)
+    summary, code = tau2_runner.run_live(cfg)
 
     assert code == 2 and summary["status"] == "not_run" and train_only in summary["reason"]
+
+
+def test_three_trials_need_only_the_spend_approval_and_four_need_the_extra_one(monkeypatch, tmp_path):
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.delenv("GOOGLE_API_KEY", raising=False)
+    out = tmp_path / "s.json"
+
+    code = tau2_runner.main(["--live", "--spend-approval", "ref", "--trials", "3", "--json", str(out)])
+
+    # Past the consent checks, the run stops at the missing key, naming it.
+    assert code == 2 and "GEMINI_API_KEY" in json.loads(out.read_text(encoding="utf-8"))["reason"]
