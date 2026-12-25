@@ -25,6 +25,44 @@ def mount_static(app: FastAPI) -> None:
     app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 
 
+# connect-src 'self' keeps the page's script from sending anything, the live stream included, to another origin.
+# The page's few width styles are inline attributes, so only style attributes are allowed inline.
+CONTENT_SECURITY_POLICY = (
+    "default-src 'self'; connect-src 'self'; script-src 'self'; style-src 'self'; style-src-attr 'unsafe-inline'; "
+    "img-src 'self' data:; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
+)
+SECURITY_HEADERS = (
+    (b"content-security-policy", CONTENT_SECURITY_POLICY.encode()),
+    (b"x-content-type-options", b"nosniff"),
+    (b"referrer-policy", b"same-origin"),
+)
+
+
+class SecurityHeaders:
+    """Pure ASGI so a server-sent stream is never buffered by a wrapping response class."""
+
+    def __init__(self, app: Any) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        async def send_with_headers(message: dict[str, Any]) -> None:
+            if message["type"] == "http.response.start":
+                present = {name for name, _ in message.get("headers", [])}
+                extra = [(n, v) for n, v in SECURITY_HEADERS if n not in present]
+                message = {**message, "headers": [*message.get("headers", []), *extra]}
+            await send(message)
+
+        await self.app(scope, receive, send_with_headers)
+
+
+def install_security_headers(app: FastAPI) -> None:
+    app.add_middleware(SecurityHeaders)
+
+
 def _fmt_dollars(cents: int) -> str:
     return f"${cents / 100:.2f}"
 
@@ -421,6 +459,7 @@ def _top_bar(
     session_role: str | None,
     public_demo: bool,
     case_q: str,
+    live: dict[str, Any] | None = None,
 ) -> str:
     switcher = ""
     if len(cases) > 1:
@@ -432,7 +471,7 @@ def _top_bar(
         )
         switcher = f'<nav class="cases" aria-label="Cases">{links}</nav>'
     if public_demo:
-        pill = "Scripted no-key replay · no model"
+        pill = "Replay of the latest live run" if live and live.get("latest_saved_at") else "Scripted no-key replay · no model"
         role = f'<span class="pill">Role: <strong>{_esc(_plain(ROLE_NAMES, session_role or "") ) if session_role else "none yet"}</strong></span>'
         session = (
             '<noscript><div class="roles">'
@@ -455,11 +494,16 @@ def _top_bar(
             '<button type="submit" class="ghost">Set role</button></form></details>'
         )
         reset = ""
+    live_button = (
+        '<button type="button" aria-pressed="false" aria-controls="live" data-live-toggle disabled>Live</button>'
+        if live
+        else '<button type="button" aria-pressed="false" disabled title="This server has no live model set up">Live</button>'
+    )
     return f"""<header class="top">
     <div class="logo"><span class="mark" aria-hidden="true">X</span>Exchange Replay</div>
     <div class="seg" role="group" aria-label="Run mode">
       <button type="button" aria-pressed="true">Replay</button>
-      <button type="button" aria-pressed="false" disabled title="Live runs are not available yet">Live</button>
+      {live_button}
     </div>
     {switcher}
     <span class="sp"></span>
@@ -467,6 +511,36 @@ def _top_bar(
     {role}{session}{reset}
     <button type="button" class="ghost" data-theme-toggle aria-label="Switch between dark and light theme">Theme</button>
   </header>"""
+
+
+def _live_panel(live: dict[str, Any]) -> str:
+    """The live-run panel: the Live button shows it and the page script streams steps into its list."""
+    if live["paused"]:
+        gate = ('<p class="note warn">NVIDIA\'s free daily limit is reached, so live runs are paused until tomorrow. '
+                'Replay still works.</p>')
+    elif live["can_start"]:
+        left = live["runs_left_today"]
+        gate = (
+            '<div class="act"><button type="button" class="primary" data-live-start>Run case 0 live</button>'
+            f'<small class="hint">{left} live run{"" if left == 1 else "s"} left today. One at a time, about a minute.</small></div>'
+        )
+    elif live["access"] == "presenter":
+        gate = (
+            '<p class="lede">Live runs are for the presenter. Replay plays the latest saved live run for everyone.</p>'
+            '<form class="signin" data-live-login><label>Presenter passcode '
+            '<input type="password" name="passcode" autocomplete="off" required></label>'
+            '<button type="submit" class="ghost">Sign in</button></form>'
+        )
+    else:
+        gate = '<p class="lede">Live runs are not open on this server.</p>'
+    return f"""<section class="card live" id="live" aria-labelledby="live-h" hidden data-live>
+      <h3 id="live-h">Live run · case 0</h3>
+      <p class="muted">A real model, <code>{_esc(live['model'])}</code> on NVIDIA's free API, reads the shop and proposes the exchange.
+      It has the same five read-only tools and 12-read budget as the replay, and it cannot approve or commit anything.
+      Each finished run is saved, and Replay plays the latest one.</p>
+      {gate}
+      <ol class="live-steps" aria-live="polite" aria-label="Live steps"></ol>
+      <p class="error" role="alert" data-live-error hidden></p></section>"""
 
 
 def render_queue_page(
@@ -478,11 +552,12 @@ def render_queue_page(
     read_only: bool = False,
     public_demo: bool = False,
     spans: list[dict[str, Any]] | None = None,
+    live: dict[str, Any] | None = None,
 ) -> str:
     """Render the guided page without embedding any capability tokens in HTML."""
     spans = spans or []
     case_q = _esc(selected["case"]["case_id"]) if selected else "case_0"
-    top = _top_bar(cases, selected, session_role, public_demo, case_q)
+    top = _top_bar(cases, selected, session_role, public_demo, case_q, live)
     ro = (
         '<div class="banner" role="note">READ-ONLY ROLLBACK ACTIVE: writes and approvals are disabled; read tools remain available.</div>'
         if read_only
@@ -504,6 +579,7 @@ def render_queue_page(
       <p class="muted">Retail {_esc(case['case_id'].replace('_', ' '))} · order {_esc(order['order_id'])} · {_esc(customer['name'])} exchanges a keyboard and a thermostat.
       Case status: {_esc(_plain(CASE_STATUS, case['status']))}.</p>
     </section>
+    {_live_panel(live) if live else ""}
     {_tiles(selected, spans)}
     <div class="grid">
       {_rail(step, selected)}

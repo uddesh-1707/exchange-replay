@@ -289,6 +289,28 @@ class RecordedReplayDriver:
         return raw
 
 
+class LatestLiveReplayDriver:
+    """Plays a saved live run for a case's first read pass, then answers like the scripted driver.
+
+    The story's later passes read a changed shop (the stock fault), which a recording made before it cannot
+    answer; the scripted driver re-reads it, so the nine steps still finish.
+    """
+
+    def __init__(self, directory: str | Path) -> None:
+        self.name = "recorded-live-replay"
+        self._recorded = RecordedReplayDriver(directory)
+        self._scripted = ScriptedNoKeyDriver()
+        self._passes: dict[str, int] = {}
+
+    def next_action(self, context: dict[str, Any], observations: list[dict[str, Any]]) -> dict[str, Any]:
+        case_id = context["case_id"]
+        if not observations:
+            self._passes[case_id] = self._passes.get(case_id, 0) + 1
+        if self._passes.get(case_id, 1) == 1:
+            return self._recorded.next_action(context, observations)
+        return self._scripted.next_action(context, observations)
+
+
 class LiveConfigurationError(RuntimeError):
     """A missing key, provider or extra: its message is written here and safe to print, unlike an SDK failure's."""
 

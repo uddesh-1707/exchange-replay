@@ -1,7 +1,8 @@
 """Public demo host: one disposable scripted-replay sandbox per visitor, with reset and rate limits.
 
-Run it with ``uvicorn exchange_replay.public_demo:create_public_app --factory``. Every sandbox uses the
-scripted no-key driver whatever the environment says, so a public link never reaches a model.
+Run it with ``uvicorn exchange_replay.public_demo:create_public_app --factory``. A sandbox plays the scripted no-key
+driver, or the latest saved live run when there is one, so a visitor's clicks never reach a model; only the
+presenter's live run does.
 """
 
 from __future__ import annotations
@@ -22,10 +23,12 @@ from fastapi import FastAPI, Form, Request
 from fastapi.responses import JSONResponse, PlainTextResponse, RedirectResponse
 
 from exchange_replay.agent.graph import ScriptedNoKeyDriver
+from exchange_replay.agent.live import LatestLiveReplayDriver
 from exchange_replay.api import create_app
 from exchange_replay.domain.models import Role
 from exchange_replay.fixtures.case0 import CASE0_ID
-from exchange_replay.ui import mount_static
+from exchange_replay.live_runs import LiveRuns, client_ip, live_router, live_runs_from_env
+from exchange_replay.ui import SECURITY_HEADERS, install_security_headers, mount_static
 
 SANDBOX_COOKIE = "exr_demo_sandbox"
 ROLE_COOKIE = "exr_cap_token"
@@ -79,8 +82,12 @@ class Sandbox:
 class SandboxPool:
     """Visitor sandboxes, each a full Exchange Replay app over its own SQLite files."""
 
-    def __init__(self, root: Path, tokens: dict[Role, str], limits: DemoLimits, clock: Clock = time.monotonic) -> None:
+    def __init__(
+        self, root: Path, tokens: dict[Role, str], limits: DemoLimits, clock: Clock = time.monotonic,
+        live: LiveRuns | None = None,
+    ) -> None:
         self.root = root
+        self.live = live
         self.tokens = tokens
         self.limits = limits
         self.clock = clock
@@ -109,13 +116,20 @@ class SandboxPool:
         app = create_app(
             db_path=path / "exchange.db",
             checkpoint_db_path=path / "checkpoints.db",
-            driver=ScriptedNoKeyDriver(),
+            driver=self._driver(),
             principal_tokens=self.tokens,
             public_demo=True,
+            live=self.live,
+            mount_live_routes=False,
         )
         sandbox = Sandbox(app=app, path=path, last_used=self.clock())
         self._sandboxes[sandbox_id] = sandbox
         return sandbox_id, sandbox
+
+    def _driver(self) -> Any:
+        if self.live is not None and self.live.latest_saved_at() is not None:
+            return LatestLiveReplayDriver(self.live.latest_dir)
+        return ScriptedNoKeyDriver()
 
     def discard(self, sandbox_id: str) -> None:
         sandbox = self._sandboxes.pop(sandbox_id, None)
@@ -135,15 +149,7 @@ class SandboxPool:
                 self.discard(sandbox_id)
 
 
-def _client_ip(scope: dict[str, Any]) -> str:
-    # Hosts such as Render terminate TLS and pass the visitor's address as the first X-Forwarded-For entry.
-    for name, value in scope.get("headers", []):
-        if name == b"x-forwarded-for":
-            first = value.decode("latin-1").split(",")[0].strip()
-            if first:
-                return first
-    client = scope.get("client")
-    return client[0] if client else "unknown"
+_client_ip = client_ip
 
 
 def _cookies(scope: dict[str, Any]) -> dict[str, str]:
@@ -167,7 +173,7 @@ def _same_origin(request: Request) -> bool:
 
 async def _send_text(send: Callable[..., Any], status: int, text: str, extra: list[tuple[bytes, bytes]] | None = None) -> None:
     body = text.encode("utf-8")
-    headers = [(b"content-type", b"text/plain; charset=utf-8"), (b"content-length", str(len(body)).encode())]
+    headers = [(b"content-type", b"text/plain; charset=utf-8"), (b"content-length", str(len(body)).encode()), *SECURITY_HEADERS]
     await send({"type": "http.response.start", "status": status, "headers": headers + (extra or [])})
     await send({"type": "http.response.body", "body": body})
 
@@ -175,14 +181,17 @@ async def _send_text(send: Callable[..., Any], status: int, text: str, extra: li
 class PublicDemoApp:
     """ASGI app that routes each visitor to their own sandbox and serves the demo's controls."""
 
-    def __init__(self, root: Path, limits: DemoLimits | None = None, clock: Clock = time.monotonic) -> None:
+    def __init__(
+        self, root: Path, limits: DemoLimits | None = None, clock: Clock = time.monotonic, live: LiveRuns | None = None,
+    ) -> None:
+        self.live = live
         self.limits = limits or DemoLimits()
         # Fresh unguessable tokens each start: visitors pick a role with the buttons, never by token.
         self.tokens = {
             role: f"cap_{role}_demo_{secrets.token_urlsafe(18)}"
             for role in (Role.CUSTOMER, Role.SUPERVISOR, Role.DEMO_FAULT, Role.AGENT)
         }
-        self.pool = SandboxPool(root, self.tokens, self.limits, clock)
+        self.pool = SandboxPool(root, self.tokens, self.limits, clock, live)
         self.requests = SlidingWindowLimiter(self.limits.requests_per_minute, clock=clock)
         self.writes = SlidingWindowLimiter(self.limits.writes_per_minute, clock=clock)
         self.new_per_ip = SlidingWindowLimiter(self.limits.new_sandboxes_per_ip_per_minute, clock=clock)
@@ -197,6 +206,9 @@ class PublicDemoApp:
             return {"status": "ok", "mode": "public_demo", "driver": "scripted", "sandboxes": len(self.pool)}
 
         mount_static(control)
+        install_security_headers(control)
+        if self.live is not None:
+            control.include_router(live_router(self.live))
 
         @control.get("/robots.txt", response_class=PlainTextResponse)
         def robots() -> str:
@@ -240,7 +252,7 @@ class PublicDemoApp:
             await _send_text(send, 429, too_many, retry)
             return
         path = scope["path"]
-        if path in ("/health", "/robots.txt") or path.startswith(("/demo/", "/static/")):
+        if path in ("/health", "/robots.txt") or path.startswith(("/demo/", "/static/", "/live/")):
             await self.control(scope, receive, send)
             return
 
@@ -274,7 +286,14 @@ class PublicDemoApp:
                 return
 
 
-def create_public_app(root: str | Path | None = None, limits: DemoLimits | None = None) -> PublicDemoApp:
-    """Build the public demo host; sandboxes live under ``root`` or the data directory."""
+def create_public_app(
+    root: str | Path | None = None, limits: DemoLimits | None = None, live: LiveRuns | None = None,
+) -> PublicDemoApp:
+    """Build the public demo host; sandboxes live under ``root`` or the data directory.
+
+    Live runs come from the environment (a key, plus a presenter passcode or public access) unless ``live`` is given.
+    """
     base = Path(root) if root else Path(os.environ.get("EXCHANGE_REPLAY_DATA_DIR") or tempfile.mkdtemp(prefix="exr-demo-"))
-    return PublicDemoApp(base / "sandboxes", limits=limits)
+    return PublicDemoApp(
+        base / "sandboxes", limits=limits, live=live or live_runs_from_env(base / "live", public_host=True),
+    )

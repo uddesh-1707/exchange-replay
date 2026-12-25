@@ -55,13 +55,14 @@ The same gate was then put in front of all seven write tools of τ²-bench retai
 
 ## Live demo
 
-**[exchange-replay.onrender.com](https://exchange-replay.onrender.com/)** runs the scripted replay of case `0` in your browser. No model runs and no model key is online.
+**[exchange-replay.onrender.com](https://exchange-replay.onrender.com/)** replays case `0` in your browser. Visitors never reach a model. When the presenter has run case `0` live, Replay plays that latest live run.
 
 1. Press the one primary button on each of the nine steps. It picks the acting role (customer, supervisor or demo fault) for you and runs the step.
 2. Start the agent, then confirm V1 as the customer and approve it as the supervisor.
 3. Sell out the keyboard, then run the server commit and watch V1 get blocked.
 4. Confirm and approve V2, then run the commit again to see it commit once.
 5. Press **Reset demo** to return your own sandbox to the start.
+6. Presenter only: press **Live**, sign in with the passcode and run case `0` with NVIDIA's free `nvidia/nemotron-3.5-lightning-30b-a3b`. Each redacted step streams to the page.
 
 Each visitor gets a private sandbox. The demo runs on a free plan that sleeps when idle, so the first visit can take about a minute. See [Public demo hosting](docs/runbook.md#public-demo-hosting) for how it is deployed and rate-limited.
 
@@ -188,9 +189,14 @@ Press **Start the agent**, then follow the steps in [the reviewer walkthrough](d
 | `EXCHANGE_REPLAY_MODEL_PROVIDER` / `EXCHANGE_REPLAY_MODEL_NAME` | Live driver model (`anthropic`, `openai`, `google_genai`) | unset |
 | `EXCHANGE_REPLAY_REPLAY_DIR` | Where live runs write redacted replays | `<data dir>/replays` |
 | `EXCHANGE_REPLAY_READ_ONLY` | `1` rejects every write, approval and fault endpoint | unset |
+| `NVIDIA_NIM_API_KEY` | Key for the page's live run on NVIDIA's free API; server environment only, never in a page, stream, span or log | unset (Live stays off) |
+| `EXCHANGE_REPLAY_LIVE_ACCESS` | Who may start a live run: `presenter` (needs the passcode), `public` (only the caps) or `local` (a local app only; the public host stays scripted) | `local` |
+| `EXCHANGE_REPLAY_LIVE_PASSCODE` | The presenter passcode; sign-in is limited to 5 tries a minute per address and lasts two hours | unset |
 | `EXCHANGE_REPLAY_OTLP_ENDPOINT` | Forward redacted spans to a local Phoenix | unset (SQLite only) |
 
 The live driver reads the provider's own key (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY` or `GOOGLE_API_KEY`) from the environment and needs the `live` extra: `pip install -e ".[live]"`. Without a key it reports NOT RUN.
+
+The page's **Live** button is separate from that driver. It runs one case-`0` run at a time on NVIDIA's free API, paced at 30 model calls a minute, with at most 25 runs a day, 3 per visitor, the same 12-read budget, and a stop when NVIDIA reports its daily limit. Each finished run is saved as a replay in `<data dir>/live`; the public Replay plays the latest one whose proposal fits the nine-step story.
 
 ### Trace debugging
 
@@ -301,7 +307,7 @@ exchange-replay/
 - [x] Gate for all seven τ²-bench retail write tools, scored against the stock agent
 - [ ] Accept one clear yes that confirms several proposals at once
 - [ ] Redesign the demo page as a guided story
-- [ ] Add a live model run to the public demo
+- [x] Add a live model run to the public demo
 - [ ] Count in-flight calls against the spend ceiling when the τ²-bench runner uses several workers
 - [ ] Record real failures found with traces in [docs/debugging.md](docs/debugging.md)
 

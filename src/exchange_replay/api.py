@@ -28,8 +28,9 @@ from exchange_replay.fixtures.case0 import (
     KBD_NO_BACKLIGHT,
     seed_case0,
 )
+from exchange_replay.live_runs import LiveRuns, live_router, live_runs_from_env
 from exchange_replay.tracing import TraceManager
-from exchange_replay.ui import mount_static, render_queue_page
+from exchange_replay.ui import install_security_headers, mount_static, render_queue_page
 
 
 _log = logging.getLogger("exchange_replay.api")
@@ -75,11 +76,14 @@ def create_app(
     driver: ModelDriver | None = None,
     principal_tokens: dict[Role, str] | None = None,
     public_demo: bool = False,
+    live: LiveRuns | None = None,
+    mount_live_routes: bool = True,
 ) -> FastAPI:
     """Create a FastAPI app backed by SQLite store, LangGraph checkpoint runner, and OTEL tracing.
 
     ``principal_tokens`` replaces the environment's capability tokens; ``public_demo`` draws the
-    hosted replay's banner and role buttons in place of the token field.
+    hosted replay's banner and role buttons in place of the token field. ``live`` is the shared live-run
+    manager the page offers; without one, a local app builds its own when the server has an NVIDIA key.
     """
     data_dir = Path(os.environ.get("EXCHANGE_REPLAY_DATA_DIR", ".local_data"))
     data_dir.mkdir(parents=True, exist_ok=True)
@@ -131,6 +135,12 @@ def create_app(
     app.state.tracer = tracer
     app.state.faults = faults
     mount_static(app)
+    install_security_headers(app)
+    if live is None and not public_demo and not resolved_read_only:
+        live = live_runs_from_env(data_dir / "live", public_host=False)
+    app.state.live = live
+    if live is not None and mount_live_routes:
+        app.include_router(live_router(live))
 
     @app.middleware("http")
     async def guard_browser_forms(request: Request, call_next: Any) -> Any:
@@ -182,6 +192,7 @@ def create_app(
     def queue_home(
         case_id: str | None = Query(default=CASE0_ID),
         exr_cap_token: str | None = Cookie(default=None),
+        exr_live_presenter: str | None = Cookie(default=None),
     ) -> str:
         cases = store.list_cases()
         selected = None
@@ -199,6 +210,7 @@ def create_app(
             read_only=store.read_only,
             public_demo=public_demo,
             spans=store.get_trace_spans(selected["case"]["case_id"]) if selected else None,
+            live=live.page_state(exr_live_presenter) if live is not None else None,
         )
 
     @app.post("/ui/session")
