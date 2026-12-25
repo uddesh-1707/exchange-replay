@@ -94,6 +94,44 @@ def test_a_call_that_raises_is_charged_at_its_bound_and_counted_unreconciled(mon
     assert guard.spent == pytest.approx(guard.by_role["agent"]) and guard.spent >= guard.cost(0, guard.output_cap_tokens)
 
 
+def test_transient_provider_rejection_is_retried_without_charging_bound(monkeypatch):
+    import litellm
+
+    real = llm_utils.completion
+    attempts = []
+
+    def flaky(*args, **kwargs):
+        attempts.append(kwargs.get("num_retries"))
+        if len(attempts) < 3:
+            raise litellm.ServiceUnavailableError("503 unavailable", llm_provider="gemini", model="gemini-3.8-flash")
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(tau2_runner, "_TRANSIENT_BACKOFFS", (0.0, 0.0, 0.0))
+    monkeypatch.setattr(llm_utils, "completion", flaky)
+    guard = SpendGuard(ceiling_usd=10.0, price_in=1.5, price_out=7.5, reserve_usd=0.3)
+    with _metered(guard):
+        _say("agent_response")
+
+    assert attempts == [0, 0, 0]
+    assert guard.calls == 1 and guard.unreconciled == 0 and guard.spent < 0.01
+
+
+def test_unbilled_provider_rejection_is_not_charged_the_bound(monkeypatch):
+    import litellm
+
+    def rejected(*args, **kwargs):
+        raise litellm.ServiceUnavailableError("503 unavailable", llm_provider="gemini", model="gemini-3.8-flash")
+
+    monkeypatch.setattr(tau2_runner, "_TRANSIENT_BACKOFFS", (0.0,))
+    monkeypatch.setattr(llm_utils, "completion", rejected)
+    guard = SpendGuard(ceiling_usd=10.0, price_in=1.5, price_out=7.5, reserve_usd=0.3)
+    with _metered(guard):
+        with pytest.raises(litellm.ServiceUnavailableError):
+            _say("agent_response")
+
+    assert guard.calls == 0 and guard.unreconciled == 0 and guard.spent == 0.0
+
+
 def test_a_response_without_usage_is_charged_at_its_bound(monkeypatch):
     monkeypatch.setattr(llm_utils, "completion", lambda *a, **k: SimpleNamespace(usage=None))
     guard = SpendGuard(ceiling_usd=10.0, price_in=1.5, price_out=7.5, reserve_usd=0.3)
@@ -230,7 +268,7 @@ def test_a_full_valid_run_of_both_agents_scores_in_the_json_and_the_report(live)
 def test_a_failing_provider_for_one_agent_blanks_every_rate_in_both_formats(live):
     live.fail_role, live.fail_agent = "agent", "stock"
 
-    summary, _ = live.go("--trials", "2")
+    summary, _ = live.go("--trials", "2", "--allow-single-agent")
 
     gated, stock = summary["agents"]["gated"], summary["agents"]["stock"]
     assert gated["complete"] and gated["errors"] == 0  # the gated agent finished every trial
@@ -395,3 +433,57 @@ def test_a_model_without_a_price_profile_or_understated_prices_is_refused_before
     summary, code = live.go(*flags)
 
     assert code == 2 and summary["status"] == "not_run" and named in summary["reason"] and live.calls == []
+
+
+def test_rate_pacer_sleeps_when_exceeding_rpm(monkeypatch):
+    clock = [100.0]
+    slept = []
+    monkeypatch.setattr(tau2_runner.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(tau2_runner.time, "sleep", lambda s: (slept.append(s), clock.__setitem__(0, clock[0] + s)))
+
+    pacer = tau2_runner.RatePacer(rpm=2)
+    pacer.wait()
+    pacer.wait()
+    pacer.wait()
+
+    assert len(slept) == 1 and slept[0] > 59.0
+
+
+def test_free_tier_daily_limit_stops_cleanly_and_state_resumes_and_reuses(live, tmp_path, monkeypatch):
+    import litellm
+
+    state_file = tmp_path / "state.json"
+    summary1, code1 = live.go("--free-tier", "--no-stock", "--allow-single-agent", "--trials", "1",
+                              "--agent-model", "gemini/gemini-3.1-flash-lite",
+                              "--user-model", "gemini/gemini-3.1-flash-lite",
+                              "--judge-model", "gemini/gemini-3.1-flash-lite",
+                              "--rpm", "600", "--state-file", str(state_file))
+
+    assert code1 == 0 and summary1["recorded_cost_usd"] == 0.0 and summary1["free_tier"] is True
+    assert summary1["run_kind"] == "benchmark" and summary1["agents"]["gated"]["complete"] is True
+    assert summary1["agents"]["gated"]["pass_hat_k_all"][1]["rate"] is not None
+    calls_after_small = len(live.calls)
+
+    real_completion = llm_utils.completion
+
+    def fail_on_stock(*args, **kwargs):
+        if len(live.calls) >= calls_after_small + 2:
+            raise litellm.RateLimitError(
+                "GenerateRequestsPerDayPerProjectPerModel-FreeTier exceeded",
+                llm_provider="gemini", model="gemini-3.1-flash-lite",
+            )
+        return real_completion(*args, **kwargs)
+
+    monkeypatch.setattr(llm_utils, "completion", fail_on_stock)
+    summary2, code2 = live.go("--free-tier", "--trials", "2",
+                              "--agent-model", "gemini/gemini-3.1-flash-lite",
+                              "--user-model", "gemini/gemini-3.1-flash-lite",
+                              "--judge-model", "gemini/gemini-3.1-flash-lite",
+                              "--state-file", str(state_file))
+
+    assert code2 == 0 and summary2["stopped_early"] and "daily" in summary2["stopped_early"].lower()
+    assert summary2["unreconciled_calls"] == 0 and summary2["recorded_cost_usd"] == 0.0
+    checkpoint = json.loads(state_file.read_text(encoding="utf-8"))
+    assert checkpoint["stats"]["calls"] == summary2["model_calls"]
+    assert checkpoint["stats"]["tokens_by_role"] == summary2["tokens_by_role"]
+    assert summary2["agents"]["gated"]["trials"] >= 2

@@ -15,6 +15,9 @@ NOT_FINISHED = "BudgetExceeded"
 UNGRADED = "JudgeIncomplete"
 
 
+DAILY_LIMIT = "DailyLimitExceeded"
+
+
 @dataclass
 class Trial:
     agent: str
@@ -79,14 +82,15 @@ class SpendGuard:
     publishing."""
 
     def __init__(self, ceiling_usd: float, price_in: float, price_out: float, reserve_usd: float,
-                 output_cap_tokens: int = 8192) -> None:
+                 output_cap_tokens: int = 8192, *, free_tier: bool = False) -> None:
         settings = {"ceiling": ceiling_usd, "input price": price_in, "output price": price_out, "reserve": reserve_usd}
         bad = sorted(name for name, v in settings.items()
-                     if not math.isfinite(v) or v < 0 or (v == 0 and name != "reserve"))
+                     if not math.isfinite(v) or v < 0 or (not free_tier and v == 0 and name != "reserve"))
         if bad or output_cap_tokens <= 0:
             raise ValueError(f"spend settings must be finite and positive (reserve may be 0): {', '.join(bad)}")
         self.ceiling, self.price_in, self.price_out, self.reserve = ceiling_usd, price_in, price_out, reserve_usd
         self.output_cap_tokens = output_cap_tokens
+        self.free_tier = free_tier
         self.spent = 0.0
         self.unreconciled = 0
         self.by_role: dict[str, float] = {}
@@ -173,6 +177,9 @@ def classify(summary: dict[str, Any]) -> str:
     else 'benchmark'. The JSON carries the same value, so a numeric cell never outlives a failed batch."""
     if summary.get("mock_llm") or summary["selected_tasks"] != summary["intended_tasks"]:
         return "smoke"
+    if summary.get("single_agent_ok") and AGENT_STOCK not in summary["agents"]:
+        gated = summary["agents"].get(AGENT_GATED)
+        return "benchmark" if gated and gated["complete"] else "incomplete"
     both = AGENT_GATED in summary["agents"] and AGENT_STOCK in summary["agents"]
     return "benchmark" if both and all(a["complete"] for a in summary["agents"].values()) else "incomplete"
 
@@ -209,8 +216,10 @@ def render_report(summary: dict[str, Any]) -> str:
         f"- Versions: Python {v['python']}, litellm {v['litellm']}, exchange-replay {v['exchange_replay']}.",
         f"- Models: agent `{summary['models']['agent']}`, customer `{summary['models']['user']}`, "
         f"judge `{summary['models']['judge']}`.",
-        f"- Trials per task: {summary['trials_per_task']}. Spend ceiling ${summary['ceiling_usd']:.2f}; calls run one at "
-        f"a time with an output cap of {summary['output_cap_tokens']:,} tokens and no retries.",
+        f"- Trials per task: {summary['trials_per_task']}. "
+        + ("Free-tier mode (billing not verified by the runner); " if summary.get("free_tier") else f"Spend ceiling ${summary['ceiling_usd']:.2f}; ")
+        + f"calls run one at a time with an output cap of {summary['output_cap_tokens']:,} tokens"
+        + (f", paced at {summary['rpm_limit']} RPM." if summary.get("rpm_limit") else "."),
         f"- Cost, estimated from token use at ${summary['prices']['input']}/M input and "
         f"${summary['prices']['output']}/M output tokens, not read from a bill: ${summary['recorded_cost_usd']:.2f} over "
         f"{summary['model_calls']} calls ({roles}). {summary['unreconciled_calls']} calls raised or returned no "

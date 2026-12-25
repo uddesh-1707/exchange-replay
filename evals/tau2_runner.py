@@ -11,12 +11,14 @@ Needs the `tau2` extra and TAU2_DATA_DIR pointing at a checkout of tau2-bench at
 from __future__ import annotations
 
 import argparse
+from collections import deque
 import contextvars
 import hashlib
 import json
 import os
 import platform
 import sys
+import time
 from contextlib import contextmanager
 from importlib import metadata
 from pathlib import Path
@@ -25,6 +27,7 @@ from typing import Any
 from exchange_replay.tau2_gate.scoring import (
     AGENT_GATED,
     AGENT_STOCK,
+    DAILY_LIMIT,
     NOT_FINISHED,
     UNGRADED,
     BudgetExceeded,
@@ -50,6 +53,14 @@ DEFAULT_PRICE_IN, DEFAULT_PRICE_OUT = 1.50, 7.50
 # conservative ceiling. These are not read from the provider; a model outside this table, or prices entered below it,
 # are refused before any paid call.
 PRICED_MODELS = {DEFAULT_MODEL: (DEFAULT_PRICE_IN, DEFAULT_PRICE_OUT)}
+FREE_TIER_MODELS = {
+    DEFAULT_MODEL,
+    "gemini/gemini-3.6-flash",
+    "gemini/gemini-3.5-flash",
+    "gemini/gemini-3.5-flash-lite",
+    "gemini/gemini-3.1-flash-lite",
+    "gemini/gemini-2.5-flash",
+}
 # Google's published maximum input for Gemini 3.8 Flash, the only priced model. Every call reserves this many input
 # tokens before dispatch, because the provider rejects a longer request without billing it and no estimate of the built
 # request is a proven bound; the reservation settles to the call's trusted usage afterwards. A call is admitted only while
@@ -60,6 +71,13 @@ MAX_INPUT_TOKENS = 1_048_576
 def unsupported_profile(cfg: Any) -> str | None:
     """Why this run's models and prices cannot be held to the ceiling, or None. Canned replies cost nothing."""
     if cfg.mock_llm:
+        return None
+    if getattr(cfg, "free_tier", False):
+        for role, model in (("agent", cfg.agent_model), ("customer", cfg.user_model), ("judge", cfg.judge_model)):
+            if model not in FREE_TIER_MODELS:
+                return f"The {role} model {model} is not in the free-tier allowlist: {', '.join(sorted(FREE_TIER_MODELS))}."
+        if cfg.price_in != 0.0 or cfg.price_out != 0.0:
+            return "Free-tier runs must have $0 input and output prices."
         return None
     for role, model in (("agent", cfg.agent_model), ("customer", cfg.user_model), ("judge", cfg.judge_model)):
         if model not in PRICED_MODELS:
@@ -148,9 +166,44 @@ def role_of(call_name: str | None) -> str:
 
 
 class _Run:
-    """What the metered provider tells the trial loop: whether a call was refused for the ceiling."""
+    """What the metered provider tells the trial loop: whether a call hit the spend ceiling or daily quota."""
 
     budget_hit = False
+    daily_limit_hit = False
+    daily_limit_reason = ""
+
+
+class DailyLimitExceeded(Exception):
+    """Raised when the provider reports the free-tier daily request quota is exhausted."""
+
+
+def is_daily_limit_error(exc: BaseException) -> bool:
+    """True when an HTTP 429 error comes from a per-day quota rather than a per-minute burst."""
+    text = str(exc).lower()
+    return "perday" in text or "requests per day" in text or "generaterequestsperday" in text
+
+
+class RatePacer:
+    """Sliding 60-second window pacer to keep dispatch rate under an RPM limit."""
+
+    def __init__(self, rpm: float = 0.0) -> None:
+        self.rpm = float(rpm)
+        self._times: deque[float] = deque()
+
+    def wait(self) -> None:
+        if self.rpm <= 0:
+            return
+        now = time.monotonic()
+        while self._times and now - self._times[0] >= 60.0:
+            self._times.popleft()
+        if len(self._times) >= self.rpm:
+            delay = 60.0 - (now - self._times[0]) + 0.05
+            if delay > 0:
+                time.sleep(delay)
+            now = time.monotonic()
+            while self._times and now - self._times[0] >= 60.0:
+                self._times.popleft()
+        self._times.append(time.monotonic())
 
 
 def _produced_output(response: Any) -> bool:
@@ -182,15 +235,23 @@ def _usage_counts(response: Any) -> tuple[int, int] | None:
     return counts[0], counts[1]
 
 
+_TRANSIENT_BACKOFFS = (2.0, 4.0, 8.0)
+
+
 @contextmanager
-def metered_provider(guard: SpendGuard, run: _Run) -> Any:
+def metered_provider(guard: SpendGuard, run: _Run, pacer: RatePacer | None = None) -> Any:
     """Meter every model call tau2 makes (agent, customer and judge all go through one `completion`), one at a time.
 
-    Each call is sent with an output cap and no retries, so each call reserves the model's maximum input plus the cap
-    and is refused when that reservation would pass the ceiling. A call that raises, or whose usage cannot be trusted, is
-    charged at the reservation because litellm may have billed it."""
+    Each attempt has an output cap and disables library retries. The runner reserves the model's maximum input plus
+    the cap and refuses an attempt when that reservation would pass the ceiling. Explicit provider rejections are
+    treated as unbilled; transient 429/503 responses are retried with backoff except for daily-limit 429s. Other errors
+    and untrusted usage are charged at the reservation because they may have been billed."""
+    import litellm
     import tau2.utils.llm_utils as llm_utils
 
+    transient_errors = (litellm.ServiceUnavailableError, litellm.RateLimitError)
+    unbilled_errors = (*transient_errors, litellm.AuthenticationError, litellm.PermissionDeniedError,
+                       litellm.BadRequestError, litellm.NotFoundError)
     real_completion, real_generate_once = llm_utils.completion, llm_utils._generate_once
 
     def generate_once(model: str, messages: Any, *args: Any, call_name: Any = None, **kwargs: Any) -> Any:
@@ -210,11 +271,26 @@ def metered_provider(guard: SpendGuard, run: _Run) -> Any:
         kwargs["max_tokens"] = min(int(kwargs.get("max_tokens") or OUTPUT_CAP_TOKENS), guard.output_cap_tokens)
         kwargs["num_retries"] = 0
         role = _ROLE.get()
-        try:
-            response = real_completion(*args, **kwargs)
-        except BaseException:
-            guard.charge_unknown(role, bound, input_tokens)
-            raise
+        for attempt in range(len(_TRANSIENT_BACKOFFS) + 1):
+            if pacer is not None:
+                pacer.wait()
+            try:
+                response = real_completion(*args, **kwargs)
+                break
+            except transient_errors as exc:
+                if is_daily_limit_error(exc):
+                    run.daily_limit_hit = True
+                    run.daily_limit_reason = str(exc).splitlines()[0][:200]
+                    raise DailyLimitExceeded(run.daily_limit_reason) from exc
+                if attempt < len(_TRANSIENT_BACKOFFS):
+                    time.sleep(_TRANSIENT_BACKOFFS[attempt])
+                    continue
+                raise
+            except unbilled_errors:
+                raise
+            except BaseException:
+                guard.charge_unknown(role, bound, input_tokens)
+                raise
         counts = _usage_counts(response)
         if counts is None:
             guard.charge_unknown(role, bound, input_tokens)
@@ -272,6 +348,8 @@ def _one_trial(agent_kind: str, task: Any, trial: int, cfg: argparse.Namespace, 
 
     gate: dict[str, Any] = {}
     run.budget_hit = False
+    run.daily_limit_hit = False
+    run.daily_limit_reason = ""
     try:
         if agent_kind == AGENT_GATED:
             orchestrator, bridge, _ = build_gated_simulation(task, user=user_for, llm=cfg.agent_model,
@@ -284,6 +362,8 @@ def _one_trial(agent_kind: str, task: Any, trial: int, cfg: argparse.Namespace, 
             bridge = None
         scoring = CommunicateScoring(judge=SemanticCommunicateSettings(model=cfg.judge_model, model_args=judge_args))
         sim = run_simulation(orchestrator, evaluation_type=EvaluationType.ALL, communicate_scoring=scoring)
+        if run.daily_limit_hit:
+            return Trial(agent_kind, str(task.id), trial, False, 0.0, "daily_limit", DAILY_LIMIT)
         if run.budget_hit:
             return Trial(agent_kind, str(task.id), trial, False, 0.0, "budget", NOT_FINISHED)
         if bridge is not None:
@@ -301,9 +381,50 @@ def _one_trial(agent_kind: str, task: Any, trial: int, cfg: argparse.Namespace, 
         return Trial(agent_kind, str(task.id), trial, abs(reward - 1.0) <= 1e-6, reward, sim.termination_reason.value,
                      None, gate)
     except Exception as exc:  # a provider or simulation failure is not a finished trial: it is reported, never scored
+        if run.daily_limit_hit:
+            return Trial(agent_kind, str(task.id), trial, False, 0.0, "daily_limit", DAILY_LIMIT)
         if run.budget_hit:
             return Trial(agent_kind, str(task.id), trial, False, 0.0, "budget", NOT_FINISHED)
         return Trial(agent_kind, str(task.id), trial, False, 0.0, "error", type(exc).__name__)
+
+
+def _load_state(path: Path | None, models: dict[str, str]) -> tuple[list[Trial], dict[str, Any]]:
+    if path is None or not path.exists():
+        return [], {}
+    data = json.loads(path.read_text(encoding="utf-8"))
+    if data.get("models") != models:
+        return [], {}
+    trials = [
+        Trial(
+            agent=t["agent"], task_id=str(t["task_id"]), trial=int(t["trial"]),
+            success=bool(t["success"]), reward=float(t["reward"]),
+            termination=str(t["termination"]), error=t.get("error"), gate=t.get("gate") or {},
+        )
+        for t in data.get("trials", [])
+        if t.get("error") is None
+    ]
+    return trials, data.get("stats") or {}
+
+
+def _save_state(path: Path | None, models: dict[str, str], trials: list[Trial], guard: SpendGuard) -> None:
+    if path is None:
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "models": models,
+        "trials": [
+            {"agent": t.agent, "task_id": t.task_id, "trial": t.trial, "success": t.success,
+             "reward": t.reward, "termination": t.termination, "error": t.error, "gate": t.gate}
+            for t in trials if t.error is None
+        ],
+        "stats": {
+            "spent": guard.spent, "calls": guard.calls, "unreconciled": guard.unreconciled,
+            "by_role": guard.by_role, "tokens_by_role": guard.tokens_by_role,
+        },
+    }
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    tmp.replace(path)
 
 
 def run_live(cfg: argparse.Namespace) -> tuple[dict[str, Any], int]:
@@ -330,18 +451,29 @@ def run_live(cfg: argparse.Namespace) -> tuple[dict[str, Any], int]:
     test_ids = [str(t.id) for t in tasks]
     agents = [AGENT_GATED] + ([AGENT_STOCK] if cfg.with_stock else [])
     try:
-        guard = SpendGuard(cfg.max_cost_usd, cfg.price_in, cfg.price_out, cfg.reserve_usd, OUTPUT_CAP_TOKENS)
+        guard = SpendGuard(cfg.max_cost_usd, cfg.price_in, cfg.price_out, cfg.reserve_usd, OUTPUT_CAP_TOKENS,
+                           free_tier=bool(getattr(cfg, "free_tier", False)))
     except ValueError as exc:
         return {"status": "not_run", "reason": str(exc)}, 2
     refused = unsupported_profile(cfg)
     if refused:
         return {"status": "not_run", "reason": refused}, 2
+    models = {"agent": cfg.agent_model, "user": cfg.user_model, "judge": cfg.judge_model}
+    trials, prev_stats = _load_state(getattr(cfg, "state_file", None), models)
+    if prev_stats:
+        guard.spent = float(prev_stats.get("spent", 0.0))
+        guard.calls = int(prev_stats.get("calls", 0))
+        guard.unreconciled = int(prev_stats.get("unreconciled", 0))
+        guard.by_role = {k: float(v) for k, v in (prev_stats.get("by_role") or {}).items()}
+        guard.tokens_by_role = {k: [int(v[0]), int(v[1])] for k, v in (prev_stats.get("tokens_by_role") or {}).items()}
+    done_keys = {(t.agent, t.task_id, t.trial) for t in trials}
     run = _Run()
-    trials: list[Trial] = []
+    pacer = RatePacer(getattr(cfg, "rpm", 0.0))
     stopped = ""
     # Trial-major order, so a run that stops early still has complete earlier trials for pass^1.
-    work = [(a, t, n) for n in range(cfg.trials) for t in tasks for a in agents]
-    with metered_provider(guard, run):
+    work = [(a, t, n) for n in range(cfg.trials) for t in tasks for a in agents
+            if (a, str(t.id), n) not in done_keys]
+    with metered_provider(guard, run, pacer=pacer):
         for agent_kind, task, n in work:
             if not guard.may_start():
                 stopped = (f"spend ${guard.spent:.2f} plus one conversation's reserve would pass the "
@@ -349,13 +481,19 @@ def run_live(cfg: argparse.Namespace) -> tuple[dict[str, Any], int]:
                 break
             result = _one_trial(agent_kind, task, n, cfg, run)
             trials.append(result)
+            _save_state(getattr(cfg, "state_file", None), models, trials, guard)
+            if result.error == DAILY_LIMIT:
+                stopped = f"daily free-tier limit reached ({run.daily_limit_reason})"
+                break
             if result.error == NOT_FINISHED:
                 stopped = f"a model call could have passed the ${cfg.max_cost_usd:.2f} ceiling"
                 break
     inspected = inspected_ids()
     outside = {i for i in known if i not in inspected}
     summary = {
-        "status": "run", "mock_llm": bool(cfg.mock_llm), "selected_tasks": len(test_ids),
+        "status": "run", "mock_llm": bool(cfg.mock_llm), "free_tier": bool(getattr(cfg, "free_tier", False)),
+        "rpm_limit": getattr(cfg, "rpm", 0.0), "single_agent_ok": bool(getattr(cfg, "allow_single_agent", False)),
+        "selected_tasks": len(test_ids),
         "intended_tasks": len(known), "outside_development": len(outside),
         "trials_per_task": cfg.trials, "ceiling_usd": cfg.max_cost_usd, "output_cap_tokens": OUTPUT_CAP_TOKENS,
         "recorded_cost_usd": round(guard.spent, 4), "model_calls": guard.calls, "reconciled": False,
@@ -363,14 +501,15 @@ def run_live(cfg: argparse.Namespace) -> tuple[dict[str, Any], int]:
         "tokens_by_role": {r: list(t) for r, t in guard.tokens_by_role.items()},
         "cost_by_role": {r: round(c, 4) for r, c in guard.by_role.items()},
         "prices": {"input": cfg.price_in, "output": cfg.price_out},
-        "models": {"agent": cfg.agent_model, "user": cfg.user_model, "judge": cfg.judge_model},
+        "models": models,
         "versions": {"tau2_revision": PINNED_REVISION, "tasks_sha256": digests["tasks"], "db_sha256": digests["db"],
                      "split_sha256": digests["split"], "policy_sha256": digests["policy"],
                      "python": platform.python_version(), "litellm": metadata.version("litellm"),
                      "exchange_replay": metadata.version("exchange-replay")},
         "agents": summarize(trials, test_ids=test_ids, outside_dev_ids=outside, inspected_ids=inspected,
                             write_kinds=write_kinds_of(tasks), k_max=cfg.trials, expected_agents=agents,
-                            withhold=bool(cfg.mock_llm) or len(test_ids) != len(known) or not cfg.with_stock),
+                            withhold=bool(cfg.mock_llm) or len(test_ids) != len(known) or (
+                                not cfg.with_stock and not getattr(cfg, "allow_single_agent", False))),
         "stopped_early": stopped or None,
     }
     summary["run_kind"] = classify(summary)
@@ -393,10 +532,20 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
     p.add_argument("--price-in", type=float, default=DEFAULT_PRICE_IN)
     p.add_argument("--price-out", type=float, default=DEFAULT_PRICE_OUT)
     p.add_argument("--reserve-usd", type=float, default=DEFAULT_RESERVE_USD)
+    p.add_argument("--free-tier", action="store_true", help="assume free-tier pricing; verify provider billing separately")
+    p.add_argument("--rpm", type=float, default=0.0, help="pace provider calls to stay under this requests-per-minute cap")
+    p.add_argument("--state-file", type=Path, help="save completed trials after each trial and resume from here")
+    p.add_argument("--allow-single-agent", action="store_true", help="compute pass^k even when scoring gated agent only")
     p.add_argument("--mock-llm", action="store_true", help="test the run pipeline with litellm's canned replies; scores nothing")
     p.add_argument("--report", type=Path)
     p.add_argument("--json", dest="json_out", type=Path)
-    return p.parse_args(argv)
+    cfg = p.parse_args(argv)
+    if cfg.free_tier:
+        cfg.max_cost_usd = 0.0
+        cfg.price_in = 0.0
+        cfg.price_out = 0.0
+        cfg.reserve_usd = 0.0
+    return cfg
 
 
 def main(argv: list[str] | None = None) -> int:
