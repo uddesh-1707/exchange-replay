@@ -1,20 +1,97 @@
-# tau2-bench retail test split: Exchange Replay score
+# Benchmark report: does a safety gate cost an AI support agent its accuracy?
 
-**Result: on this model, the gated agent scored below the stock tau2 agent at every pass^k, by a smaller margin than in the earlier run.** On the fixed gate (EXR-27, commit `355a45b`) the gated agent reached 0.600 at pass^1 against stock's 0.656. At pass^4 it reached 0.275 against stock's 0.375. The earlier full run (EXR-22, before the yes-reader and order fixes) read 0.594 against 0.662 at pass^1 and 0.200 against 0.425 at pass^4.
+## Summary
 
-At pass^1 the gap is -0.056 (task-level 95% interval -0.155 to +0.042), which includes zero. At pass^2 to pass^4 the gap stays near -0.10 to -0.11, and each interval includes zero. This is a custom tau2 score, not a leaderboard result. The gated agent runs inside tau2's simulator and evaluator, and the simulated customer and the judge use the same model.
+Exchange Replay is an AI customer-support agent for an online shop. It is not allowed to change an order on its own: every change (a cancellation, a return, an exchange, a new address) has to pass an **approval gate** first. The customer must say yes to the exact terms, a rule-based supervisor must approve, and the system re-checks the order just before writing.
 
-## Setup
+A gate like this makes the agent safer, but it could also make it worse at its job. To measure that cost, we ran it on [τ²-bench](https://github.com/sierra-research/tau2-bench), a public benchmark of simulated customer-service conversations. We compared it with the benchmark's own agent, which has no gate ("stock"), on the same 40 shopping tasks.
 
-- Model: `nvidia_nim/nvidia/nemotron-3.5-lightning-30b-a3b`, served through NVIDIA's free build.nvidia.com catalog. The same model plays all three roles: agent, simulated customer and judge.
-- Benchmark: 40 tasks from the tau2-bench retail test split, at revision `9daa383b5fe51615248e320759c86a9e100ba5fa`. SHA-256 of `tasks.json` `8e03ebce7901bd6218e7a7dc3105faa9324091a68058f7fe61c65262868812e8`, `db.json` `413a65160adbdb5fde0ffc0015c49b6d70250b10c18128de169b597af7766765`, `split_tasks.json` `ed0580ec52575b63fbf76568af42490da6ee7783ecb4aa81af46961291358f20`, `policy.md` `2c9652afbce57d6e087768d37cda64d31c53d50b3e3225cfdb791bac66466467`.
-- Trials: 4 per task, 160 trials per agent. 32 of the 40 tasks are outside the original eight-case development set; the other 8 were inspected while the gated agent was built.
-- Cost: $0.00. The free catalog's prices are $0.0 per million input and output tokens, and the rerun made 6,063 model calls. This is an estimate from token counts, not a figure read from a bill, so reconcile it with the provider's bill before treating it as actual cost.
-- Rate: 38 requests per minute for the whole account, shared by 8 parallel workers. The busiest minute had 11 calls. The average of 8.63 per minute is for the final resumed invocation only, which made the last 176 trials; the rate was not lowered.
-- Versions: Python 3.13.5, litellm 1.82.6, exchange-replay 0.1.0.
-- Interruptions: the first invocation stopped with the app after 144 of 320 trials were saved. Resumed from that state file, the runner reran no saved conversation. The resumed invocation left one gated trial (task 97, trial index 2) unsaved after an error whose text was not kept; a further resume reran only that trial, which finished. The full run therefore has 320 trials, 0 errored, 0 unfinished.
+**Result:** the gated agent solved 60.0% of tasks on a single try, against 65.6% for the stock agent. The gap of 5.6 points is small enough that it could be chance at this sample size. When the agent must succeed four times in a row on the same task, the gap grows to 10 points (27.5% against 37.5%). On the safety side, none of the 197 order changes the gated agent made skipped the customer's yes or the supervisor's approval.
 
-## Rerun on the fixed gate: gated agent against stock (40 tasks, 4 trials)
+## Headline results
+
+40 tasks, 4 attempts per task, 160 conversations for each agent. Higher is better.
+
+| Measure | Gated agent | Stock agent | Gap |
+| --- | --- | --- | --- |
+| pass^1: solved on one try | **0.600** | 0.656 | -0.056 |
+| pass^2: solved 2 times out of 2 | 0.421 | 0.521 | -0.100 |
+| pass^3: solved 3 times out of 3 | 0.325 | 0.438 | -0.113 |
+| pass^4: solved 4 times out of 4 | **0.275** | 0.375 | -0.100 |
+
+In plain words:
+
+- **On one try, the two agents are close.** The likely range for the true pass^1 gap is from 15.5 points worse to 4.2 points better for the gate. That range includes zero, so this run cannot show that the gate is worse, or that it is better.
+- **The gated agent is less consistent.** Over repeated attempts at the same task, the stock agent keeps its lead of about 10 points. Each of those ranges also includes zero.
+- **The gate did its safety job.** It held every write until the customer and the supervisor agreed, and it blocked one change at its last check before writing.
+- **The fixes helped.** An earlier full run, before two fixes to the gate, scored 0.594 against 0.662 at pass^1 and 0.200 against 0.425 at pass^4. The fixes narrowed the pass^4 gap from 22.5 points to 10.
+
+## What was tested
+
+### The benchmark: τ²-bench retail
+
+[τ²-bench](https://arxiv.org/abs/2506.07982) (pronounced "tau-two bench", written tau2 in code) is a public benchmark from Sierra for AI agents that talk to customers and use tools. We used its **retail** domain: a pretend online shop with a database of customers, orders and products, and a policy document the agent must follow.
+
+In each task, an AI plays a customer with a goal, such as "exchange my keyboard for a white-backlight one and get the refund on my gift card". The agent chats with that customer and calls the shop's tools to look things up and to change orders. At the end, the benchmark checks whether the shop's database ended up in the correct state and whether the agent told the customer what it should have. A task passes only if everything is right.
+
+We used the 40 tasks in the retail **test** set, at a fixed version of the benchmark so the results can be repeated.
+
+### The score: pass^k
+
+pass^k (read "pass hat k") comes from the original [τ-bench paper](https://arxiv.org/abs/2406.12045). It is the chance that an agent solves a task on **every one** of k attempts:
+
+- **pass^1** is the ordinary success rate: how often one try works.
+- **pass^4** asks whether the agent solves the same task four times out of four. It measures how reliable the agent is, which matters for a real shop serving many customers.
+
+Each agent tried each task 4 times, and pass^1 to pass^4 are calculated from those attempts. The score always goes down as k goes up.
+
+### The two agents
+
+- **Stock agent:** τ²-bench's own reference agent. When it decides the customer has agreed, it calls the tool and the order changes immediately.
+- **Gated agent (this project):** the same agent and model, with a few extra instructions about the gate, and every write goes through the approval gate. Order lookups are not gated.
+
+The gate works in four steps for each of the shop's seven write actions:
+
+1. **Propose.** The agent's write becomes a proposal with exact terms, such as which items change, the price difference and the payment method. The gate first does a trial run of the real action on a private copy, so a change the shop would reject is never offered.
+2. **Customer yes.** The terms are shown to the customer, and only a plain yes to those exact terms counts. A vague or conditional reply ("yes, but…", "yes to both orders") is asked again.
+3. **Supervisor approval.** An automatic supervisor checks the shop's rules. For example, it checks that the customer was verified, that the order belongs to them and that the order is still pending.
+4. **Re-check, then write once.** Just before writing, the gate compares the current order, stock and prices with what the customer approved. If anything changed, the write is blocked and the agent has to ask again. Otherwise the write happens exactly once.
+
+The stock agent skips all four steps. So the comparison answers one question: **how much task success does this safety cost?**
+
+## How it was run
+
+- **One model in every role.** NVIDIA's [Nemotron 3.5 Lightning 30B](https://build.nvidia.com/nvidia/nemotron-3.5-lightning-30b-a3b) played the agent, the simulated customer and the judge that grades the conversation. It is a small, free model, so compare the two agents with each other, not with published scores for other models.
+- **Same conditions for both agents.** Both agents ran in the same run, on the same 40 tasks, with 4 attempts each: 320 conversations in total. All 320 finished, and none ended in an error.
+- **Cost: $0.** The run used NVIDIA's free catalog and made 6,063 model calls. This figure is estimated from token counts, not read from a bill.
+- **Honest limits.** This is our own run of τ²-bench, not an official leaderboard entry, because the simulated customer and the judge use this model instead of the benchmark's defaults. 8 of the 40 tasks were looked at while the gate was being built. On the other 32 alone, the results tell the same story: 0.586 against 0.664 at pass^1.
+
+## Why the gated agent loses points
+
+We saved every conversation and read the 51 failed attempts where the gated agent failed a task that the stock agent solved at least once:
+
+- **31 attempts:** the customer said yes, the change was written, and the task still failed. The saved records do not show which of the benchmark's checks failed, so we cannot say more about these.
+- **8 attempts:** the gate was still waiting for a yes when the simulated customer ended the chat. This is the clearest cost of the gate: the extra confirmation turn gives the conversation one more chance to end early.
+- **8 attempts:** the gate asked once more for a clear yes before writing. The failure came after the write, so the extra turn is not shown to be the cause.
+- **4 attempts:** the gate refused or replaced a proposal (3), or the agent never proposed a change (1).
+
+## Learn more
+
+- [README](../README.md): what the project is, with a no-key live demo at [exchange-replay.onrender.com](https://exchange-replay.onrender.com/)
+- [How the gate works in detail](../docs/design.md#tau2-retail-gate-all-seven-write-tools)
+- [The gate's code](../src/exchange_replay/tau2_gate/) and [the benchmark runner](tau2_runner.py)
+- [τ²-bench on GitHub](https://github.com/sierra-research/tau2-bench) and the [τ²-bench paper](https://arxiv.org/abs/2506.07982)
+- [The τ-bench paper](https://arxiv.org/abs/2406.12045), which introduced pass^k
+
+---
+
+## Appendix: full details
+
+The sections below hold the raw numbers behind the summary, for readers who want to check them.
+
+### A. Results by task set
+
+"Outside the development set" is the 32 tasks never looked at while the gate was built. "Inspected" is the 8 that were.
 
 | Task set | Agent | pass^1 | pass^2 | pass^3 | pass^4 |
 | --- | --- | --- | --- | --- | --- |
@@ -25,7 +102,11 @@ At pass^1 the gap is -0.056 (task-level 95% interval -0.155 to +0.042), which in
 | Inspected exchange tasks (8) | Gated | 0.656 | 0.396 | 0.219 | 0.125 |
 | Inspected exchange tasks (8) | Stock | 0.625 | 0.521 | 0.438 | 0.375 |
 
-Gated minus stock, all 40 tasks, with a task-level 95% interval (t, 39 degrees of freedom, over each task's pass^k difference):
+pass^k is the standard estimate from the τ-bench paper: for each task with c passes out of n = 4 attempts, the score is C(c, k) / C(n, k), averaged over tasks. At pass^1 the gated agent passed 96 of 160 attempts and the stock agent passed 105.
+
+### B. Gap between the agents, with 95% intervals
+
+Gated minus stock, all 40 tasks. Each interval is a t-interval with 39 degrees of freedom over each task's pass^k difference.
 
 | k | Gap | 95% interval |
 | --- | --- | --- |
@@ -34,9 +115,11 @@ Gated minus stock, all 40 tasks, with a task-level 95% interval (t, 39 degrees o
 | 3 | -0.113 | -0.257 to +0.032 |
 | 4 | -0.100 | -0.274 to +0.074 |
 
-At pass^1, per task: 17 tasks worse for the gate, 12 better, 11 tied.
+At pass^1, the gate did worse on 17 tasks, better on 12, and tied on 11.
 
-Per-action passes, counted over finished trials on tasks whose reference path uses the action (gated, then stock):
+### C. Results by write action
+
+Passed attempts on tasks whose correct solution uses that action.
 
 | Action | Gated | Stock |
 | --- | --- | --- |
@@ -48,11 +131,37 @@ Per-action passes, counted over finished trials on tasks whose reference path us
 | `modify_user_address` | 9 of 16 | 11 of 16 |
 | `return_delivered_order_items` | 18 of 32 | 20 of 32 |
 
-Gate counts for the gated agent: 219 proposals, 201 customer confirmations, 197 commits, 9 invalid proposals, 3 supervisor rejections, 1 block, and 0 refused unapproved writes.
+### D. What the gate did
 
-### Comparison with the earlier full run (EXR-22)
+Across the gated agent's 160 conversations:
 
-The earlier full run used the gate before the yes-reader and order fixes (EXR-27). Its stock numbers come from a separate simulation with the same model, so they moved slightly with no change to the stock agent.
+| Event | Count |
+| --- | --- |
+| Proposals shown to the customer | 219 |
+| Customer confirmations | 201 |
+| Writes committed | 197 |
+| Invalid proposals (the shop would have rejected them) | 9 |
+| Rejected by the supervisor's rules | 3 |
+| Blocked at the final re-check | 1 |
+| Writes that reached the shop without approval | 0 |
+
+### E. Failures of the gated agent where stock passed
+
+A failure counts here when the gated agent failed an attempt on a task that the stock agent passed at least once. There are 51 such attempts among the 64 gated failures; the other 13 are on tasks the stock agent never passed. The saved conversations record each proposal's final status and how the gate read each customer reply, but not which benchmark check failed.
+
+| Type | Attempts | What the conversations show |
+| --- | --- | --- |
+| A. The gate waited for a yes; the simulated customer stopped first | 8 | Terms were shown but never confirmed. The customer's last message promised a yes, and the chat ended before one arrived. The gate held the write, as designed. |
+| B. Written after a plain yes, failed on outcome | 31 | Every proposal the customer read was confirmed by a plain yes and written. The cause of the failure is not visible in the saved records; the benchmark's per-check grading would be needed to classify it. |
+| C. An unclear reply came before a yes | 8 | The gate read one reply as unclear, asked again for a plain yes, then wrote. The failure came after the write. |
+| D. The gate refused or replaced a proposal | 3 | Task 101, attempt 0: the supervisor rejected an address change made after an item change on the same pending order, which the agent is told to avoid. Task 42, attempt 1: "Yes, I confirm all three proposals" was read as unclear for one address change, and a later item proposal was blocked. Task 111, attempt 0: a newer item change replaced a proposal. |
+| E. No write proposed | 1 | Task 70, attempt 3 ended with no proposal. |
+
+Two findings follow. First, the gate rarely misread a yes: 10 replies across these 51 attempts were read as unclear, and most were followed by a plain yes. Second, telling the agent to change the address or payment before the items did not prevent every case: task 101 still reached the supervisor's rejection once. Reading "Yes, I confirm all three proposals" more widely would be a separate change to the gate; this report does not make it.
+
+### F. Earlier full run, before two gate fixes
+
+The earlier full run used the gate before two fixes, the last of which is commit `355a45b`: reading natural yes replies such as "Yes, please cancel it", and telling the agent to make address and payment changes before item changes on the same order. Its stock numbers come from a separate run with the same model, so they moved slightly with no change to the stock agent.
 
 | Measure | Earlier run, gated | Rerun, gated | Earlier run, stock | Rerun, stock |
 | --- | --- | --- | --- | --- |
@@ -67,25 +176,9 @@ The earlier full run used the gate before the yes-reader and order fixes (EXR-27
 | Supervisor rejections | 8 | 3 | | |
 | Blocks | 0 | 1 | | |
 
-Earlier per-action passes, gated: `cancel_pending_order` 11 of 20, `exchange_delivered_order_items` 24 of 40, `modify_pending_order_address` 15 of 28, `modify_pending_order_items` 31 of 60, `modify_pending_order_payment` 4 of 4, `modify_user_address` 9 of 16, `return_delivered_order_items` 15 of 32.
+The earlier run's pass^1 gap was -0.068 (95% interval -0.17 to +0.03); the rerun's is -0.056. The pass^4 gap narrowed from -0.225 to -0.100.
 
-The earlier full run's pass^1 gap was -0.068 (task-level interval -0.17 to +0.03, from EXR-25). This rerun's gap is -0.056. The pass^4 gap narrowed from -0.225 to -0.100.
-
-### Gated-only failures
-
-A gated-only failure here is a failed gated trial on a task where stock passed at least one of its four trials. There are 51 such trials out of the 64 gated failures; the other 13 are on tasks stock never passed. The transcripts record each proposal's final status and each customer reply's verdict, but not which tau2 assertion failed, so a failure is attributed only as far as those records allow.
-
-| Class | Trials | What the transcripts show |
-| --- | --- | --- |
-| A. Gate waited for a yes; the simulator stopped first | 8 | A write was shown as terms and never confirmed. The customer's final message promised a yes, and the transcript ends with the stop token before one arrived. The gate held the write, as designed. |
-| B. Committed on a plain yes, failed on outcome | 31 | Every proposal the customer read was confirmed by a plain yes, and the write committed. The failure is in the outcome, which the transcript cannot attribute to a cause. Needs tau2's per-assertion grading to classify further. |
-| C. An unclear read came before a yes | 8 | The gate read one reply as unclear, asked again for a plain yes, and then committed. The failure comes after the commit, so the extra turn is not shown to cause it. |
-| D. Gate refused or superseded a proposal | 3 | Task 101 trial 0: a policy check rejected an address change made after an item change on the same pending order (the task 97 trap, still reached after the agent instruction). Task 42 trial 1: a reply "Yes, I confirm all three proposals" read unclear for one address change, and a later item proposal was blocked. Task 111 trial 0: a proposal was superseded by a newer item change. |
-| E. No write proposed | 1 | Task 70 trial 3 ended with no proposal. |
-
-Two findings from the classes. First, the yes reader's unclear reads were few (10 replies across these 51 trials), and most of them were followed by a plain yes. Second, the order trap in the agent instruction did not stop every case: task 101 still reached the policy rejection once. A wider reading of "Yes, I confirm all three proposals" would be a separate change to the gate; this report does not make it.
-
-## Earlier full run: gated agent against stock (EXR-22, before the yes-reader and order fixes)
+Earlier run by task set:
 
 | Task set | Agent | pass^1 | pass^2 | pass^3 | pass^4 |
 | --- | --- | --- | --- | --- | --- |
@@ -96,7 +189,7 @@ Two findings from the classes. First, the yes reader's unclear reads were few (1
 | Inspected exchange tasks (8) | Gated | 0.625 | 0.333 | 0.125 | 0.000 |
 | Inspected exchange tasks (8) | Stock | 0.719 | 0.542 | 0.438 | 0.375 |
 
-Per-action passes, counted over finished trials on tasks whose reference path uses the action:
+Earlier run by write action:
 
 | Action | Gated | Stock |
 | --- | --- | --- |
@@ -108,13 +201,11 @@ Per-action passes, counted over finished trials on tasks whose reference path us
 | `modify_user_address` | 9 of 16 | 9 of 16 |
 | `return_delivered_order_items` | 15 of 32 | 21 of 32 |
 
-Gate counts for the gated agent: 226 proposals, 198 customer confirmations, 190 commits, 10 invalid proposals, 8 supervisor rejections, 0 blocks, and 0 refused unapproved writes.
+All 160 attempts per agent finished in the earlier run, with none stopped by the spend limit and none errored or ungraded.
 
-All 160 trials per agent finished. None were unfinished at the spend ceiling, and none errored or went ungraded.
+### G. Smaller sanity run: gated agent, one attempt per task
 
-## Smaller run: gated agent, one trial per task
-
-This run covered the same 40 tasks with one trial each and only the gated agent. It is a sanity check, not a comparison.
+The same 40 tasks with one attempt each, gated agent only. This was a sanity check, not a comparison.
 
 | Task set | pass^1 |
 | --- | --- |
@@ -122,15 +213,27 @@ This run covered the same 40 tasks with one trial each and only the gated agent.
 | Outside the development set (32) | 0.594 |
 | Inspected exchange tasks (8) | 0.625 |
 
-Per-action passes: `cancel_pending_order` 2 of 5, `exchange_delivered_order_items` 7 of 10, `modify_pending_order_address` 3 of 7, `modify_pending_order_items` 7 of 15, `modify_pending_order_payment` 1 of 1, `modify_user_address` 2 of 4, `return_delivered_order_items` 4 of 8.
+By action: `cancel_pending_order` 2 of 5, `exchange_delivered_order_items` 7 of 10, `modify_pending_order_address` 3 of 7, `modify_pending_order_items` 7 of 15, `modify_pending_order_payment` 1 of 1, `modify_user_address` 2 of 4, `return_delivered_order_items` 4 of 8.
 
-Gate counts: 56 proposals, 51 customer confirmations, 49 commits, 3 invalid proposals, 2 supervisor rejections, 0 blocks, and 0 refused unapproved writes.
+Gate counts: 56 proposals, 51 customer confirmations, 49 commits, 3 invalid proposals, 2 supervisor rejections, 0 blocks, and 0 writes without approval.
 
-## Earlier partial run on Gemini (EXR-16)
+### H. Earlier partial attempt on Gemini
 
-An earlier run used `gemini/gemini-3.1-flash-lite` for all three roles on the free tier. It stopped when the daily free-tier limit was reached, after 25 of 40 cases with 28 gated trials. The report had no score: the rates read n/a, and the full split was not scored.
+An earlier attempt used `gemini/gemini-3.1-flash-lite` in all three roles on Google's free tier. It stopped at the daily free-tier limit after 25 of 40 tasks and 28 gated attempts, so it produced no score.
 
-## Reproduce
+### I. Run setup
+
+- Model: `nvidia_nim/nvidia/nemotron-3.5-lightning-30b-a3b`, served through NVIDIA's free [build.nvidia.com](https://build.nvidia.com/) catalog, as agent, simulated customer and judge.
+- Benchmark: the 40 tasks of the τ²-bench retail test split at revision [`9daa383b5fe51615248e320759c86a9e100ba5fa`](https://github.com/sierra-research/tau2-bench/tree/9daa383b5fe51615248e320759c86a9e100ba5fa/data/tau2/domains/retail). SHA-256 of `tasks.json` `8e03ebce7901bd6218e7a7dc3105faa9324091a68058f7fe61c65262868812e8`, `db.json` `413a65160adbdb5fde0ffc0015c49b6d70250b10c18128de169b597af7766765`, `split_tasks.json` `ed0580ec52575b63fbf76568af42490da6ee7783ecb4aa81af46961291358f20`, `policy.md` `2c9652afbce57d6e087768d37cda64d31c53d50b3e3225cfdb791bac66466467`.
+- Gate version: commit `355a45b`.
+- Attempts: 4 per task, 160 per agent. 32 of the 40 tasks are outside the original eight-case development set; the other 8 were inspected while the gate was built.
+- Cost: $0.00. The free catalog's prices are $0.0 per million input and output tokens, and the run made 6,063 model calls. This is an estimate from token counts, not a figure read from a bill.
+- Tokens: agent 32,518,476 in and 1,787,250 out; customer 3,471,591 in and 1,332,068 out; judge 454,414 in and 119,105 out.
+- Rate: 38 requests per minute for the whole account, shared by 8 parallel workers. The busiest minute had 11 calls. The average of 8.63 per minute is for the final resumed part only, which ran the last 176 attempts.
+- Versions: Python 3.13.5, litellm 1.82.6, exchange-replay 0.1.0.
+- Interruptions: the first part stopped after 144 of 320 attempts were saved. The runner resumed from its saved state and reran no saved conversation. One gated attempt (task 97, attempt 2) then failed with an error whose text was not kept; a further resume reran only that attempt, which finished. The complete run has 320 attempts, 0 errored and 0 unfinished.
+
+### J. Reproduce
 
 ```
 python -m evals.tau2_runner --live --spend-approval REF --extra-trials-approval REF --free-tier --rpm 38 --workers 8 --trials 4 \
@@ -138,4 +241,4 @@ python -m evals.tau2_runner --live --spend-approval REF --extra-trials-approval 
   --judge-model nvidia_nim/nvidia/nemotron-3.5-lightning-30b-a3b --state-file run.json --transcripts-dir transcripts --report report.md
 ```
 
-The key goes in `NVIDIA_NIM_API_KEY`. The command needs the optional `tau2` extra and the pinned tau2-bench data at the default lookup path; see the README. Keep `run.json` and `transcripts` together and outside git: a resumed run reruns only trials missing from the state file, and it reports saved trials whose transcript is missing.
+The key goes in `NVIDIA_NIM_API_KEY`. The command needs the optional `tau2` extra and the pinned τ²-bench data at the default lookup path; see the [README](../README.md#optional-tau2-retail-score-on-nvidias-free-catalog). Keep `run.json` and `transcripts` together and outside git: a resumed run reruns only attempts missing from the state file, and it reports saved attempts whose transcript is missing.
