@@ -135,7 +135,8 @@ def test_card_and_email_text_in_tool_arguments_is_masked_in_the_replay_file(tmp_
                                call("request_handoff", {"reason": "Customer requested manual review"})])
     run_case0(tmp_path, model, store, recorder)
     saved = json.loads((tmp_path / "replays" / f"{CASE0_ID}.replay.json").read_text(encoding="utf-8"))
-    assert saved["actions"][0]["arguments"] == {"category": "•••• 1111 [REDACTED_EMAIL]"}
+    # A string the shop never returned is replaced outright, which is stricter than masking its card and email text.
+    assert saved["actions"][0]["arguments"] == {"category": "<other>"}
 
 
 def test_missing_token_counts_do_not_crash_a_paid_call(tmp_path: Path) -> None:

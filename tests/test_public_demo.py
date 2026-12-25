@@ -158,7 +158,8 @@ def test_the_hosted_entry_point_starts_with_a_malformed_inherited_tracing_endpoi
     assert "url-secret-9" not in done.stdout + done.stderr
 
 
-def test_writes_and_new_sandboxes_are_rate_limited_per_address(tmp_path: Path) -> None:
+def test_writes_and_new_sandboxes_are_rate_limited_per_address(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("EXCHANGE_REPLAY_BEHIND_PROXY", "1")
     clock = FakeClock()
     app = PublicDemoApp(tmp_path, DemoLimits(writes_per_minute=3, new_sandboxes_per_ip_per_minute=2), clock=clock)
     client = _visitor(app)
@@ -170,7 +171,8 @@ def test_writes_and_new_sandboxes_are_rate_limited_per_address(tmp_path: Path) -
 
     assert TestClient(app).get("/").status_code == 200
     assert TestClient(app).get("/").status_code == 429
-    other = {"X-Forwarded-For": "203.0.113.7"}
+    # The left entries are the caller's own; the proxy appended the last.
+    other = {"X-Forwarded-For": "198.51.100.5, 203.0.113.7"}
     assert TestClient(app).get("/", headers=other).status_code == 200
 
     clock.now += 60

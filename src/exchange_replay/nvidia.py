@@ -24,6 +24,8 @@ OUTPUT_TOKEN_CAP = 1024
 REQUEST_TIMEOUT_SECONDS = 60.0
 # The free account allows 40 calls a minute; the demo keeps ten below it for other users of the same key.
 MAX_CALLS_PER_MINUTE = 30
+# Case 0 takes about 12 model calls and at most 14 under the 12-read budget; every HTTP dispatch, retries included, counts.
+MAX_RUN_DISPATCHES = 14
 RETRY_PAUSES = (5.0, 15.0)
 
 
@@ -63,6 +65,7 @@ class NvidiaChat:
         api_key: str | None = None,
         transport: httpx.BaseTransport | None = None,
         retry_pauses: tuple[float, ...] = RETRY_PAUSES,
+        max_dispatches: int | None = None,
     ) -> None:
         if model not in ALLOWED_MODELS:
             raise ValueError("Only the allow-listed NVIDIA model can be used")
@@ -72,6 +75,8 @@ class NvidiaChat:
         self.model = model
         self.pacer = pacer
         self._retry_pauses = retry_pauses
+        self._max_dispatches = max_dispatches
+        self.dispatches = 0
         self._client = httpx.Client(
             base_url=NVIDIA_BASE_URL, transport=transport, timeout=REQUEST_TIMEOUT_SECONDS,
             headers={"Authorization": f"Bearer {key}"},
@@ -92,6 +97,9 @@ class NvidiaChat:
             "temperature": 0, "max_tokens": OUTPUT_TOKEN_CAP,
         }
         for attempt in range(len(self._retry_pauses) + 1):
+            if self._max_dispatches is not None and self.dispatches >= self._max_dispatches:
+                raise ProviderError("failed") from None
+            self.dispatches += 1
             self.pacer.wait()
             try:
                 response = self._client.post("/chat/completions", json=payload)

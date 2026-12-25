@@ -34,7 +34,7 @@ from exchange_replay.fixtures.case0 import (
     THERM_ORIGINAL,
 )
 from exchange_replay.live_runs import LiveRuns, live_runs_from_env
-from exchange_replay.nvidia import NVIDIA_KEY_ENV, NvidiaChat
+from exchange_replay.nvidia import MAX_CALLS_PER_MINUTE, NVIDIA_KEY_ENV, NvidiaChat
 from exchange_replay.public_demo import create_public_app
 from tests.test_guided_page import _current, _press
 from tests.test_live_driver import seeded
@@ -103,6 +103,11 @@ def local_app(tmp_path: Path, live: LiveRuns, monkeypatch: pytest.MonkeyPatch) -
     monkeypatch.setenv("EXCHANGE_REPLAY_DATA_DIR", str(tmp_path / "data"))
     app = create_app(db_path=tmp_path / "ex.db", checkpoint_db_path=tmp_path / "ck.db", driver=ScriptedNoKeyDriver(), live=live)
     return TestClient(app, base_url="http://testserver")
+
+
+def from_peer(client: TestClient, ip: str) -> TestClient:
+    """The same app reached from another socket address, with its own cookies."""
+    return TestClient(client.app, base_url="http://testserver", client=(ip, 50000))
 
 
 def sign_in(client: TestClient, passcode: str = PASSCODE) -> httpx.Response:
@@ -182,10 +187,10 @@ def test_each_visitor_gets_three_runs_and_the_day_gets_twenty_five(tmp_path: Pat
     day = LiveRuns(tmp_path / "live2", access="public", chat_factory=live._chat_factory, calls_per_minute=60000)
     client2 = local_app(tmp_path, day, monkeypatch)
     for visitor in range(25):
-        resp = client2.post("/live/runs", headers={**ORIGIN, "X-Forwarded-For": f"203.0.113.{visitor}"})
+        resp = from_peer(client2, f"203.0.113.{visitor}").post("/live/runs", headers=ORIGIN)
         assert resp.status_code == 202, resp.text
         stream(client2, resp.json()["run_id"])
-    over = client2.post("/live/runs", headers={**ORIGIN, "X-Forwarded-For": "203.0.113.200"})
+    over = from_peer(client2, "203.0.113.200").post("/live/runs", headers=ORIGIN)
     assert over.status_code == 429 and over.json()["code"] == "daily_cap"
 
 
@@ -237,7 +242,7 @@ def test_a_per_minute_429_is_retried_on_the_shared_pacer(tmp_path: Path, monkeyp
 
 
 def test_calls_are_paced_at_thirty_a_minute_by_default(tmp_path: Path) -> None:
-    assert LiveRuns(tmp_path, access="public")._pacer.rpm == 30
+    assert LiveRuns(tmp_path, access="public")._pacer.rpm == MAX_CALLS_PER_MINUTE
 
 
 def test_only_the_allow_listed_model_can_be_called() -> None:
@@ -263,15 +268,18 @@ def test_a_right_passcode_sets_a_two_hour_strict_cookie_and_other_addresses_are_
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     client = local_app(tmp_path, manager(tmp_path, Provider(tmp_path)), monkeypatch)
+    guesser = from_peer(client, "198.51.100.9")
     for n in range(5):
-        client.post("/live/login", data={"passcode": f"x{n}"}, headers={**ORIGIN, "X-Forwarded-For": "198.51.100.9"})
+        guesser.post("/live/login", data={"passcode": f"x{n}"}, headers=ORIGIN)
+    assert sign_in(guesser).status_code == 429
 
-    ok = client.post("/live/login", data={"passcode": PASSCODE}, headers={**ORIGIN, "X-Forwarded-For": "198.51.100.10"})
+    other = from_peer(client, "198.51.100.10")
+    ok = sign_in(other)
 
     cookie = ok.headers["set-cookie"]
     assert ok.status_code == 200
     assert "HttpOnly" in cookie and "SameSite=strict" in cookie and "Max-Age=7200" in cookie
-    assert client.get("/live/status").json()["presenter"] is True
+    assert other.get("/live/status").json()["presenter"] is True
 
 
 def test_the_presenter_cookie_expires_after_two_hours(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -287,14 +295,24 @@ def test_the_presenter_cookie_expires_after_two_hours(tmp_path: Path, monkeypatc
     assert client.post("/live/runs", headers=ORIGIN).status_code == 403
 
 
-def test_a_visitor_without_the_cookie_cannot_read_a_runs_stream(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    client = local_app(tmp_path, manager(tmp_path, Provider(tmp_path)), monkeypatch)
+def test_another_page_can_find_and_watch_the_active_run_but_not_start_one(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    provider = Provider(tmp_path)
+    provider.hold.clear()
+    client = local_app(tmp_path, manager(tmp_path, provider), monkeypatch)
     sign_in(client)
     run_id = client.post("/live/runs", headers=ORIGIN).json()["run_id"]
-    stream(client, run_id)  # lets the run end before the test does
-    client.cookies.clear()
+    assert provider.reached.wait(10)
+    watcher = from_peer(client, "198.51.100.77")
 
-    assert client.get(f"/live/runs/{run_id}/events").status_code == 404
+    status = watcher.get("/live/status").json()
+    page = watcher.get("/").text
+    provider.hold.set()
+    watched = stream(watcher, run_id)
+
+    assert status["active_run_id"] == run_id and status["can_start"] is False
+    assert f'data-active-run="{run_id}"' in page
+    assert watched[-1][0] == "finished" and watched[0][0] == "started"
+    assert watcher.post("/live/runs", headers=ORIGIN).status_code == 403
 
 
 def test_env_decides_where_live_runs_exist(tmp_path: Path) -> None:
@@ -374,8 +392,8 @@ def test_public_replay_plays_the_latest_live_run_through_the_nine_steps(tmp_path
 
     visitor = TestClient(host, follow_redirects=False)
     page = visitor.get(f"/?case_id={CASE0_ID}").text
-    assert "Replay of the latest live run" in page
-    assert "Run case 0 live" not in page and "Presenter passcode" in page
+    assert "Story replays a saved live run" in page
+    assert "data-live-start" not in page and "Presenter passcode" in page
     assert visitor.post("/live/runs", headers=ORIGIN).status_code == 403
     sandbox = next(iter(host.pool._sandboxes.values())).app
     assert sandbox.state.runner.driver.name == "recorded-live-replay"
@@ -407,3 +425,210 @@ def test_the_page_offers_live_only_where_the_server_can_run_it(tmp_path: Path, m
     assert "data-live-login" in visitor_page and "data-live-start" not in visitor_page
     assert "data-live-start" in presenter_page and "nemotron-3.5-lightning-30b-a3b" in presenter_page
     assert NVIDIA_KEY_ENV not in presenter_page and CANARY not in presenter_page
+
+
+def kept_workdirs(monkeypatch: pytest.MonkeyPatch) -> list[Path]:
+    kept: list[Path] = []
+    monkeypatch.setattr(live_runs.shutil, "rmtree", lambda path, **_: kept.append(Path(path)))
+    return kept
+
+
+def test_a_model_written_argument_in_a_successful_run_never_reaches_the_stream_the_replay_or_the_spans(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """EXR-42 review: the stream and saved replay show only strings the shop returned."""
+    kept = kept_workdirs(monkeypatch)
+    provider = Provider(tmp_path)
+    injected = f"call-me-at-555-0100 {CANARY}"
+    provider.script = provider.script[:3] + [("search_catalog", {"category": injected})] + provider.script[3:]
+    client = local_app(tmp_path, manager(tmp_path, provider, access="public"), monkeypatch)
+
+    events = run_to_end(client)
+
+    assert events[-1][0] == "finished"
+    shown = [d for name, d in events if name == "step" and d.get("tool") == "search_catalog"]
+    assert shown[0]["arguments"] == {"category": "<other>"}
+    surfaces = [json.dumps(events)] + [p.read_text() for p in (tmp_path / "live").rglob("*.json")]
+    for workdir in (p for p in kept if p.name.startswith("exr-live-")):
+        surfaces.append(json.dumps(ExchangeStore(workdir / "exchange.db").get_trace_spans(CASE0_ID), default=str))
+    assert len(surfaces) >= 3
+    for surface in surfaces:
+        assert "555-0100" not in surface and CANARY not in surface
+
+
+def test_every_http_dispatch_counts_against_the_fourteen_call_budget(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """EXR-42 review: retries count, so a run makes at most 14 provider requests."""
+    provider = Provider(tmp_path)
+    answered = provider.__call__
+    attempts: dict[int, int] = {}
+
+    def two_rejections_per_call(request: httpx.Request) -> httpx.Response:
+        index = (len(json.loads(request.content)["messages"]) - 2) // 2
+        attempts[index] = attempts.get(index, 0) + 1
+        if attempts[index] <= 2:
+            provider.requests.append(request)
+            return httpx.Response(429, text="Too many requests, slow down")
+        return answered(request)
+
+    live = manager(tmp_path, provider, access="public")
+    live._chat_factory = lambda pacer: NvidiaChat(
+        pacer=pacer, api_key=CANARY, transport=httpx.MockTransport(two_rejections_per_call),
+        retry_pauses=(0.0, 0.0), max_dispatches=14,
+    )
+    client = local_app(tmp_path, live, monkeypatch)
+
+    events = run_to_end(client)
+
+    assert events[-1][0] == "stopped" and events[-1][1]["reason"] == "model_error"
+    assert len(provider.requests) == 14
+
+
+def test_a_run_that_cannot_set_up_frees_the_slot_and_says_so(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """EXR-42 review: a failure before the worker's cleanup must not leave the one run slot taken."""
+    live = manager(tmp_path, Provider(tmp_path), access="public")
+    client = local_app(tmp_path, live, monkeypatch)
+
+    def no_space(**_: Any) -> str:
+        raise OSError("disk full")
+
+    monkeypatch.setattr(live_runs.tempfile, "mkdtemp", no_space)
+    events = run_to_end(client)
+    assert events[-1][0] == "stopped" and events[-1][1]["reason"] == "failed" and "disk full" not in json.dumps(events)
+    assert client.get("/live/status").json()["busy"] is False
+    monkeypatch.undo()
+
+    def no_thread(self: threading.Thread) -> None:
+        raise RuntimeError("no threads")
+
+    monkeypatch.setattr(threading.Thread, "start", no_thread)
+    with pytest.raises(live_runs.LiveRefused) as refused:
+        live.start("192.0.2.1", None)
+    assert refused.value.status == 503 and refused.value.code == "not_started"
+    assert live.page_state(None)["busy"] is False
+
+
+def test_dispatches_stay_at_thirty_in_any_sixty_seconds_including_retries() -> None:
+    """The ask: 30 model calls a minute. Dispatch times come from a fake clock the pacer and the client share."""
+    from langchain_core.messages import HumanMessage
+
+    now = [0.0]
+    dispatched: list[float] = []
+
+    def advance(seconds: float) -> None:
+        now[0] += seconds
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        dispatched.append(now[0])
+        if len(dispatched) == 40:
+            return httpx.Response(429, text="Too many requests, slow down")
+        return httpx.Response(200, json=completion("get_policy_rules", {}))
+
+    chat = NvidiaChat(pacer=live_runs.RatePacer(MAX_CALLS_PER_MINUTE, clock=lambda: now[0], sleep=advance), api_key=CANARY,
+                      transport=httpx.MockTransport(handler))
+    for _ in range(90):
+        chat.invoke([HumanMessage("hi")])
+
+    assert len(dispatched) == 91, "the rejected call is retried once and counted"
+    for at in dispatched:
+        assert sum(1 for other in dispatched if at - 60.0 < other <= at) <= 30
+    assert dispatched[-1] >= 150, "ninety paced calls take about three minutes"
+
+
+def test_a_long_recorded_run_still_leaves_the_story_its_recovery_reads(tmp_path: Path) -> None:
+    """EXR-42 review: eleven recorded reads must not starve the scripted recovery of the shared 12-read budget."""
+    provider = Provider(tmp_path)
+    s = provider.script
+    provider.script = s[:5] + [s[3], s[4], s[2], ("get_variant_availability", {"variant_id": KBD_NO_BACKLIGHT}),
+                               ("get_variant_availability", {"variant_id": THERM_GOOGLE}),
+                               ("get_variant_availability", {"variant_id": KBD_WHITE_BACKLIGHT}), s[5]]
+    host = create_public_app(tmp_path / "host", live=manager(tmp_path, provider))
+    presenter = TestClient(host, base_url="http://testserver")
+    sign_in(presenter)
+    finished = run_to_end(presenter)[-1][1]
+    assert finished["model_calls"] == 12 and finished["plays_in_replay"] is True
+
+    visitor = TestClient(host, follow_redirects=False)
+    for _ in range(8):
+        _press(visitor)
+
+    assert _current(visitor) == "Committed once"
+    assert visitor.get(f"/api/cases/{CASE0_ID}").json()["receipt"] is not None
+    host.pool.close_all()
+
+
+def test_a_story_pins_the_saved_run_when_it_starts_and_a_sandbox_opened_earlier_still_plays_it(tmp_path: Path) -> None:
+    """EXR-42 review: pick one source per story, name it in the pill, and keep it after a newer run."""
+    host = create_public_app(tmp_path / "host", live=manager(tmp_path, Provider(tmp_path)))
+    early = TestClient(host, follow_redirects=False)
+    assert "Scripted no-key replay" in early.get(f"/?case_id={CASE0_ID}").text
+    presenter = TestClient(host, base_url="http://testserver")
+    sign_in(presenter)
+    run_to_end(presenter)
+    assert "Story replays a saved live run" in early.get(f"/?case_id={CASE0_ID}").text
+
+    _press(early)
+    sandbox = next(iter(host.pool._sandboxes.values())).app
+    pinned = sandbox.state.runner.driver.source(CASE0_ID)
+    run_to_end(presenter)
+
+    assert pinned[0] == "live"
+    assert sandbox.state.runner.driver.source(CASE0_ID) == pinned
+    host.pool.close_all()
+
+
+def test_the_latest_run_view_shows_a_run_the_story_cannot_play(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The captain chose a separate latest-run view beside the guided story."""
+    provider = Provider(tmp_path, propose=(KBD_WHITE_BACKLIGHT, THERM_GOOGLE))
+    client = local_app(tmp_path, manager(tmp_path, provider, access="public"), monkeypatch)
+    assert client.get("/live/latest").status_code == 404
+
+    run_to_end(client)
+    latest = client.get("/live/latest").json()
+
+    assert latest["outcome"] == "proposal_ready" and latest["plays_in_story"] is False
+    assert [a["type"] for a in latest["actions"]] == ["tool"] * 5 + ["propose"]
+    assert latest["actions"][5]["pairs"][0]["new_item_id"] == KBD_WHITE_BACKLIGHT
+    assert 'data-mode="latest"' in client.get("/").text
+
+
+def test_local_api_docs_keep_their_own_assets_while_the_page_gets_the_policy(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """EXR-42 review: the page's policy must not break /docs, which loads assets from a CDN."""
+    client = local_app(tmp_path, manager(tmp_path, Provider(tmp_path)), monkeypatch)
+
+    assert "content-security-policy" not in client.get("/docs").headers
+    assert "connect-src 'self'" in client.get("/").headers["content-security-policy"]
+
+
+def test_forwarding_headers_count_only_behind_the_host_proxy(monkeypatch: pytest.MonkeyPatch) -> None:
+    """EXR-42 review: one trusted entry, the last, and none at all on a direct request."""
+    scope = {"headers": [(b"x-forwarded-for", b"6.6.6.6, 203.0.113.9")], "client": ("192.0.2.1", 1234)}
+    monkeypatch.delenv(live_runs.PROXY_ENV, raising=False)
+    assert live_runs.client_ip(scope) == "192.0.2.1"
+    monkeypatch.setenv(live_runs.PROXY_ENV, "1")
+    assert live_runs.client_ip(scope) == "203.0.113.9"
+
+
+def test_the_nvidia_model_comes_from_the_shared_factory(monkeypatch: pytest.MonkeyPatch) -> None:
+    """EXR-42 review: build_chat_model is the one model-selection path, and keeps the one-model allow-list."""
+    from exchange_replay.agent.live import LiveConfigurationError, build_chat_model
+
+    pacer = live_runs.RatePacer(30)
+    monkeypatch.delenv(NVIDIA_KEY_ENV, raising=False)
+    with pytest.raises(LiveConfigurationError, match="NOT RUN"):
+        build_chat_model("nvidia", "nvidia/nemotron-3.5-lightning-30b-a3b", pacer=pacer)
+    monkeypatch.setenv(NVIDIA_KEY_ENV, CANARY)
+    chat = build_chat_model("nvidia", "nvidia/nemotron-3.5-lightning-30b-a3b", pacer=pacer, max_dispatches=14)
+    assert isinstance(chat, NvidiaChat) and chat.pacer is pacer
+    with pytest.raises(LiveConfigurationError):
+        build_chat_model("nvidia", "meta/llama-3.1-405b-instruct", pacer=pacer)
+    chat.close()
+
+
+def test_a_local_app_does_not_promise_the_story_plays_the_latest_run(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """EXR-42 review: the panel promises latest playback only where the story can pin a saved run."""
+    client = local_app(tmp_path, manager(tmp_path, Provider(tmp_path)), monkeypatch)
+    sign_in(client)
+
+    page = client.get("/").text
+
+    assert "The story plays the latest one" not in page and "Latest run button shows it" in page

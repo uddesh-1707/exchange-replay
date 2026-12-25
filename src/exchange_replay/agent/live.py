@@ -37,6 +37,7 @@ PROVIDER_KEY_VARS = {
     "anthropic": "ANTHROPIC_API_KEY",
     "openai": "OPENAI_API_KEY",
     "google_genai": "GOOGLE_API_KEY",
+    "nvidia": "NVIDIA_NIM_API_KEY",
 }
 
 SYSTEM_PROMPT = (
@@ -188,7 +189,8 @@ class LiveToolCallingDriver:
             if span is not None:
                 self._annotate_span(span, case_id, step, action, outcome, latency_ms, usage)
         if self.recorder is not None:
-            self.recorder.record(context, action, step=step, outcome=outcome, usage=usage)
+            self.recorder.record(context, action, step=step, outcome=outcome, usage=usage,
+                                 observed=observed_strings(observations))
         return action
 
     def _annotate_span(self, span: Any, case_id: str, step: int, action: dict[str, Any], outcome: str,
@@ -206,14 +208,45 @@ class LiveToolCallingDriver:
             span.set_attribute("guard.outcome", outcome)
 
 
-def _redact_action(context: dict[str, Any], action: dict[str, Any], outcome: str) -> dict[str, Any]:
-    """Keep only the chosen action; ids that name the customer or order become placeholders."""
+OTHER_VALUE = "<other>"
+
+
+def observed_strings(observations: list[dict[str, Any]]) -> set[str]:
+    """Every string the shop returned so far; a model's argument is shown only when it repeats one of them."""
+    found: set[str] = set()
+
+    def walk(value: Any) -> None:
+        if isinstance(value, str):
+            found.add(value)
+        elif isinstance(value, dict):
+            for item in value.values():
+                walk(item)
+        elif isinstance(value, list):
+            for item in value:
+                walk(item)
+
+    for obs in observations:
+        walk(obs["result"])
+    return found
+
+
+def _redact_action(context: dict[str, Any], action: dict[str, Any], outcome: str,
+                   observed: set[str] | None = None) -> dict[str, Any]:
+    """Keep only the chosen action; ids that name the customer or order become placeholders.
+
+    With ``observed`` (the strings the shop returned), any other string a model wrote becomes a fixed label, so
+    model-written text reaches neither the stream nor the saved replay.
+    """
     def mask(value: Any) -> Any:
         if value == context["customer_id"]:
             return CUSTOMER_PLACEHOLDER
         if value == context["order_id"]:
             return ORDER_PLACEHOLDER
-        return scrub_text(value) if isinstance(value, str) else None
+        if not isinstance(value, str):
+            return None
+        if observed is not None and value not in observed:
+            return OTHER_VALUE
+        return scrub_text(value)
 
     if outcome == "refused":
         return {"type": "tool", "name": REFUSED, "arguments": {}}
@@ -240,13 +273,13 @@ class ReplayRecorder:
         self._runs: dict[str, dict[str, Any]] = {}
 
     def record(self, context: dict[str, Any], action: dict[str, Any], *, step: int, outcome: str,
-               usage: dict[str, Any]) -> None:
+               usage: dict[str, Any], observed: set[str] | None = None) -> None:
         case_id = context["case_id"]
         run = self._runs.setdefault(case_id, {
             "schema": REPLAY_SCHEMA, "case_id": case_id, "provider": self.provider, "model": self.model,
             "actions": [], "input_tokens": 0, "output_tokens": 0,
         })
-        run["actions"].append(_redact_action(context, action, outcome))
+        run["actions"].append(_redact_action(context, action, outcome, observed))
         run["input_tokens"] += int(usage.get("input_tokens") or 0)
         run["output_tokens"] += int(usage.get("output_tokens") or 0)
         self.directory.mkdir(parents=True, exist_ok=True)
@@ -289,39 +322,114 @@ class RecordedReplayDriver:
         return raw
 
 
-class LatestLiveReplayDriver:
-    """Plays a saved live run for a case's first read pass, then answers like the scripted driver.
+# The reads a proposal depends on; a recorded run's other reads, and repeats, are not played back.
+STORY_READS = frozenset({"find_customer", "get_order", "get_policy_rules", "search_catalog"})
 
-    The story's later passes read a changed shop (the stock fault), which a recording made before it cannot
-    answer; the scripted driver re-reads it, so the nine steps still finish.
+
+class PinnedLiveReplayDriver:
+    """Plays one saved live run for a case's first read pass, then answers like the scripted driver.
+
+    The saved run is chosen and copied into memory when the story's first read starts, so a presenter's later run
+    never changes a story already under way. Only the reads the proposal depends on are played, each once: the
+    story's later passes read a changed shop (the stock fault) and share the 12-read budget, so a long recording
+    must not leave the scripted recovery too few reads. Later passes use the scripted driver.
     """
 
+    name = "recorded-live-replay"
+
     def __init__(self, directory: str | Path) -> None:
-        self.name = "recorded-live-replay"
-        self._recorded = RecordedReplayDriver(directory)
+        self.directory = Path(directory)
         self._scripted = ScriptedNoKeyDriver()
         self._passes: dict[str, int] = {}
+        self._actions: dict[str, list[dict[str, Any]] | None] = {}
+        self._cursor: dict[str, int] = {}
+        self._pinned_at: dict[str, float | None] = {}
+
+    def _path(self, case_id: str) -> Path:
+        return self.directory / f"{case_id}.replay.json"
+
+    def saved_at(self, case_id: str) -> float | None:
+        """When the run this story plays was saved; before the story starts, the run it would play."""
+        path = self._path(case_id)
+        return path.stat().st_mtime if path.exists() else None
+
+    def _pin(self, case_id: str) -> None:
+        actions: list[dict[str, Any]] | None = None
+        try:
+            data = json.loads(self._path(case_id).read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            data = {}
+        if isinstance(data, dict) and data.get("schema") == REPLAY_SCHEMA and isinstance(data.get("actions"), list):
+            seen: set[str] = set()
+            actions = []
+            for action in data["actions"]:
+                if action.get("type") == "tool":
+                    key = json.dumps([action.get("name"), action.get("arguments")], sort_keys=True)
+                    if action.get("name") not in STORY_READS or key in seen:
+                        continue
+                    seen.add(key)
+                actions.append(action)
+        self._actions[case_id] = actions
+        self._cursor[case_id] = 0
+        self._pinned_at[case_id] = self.saved_at(case_id)
 
     def next_action(self, context: dict[str, Any], observations: list[dict[str, Any]]) -> dict[str, Any]:
         case_id = context["case_id"]
         if not observations:
             self._passes[case_id] = self._passes.get(case_id, 0) + 1
-        if self._passes.get(case_id, 1) == 1:
-            return self._recorded.next_action(context, observations)
-        return self._scripted.next_action(context, observations)
+            if self._passes[case_id] == 1:
+                self._pin(case_id)
+        actions = self._actions.get(case_id)
+        if self._passes.get(case_id, 1) != 1 or actions is None:
+            return self._scripted.next_action(context, observations)
+        index = self._cursor[case_id]
+        if index >= len(actions):
+            return {"type": "handoff", "reason": "Policy requires manual review"}
+        self._cursor[case_id] = index + 1
+        raw = json.loads(json.dumps(actions[index]))
+
+        def unmask(value: Any) -> Any:
+            return {CUSTOMER_PLACEHOLDER: context["customer_id"], ORDER_PLACEHOLDER: context["order_id"]}.get(value, value)
+
+        if raw["type"] == "tool":
+            raw["arguments"] = {k: unmask(v) for k, v in raw["arguments"].items()}
+        elif raw["type"] == "propose":
+            raw["pairs"] = [{k: unmask(v) for k, v in pair.items()} for pair in raw["pairs"]]
+        return raw
+
+    def source(self, case_id: str) -> tuple[str, float | None]:
+        """``("live", saved_at)`` when this story plays a saved live run, else ``("scripted", None)``."""
+        if case_id in self._actions:
+            return ("live", self._pinned_at[case_id]) if self._actions[case_id] is not None else ("scripted", None)
+        saved = self.saved_at(case_id)
+        return ("live", saved) if saved is not None else ("scripted", None)
 
 
 class LiveConfigurationError(RuntimeError):
     """A missing key, provider or extra: its message is written here and safe to print, unlike an SDK failure's."""
 
 
-def build_chat_model(provider: str, model_name: str) -> Any:
-    """Create the chat model for one provider; the SDK reads the key from the environment."""
+def build_chat_model(provider: str, model_name: str, *, pacer: Any = None, max_dispatches: int | None = None,
+                     transport: Any = None, api_key: str | None = None) -> Any:
+    """Create the chat model for one provider; the SDK reads the key from the environment.
+
+    NVIDIA's free endpoint goes through our own paced client: pass the pacer shared by every run on the server and
+    the most HTTP dispatches this model may make.
+    """
     key_var = PROVIDER_KEY_VARS.get(provider)
     if key_var is None:
         raise LiveConfigurationError(f"Live model execution is NOT RUN (unsupported provider {provider!r})")
-    if not os.environ.get(key_var):
+    if not (api_key or os.environ.get(key_var)):
         raise LiveConfigurationError(f"Live model execution is NOT RUN ({key_var} is not set)")
+    if provider == "nvidia":
+        from exchange_replay.nvidia import MAX_CALLS_PER_MINUTE, NvidiaChat
+        from exchange_replay.pacer import RatePacer
+
+        try:
+            return NvidiaChat(pacer=pacer or RatePacer(MAX_CALLS_PER_MINUTE), model=model_name, api_key=api_key,
+                              transport=transport, max_dispatches=max_dispatches)
+        except ValueError as exc:
+            raise LiveConfigurationError(f"Live model execution is NOT RUN ({exc})") from None
     try:
         from langchain.chat_models import init_chat_model
     except ImportError as exc:

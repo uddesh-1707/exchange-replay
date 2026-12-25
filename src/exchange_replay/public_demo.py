@@ -23,10 +23,11 @@ from fastapi import FastAPI, Form, Request
 from fastapi.responses import JSONResponse, PlainTextResponse, RedirectResponse
 
 from exchange_replay.agent.graph import ScriptedNoKeyDriver
-from exchange_replay.agent.live import LatestLiveReplayDriver
+from exchange_replay.agent.live import PinnedLiveReplayDriver
 from exchange_replay.api import create_app
 from exchange_replay.domain.models import Role
 from exchange_replay.fixtures.case0 import CASE0_ID
+from exchange_replay.pacer import SlidingWindowLimiter  # noqa: F401 - re-exported for callers of this module
 from exchange_replay.live_runs import LiveRuns, client_ip, live_router, live_runs_from_env
 from exchange_replay.ui import SECURITY_HEADERS, install_security_headers, mount_static
 
@@ -45,31 +46,6 @@ class DemoLimits:
     new_sandboxes_per_minute: int = 30
     max_sandboxes: int = 25
     idle_seconds: float = 1800.0
-
-
-class SlidingWindowLimiter:
-    """Allow at most ``limit`` events per key in any ``window`` seconds."""
-
-    # Bounds memory when many addresses pass through; keys idle for a whole window carry no state.
-    _PRUNE_AT = 5000
-
-    def __init__(self, limit: int, window: float = 60.0, clock: Clock = time.monotonic) -> None:
-        self.limit = limit
-        self.window = window
-        self.clock = clock
-        self._hits: dict[str, deque[float]] = {}
-
-    def allow(self, key: str) -> bool:
-        now = self.clock()
-        if len(self._hits) > self._PRUNE_AT:
-            self._hits = {k: q for k, q in self._hits.items() if q and now - q[-1] < self.window}
-        hits = self._hits.setdefault(key, deque())
-        while hits and now - hits[0] >= self.window:
-            hits.popleft()
-        if len(hits) >= self.limit:
-            return False
-        hits.append(now)
-        return True
 
 
 @dataclass
@@ -127,9 +103,8 @@ class SandboxPool:
         return sandbox_id, sandbox
 
     def _driver(self) -> Any:
-        if self.live is not None and self.live.latest_saved_at() is not None:
-            return LatestLiveReplayDriver(self.live.latest_dir)
-        return ScriptedNoKeyDriver()
+        # Every sandbox can play the saved live run; it pins one only when its story starts reading.
+        return PinnedLiveReplayDriver(self.live.latest_dir) if self.live is not None else ScriptedNoKeyDriver()
 
     def discard(self, sandbox_id: str) -> None:
         sandbox = self._sandboxes.pop(sandbox_id, None)

@@ -186,7 +186,7 @@ Press **Start the agent**, then follow the steps in [the reviewer walkthrough](d
 | --- | --- | --- |
 | `EXCHANGE_REPLAY_DATA_DIR` | Where the SQLite databases, checkpoints and spans are kept | `.local_data` |
 | `EXCHANGE_REPLAY_DRIVER` | `scripted`, `replay` or `live` | `scripted` |
-| `EXCHANGE_REPLAY_MODEL_PROVIDER` / `EXCHANGE_REPLAY_MODEL_NAME` | Live driver model (`anthropic`, `openai`, `google_genai`) | unset |
+| `EXCHANGE_REPLAY_MODEL_PROVIDER` / `EXCHANGE_REPLAY_MODEL_NAME` | Live driver model (`anthropic`, `openai`, `google_genai`, `nvidia`) | unset |
 | `EXCHANGE_REPLAY_REPLAY_DIR` | Where live runs write redacted replays | `<data dir>/replays` |
 | `EXCHANGE_REPLAY_READ_ONLY` | `1` rejects every write, approval and fault endpoint | unset |
 | `NVIDIA_NIM_API_KEY` | Key for the page's live run on NVIDIA's free API; server environment only, never in a page, stream, span or log | unset (Live stays off) |
@@ -194,9 +194,9 @@ Press **Start the agent**, then follow the steps in [the reviewer walkthrough](d
 | `EXCHANGE_REPLAY_LIVE_PASSCODE` | The presenter passcode; sign-in is limited to 5 tries a minute per address and lasts two hours | unset |
 | `EXCHANGE_REPLAY_OTLP_ENDPOINT` | Forward redacted spans to a local Phoenix | unset (SQLite only) |
 
-The live driver reads the provider's own key (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY` or `GOOGLE_API_KEY`) from the environment and needs the `live` extra: `pip install -e ".[live]"`. Without a key it reports NOT RUN.
+The live driver reads the provider's own key (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GOOGLE_API_KEY` or `NVIDIA_NIM_API_KEY`) from the environment and needs the `live` extra: `pip install -e ".[live]"`. Without a key it reports NOT RUN.
 
-The page's **Live** button is separate from that driver. It runs one case-`0` run at a time on NVIDIA's free API, paced at 30 model calls a minute, with at most 25 runs a day, 3 per visitor, the same 12-read budget, and a stop when NVIDIA reports its daily limit. Each finished run is saved as a replay in `<data dir>/live`; the public Replay plays the latest one whose proposal fits the nine-step story.
+The page's **Live** button is separate from that driver. It runs one case-`0` run at a time on NVIDIA's free API, paced at 30 model calls a minute, with at most 25 runs a day, 3 per visitor, the same 12-read budget, and a stop when NVIDIA reports its daily limit. Each finished run is saved as a replay in `<data dir>/live`; the story plays the latest one whose proposal fits the nine steps (pinned when a visitor's story starts), and the **Latest run** button shows the newest saved run whatever it chose.
 
 ### Trace debugging
 

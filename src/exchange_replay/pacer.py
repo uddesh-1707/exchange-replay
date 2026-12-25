@@ -5,6 +5,7 @@ from __future__ import annotations
 import threading
 import time
 from collections import deque
+from collections.abc import Callable
 
 
 def is_daily_limit_error(exc: BaseException) -> bool:
@@ -19,8 +20,11 @@ class RatePacer:
     A caller reserves its dispatch time under the lock and sleeps outside it, so waiting workers do not block each
     other. `penalize` pushes every later dispatch back after a 429, which is how all workers back off together."""
 
-    def __init__(self, rpm: float = 0.0) -> None:
+    def __init__(
+        self, rpm: float = 0.0, *, clock: Callable[[], float] = time.monotonic, sleep: Callable[[float], None] = time.sleep,
+    ) -> None:
         self.rpm = float(rpm)
+        self._clock, self._sleep = clock, sleep
         self._times: deque[float] = deque()
         self._lock = threading.Lock()
         self._not_before = 0.0
@@ -30,7 +34,7 @@ class RatePacer:
         if self.rpm <= 0:
             return
         with self._lock:
-            now = time.monotonic()
+            now = self._clock()
             # Dispatches are spread evenly rather than sent in a burst: NVIDIA answered 429 to 16 calls sent in about three
             # seconds, well inside its per-minute limit.
             at = max(now, self._not_before, self._times[-1] + 60.0 / self.rpm if self._times else 0.0)
@@ -40,13 +44,13 @@ class RatePacer:
                 at = max(at, self._times[-int(self.rpm)] + 60.0 + 0.05)
             self._times.append(at)
             self.schedule.append(at)
-        delay = at - time.monotonic()
+        delay = at - self._clock()
         if delay > 0:
-            time.sleep(delay)
+            self._sleep(delay)
 
     def penalize(self, seconds: float) -> None:
         with self._lock:
-            self._not_before = max(self._not_before, time.monotonic() + seconds)
+            self._not_before = max(self._not_before, self._clock() + seconds)
 
     def peak_per_minute(self) -> int:
         """The most dispatches that fell inside any 60-second window: the figure to hold against the account's limit."""
@@ -57,3 +61,34 @@ class RatePacer:
                 lo += 1
             peak = max(peak, hi - lo + 1)
         return peak
+
+
+class SlidingWindowLimiter:
+    """Allow at most ``limit`` events per key in any ``window`` seconds."""
+
+    # Bounds memory when many addresses pass through; keys idle for a whole window carry no state.
+    _PRUNE_AT = 5000
+
+    def __init__(self, limit: int, window: float = 60.0, clock: Callable[[], float] = time.monotonic) -> None:
+        self.limit = limit
+        self.window = window
+        self.clock = clock
+        self._hits: dict[str, deque[float]] = {}
+        # Sign-in and request checks arrive on worker threads.
+        self._lock = threading.Lock()
+
+    def allow(self, key: str) -> bool:
+        with self._lock:
+            return self._allow(key)
+
+    def _allow(self, key: str) -> bool:
+        now = self.clock()
+        if len(self._hits) > self._PRUNE_AT:
+            self._hits = {k: q for k, q in self._hits.items() if q and now - q[-1] < self.window}
+        hits = self._hits.setdefault(key, deque())
+        while hits and now - hits[0] >= self.window:
+            hits.popleft()
+        if len(hits) >= self.limit:
+            return False
+        hits.append(now)
+        return True

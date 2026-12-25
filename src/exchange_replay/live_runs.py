@@ -29,13 +29,15 @@ from fastapi import APIRouter, Form, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 
 from exchange_replay.agent.graph import ExchangeWorkflowRunner
-from exchange_replay.agent.live import LiveToolCallingDriver, ReplayRecorder, _redact_action
+from exchange_replay.agent.live import (
+    LiveToolCallingDriver, ReplayRecorder, _redact_action, build_chat_model, observed_strings,
+)
 from exchange_replay.domain.db import ExchangeStore
 from exchange_replay.fixtures.case0 import (
     CASE0_ID, CASE0_PREFERENCES, KBD_NO_BACKLIGHT, KBD_ORIGINAL, THERM_GOOGLE, THERM_ORIGINAL, seed_case0,
 )
-from exchange_replay.nvidia import MAX_CALLS_PER_MINUTE, NVIDIA_KEY_ENV, NVIDIA_MODEL, NvidiaChat
-from exchange_replay.pacer import RatePacer
+from exchange_replay.nvidia import MAX_CALLS_PER_MINUTE, MAX_RUN_DISPATCHES, NVIDIA_KEY_ENV, NVIDIA_MODEL, NvidiaChat
+from exchange_replay.pacer import RatePacer, SlidingWindowLimiter
 from exchange_replay.tracing import TraceManager
 
 ACCESS_ENV = "EXCHANGE_REPLAY_LIVE_ACCESS"
@@ -65,35 +67,23 @@ class LiveRefused(Exception):
         self.status, self.code, self.message = status, code, message
 
 
+PROXY_ENV = "EXCHANGE_REPLAY_BEHIND_PROXY"
+
+
 def client_ip(scope: dict[str, Any]) -> str:
-    # Hosts such as Render terminate TLS and pass the visitor's address as the first X-Forwarded-For entry.
-    for name, value in scope.get("headers", []):
-        if name == b"x-forwarded-for":
-            first = value.decode("latin-1").split(",")[0].strip()
-            if first:
-                return first
+    """The visitor's address: the socket peer, or, behind the host's one proxy, the entry that proxy appended.
+
+    Entries to the left of the last one are written by the caller, so they are never used; without the proxy
+    setting the header is ignored altogether.
+    """
+    if os.environ.get(PROXY_ENV) == "1":
+        for name, value in scope.get("headers", []):
+            if name == b"x-forwarded-for":
+                last = value.decode("latin-1").split(",")[-1].strip()
+                if last:
+                    return last
     client = scope.get("client")
     return client[0] if client else "unknown"
-
-
-class _Attempts:
-    """At most ``limit`` events per key in any ``window`` seconds."""
-
-    def __init__(self, limit: int, window: float, clock: Callable[[], float]) -> None:
-        self.limit, self.window, self.clock = limit, window, clock
-        self._hits: dict[str, list[float]] = {}
-        self._lock = threading.Lock()
-
-    def allow(self, key: str) -> bool:
-        now = self.clock()
-        with self._lock:
-            hits = [t for t in self._hits.get(key, []) if now - t < self.window]
-            if len(hits) >= self.limit:
-                self._hits[key] = hits
-                return False
-            hits.append(now)
-            self._hits[key] = hits
-            return True
 
 
 @dataclass
@@ -123,8 +113,8 @@ class _StreamingDriver:
     def next_action(self, context: dict[str, Any], observations: list[dict[str, Any]]) -> dict[str, Any]:
         for obs in observations[self._read_seen:]:
             ok = not (isinstance(obs["result"], dict) and "error" in obs["result"])
-            self.run.push("read", {"tool": obs["name"], "ok": ok})
-        self._read_seen = len(observations)
+            self.run.push("read", {"tool": obs["name"], "ok": ok, "reads_used": self._read_seen + 1})
+            self._read_seen += 1
         started = time.perf_counter()
         action = self.inner.next_action(context, observations)
         outcome = self.inner.last_outcome or "ok"
@@ -132,7 +122,7 @@ class _StreamingDriver:
             self.stop_reason = "daily_limit"
         elif outcome == "model_error":
             self.stop_reason = "model_error"
-        shown = _redact_action(context, action, outcome)
+        shown = _redact_action(context, action, outcome, observed_strings(observations))
         step: dict[str, Any] = {
             "n": self.inner.model_calls, "kind": "read" if shown["type"] == "tool" else shown["type"],
             "outcome": outcome, "latency_ms": round((time.perf_counter() - started) * 1000),
@@ -169,11 +159,13 @@ class LiveRuns:
         self.root = Path(root)
         self.access = access
         self._passcode_digest = hashlib.sha256((passcode or "").encode()).digest()
-        self._chat_factory = chat_factory or (lambda pacer: NvidiaChat(pacer=pacer))
+        self._chat_factory = chat_factory or (
+            lambda pacer: build_chat_model("nvidia", NVIDIA_MODEL, pacer=pacer, max_dispatches=MAX_RUN_DISPATCHES)
+        )
         self._clock = clock
         self._runs_per_day, self._runs_per_visitor = runs_per_day, runs_per_visitor
         self._pacer = RatePacer(calls_per_minute)
-        self._logins = _Attempts(LOGIN_TRIES_PER_MINUTE, 60.0, clock)
+        self._logins = SlidingWindowLimiter(LOGIN_TRIES_PER_MINUTE, 60.0, clock)
         self._lock = threading.Lock()
         self._active: LiveRun | None = None
         self._runs: OrderedDict[str, LiveRun] = OrderedDict()
@@ -191,6 +183,25 @@ class LiveRuns:
     def latest_saved_at(self) -> float | None:
         path = self.latest_dir / f"{CASE0_ID}.replay.json"
         return path.stat().st_mtime if path.exists() else None
+
+    def latest_run(self) -> dict[str, Any] | None:
+        """The newest saved live run, whatever it chose, as the redacted actions it recorded."""
+        history = self.root / "history"
+        files = sorted(history.glob("*.replay.json"), key=lambda f: f.stat().st_mtime) if history.exists() else []
+        for path in reversed(files):
+            try:
+                data = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            actions = data.get("actions")
+            if isinstance(actions, list) and actions:
+                last = actions[-1].get("type")
+                return {
+                    "saved_at": path.stat().st_mtime, "model": data.get("model"), "actions": actions,
+                    "outcome": "proposal_ready" if last == "propose" else "manual_handoff",
+                    "plays_in_story": self.latest_saved_at() is not None and self.latest_saved_at() >= path.stat().st_mtime,
+                }
+        return None
 
     def _today(self) -> str:
         return datetime.fromtimestamp(self._clock(), timezone.utc).strftime("%Y-%m-%d")
@@ -233,6 +244,7 @@ class LiveRuns:
         return {
             "enabled": True, "access": self.access, "presenter": self.is_presenter(token),
             "can_start": self.may_start(token), "paused": paused, "busy": self._active is not None,
+            "active_run_id": self._active.run_id if self._active is not None and not self._active.done else None,
             "model": NVIDIA_MODEL, "runs_left_today": left, "latest_saved_at": self.latest_saved_at(),
         }
 
@@ -253,7 +265,15 @@ class LiveRuns:
             self._runs[run.run_id] = run
             while len(self._runs) > KEPT_RUNS:
                 self._runs.popitem(last=False)
-        threading.Thread(target=self._execute, args=(run, chat), daemon=True).start()
+        try:
+            threading.Thread(target=self._execute, args=(run, chat), daemon=True).start()
+        except Exception:  # noqa: BLE001 - no thread means no run: free the slot and say so, never leave it reserved
+            run.push("stopped", {"reason": "failed", "message": STOP_MESSAGES["failed"]})
+            run.done = True
+            with self._lock:
+                self._active = None
+            chat.close()
+            raise LiveRefused(503, "not_started", STOP_MESSAGES["failed"]) from None
         return run
 
     def _refusal(self, visitor: str) -> LiveRefused | None:
@@ -271,9 +291,10 @@ class LiveRuns:
         return self._runs.get(run_id)
 
     def _execute(self, run: LiveRun, chat: NvidiaChat) -> None:
-        workdir = Path(tempfile.mkdtemp(prefix="exr-live-", dir=self.root))
+        workdir: Path | None = None
         closers: list[Callable[[], None]] = [chat.close]
         try:
+            workdir = Path(tempfile.mkdtemp(prefix="exr-live-", dir=self.root))
             store = ExchangeStore(workdir / "exchange.db")
             seed_case0(store)
             tracer = TraceManager(store=store, otlp_endpoint="")
@@ -300,7 +321,7 @@ class LiveRuns:
             run.saved = self._save_replay(workdir / "replay" / f"{CASE0_ID}.replay.json", run.run_id, promote=fits_story)
             run.push("finished", {
                 "outcome": "proposal_ready" if proposal else "manual_handoff",
-                "model_calls": inner.model_calls, "replay_saved": run.saved, "plays_in_replay": run.saved and fits_story,
+                "model_calls": inner.model_calls, "provider_calls": chat.dispatches, "replay_saved": run.saved, "plays_in_replay": run.saved and fits_story,
                 "refund_cents": proposal["refund_cents"] if proposal else None,
                 "pairs": [{"old": p["old_title"], "new": p["new_title"]} for p in proposal["item_pairs"]] if proposal else [],
             })
@@ -312,7 +333,8 @@ class LiveRuns:
                     closer()
                 except Exception:  # noqa: BLE001 - closing a half-built run must not hide the run's own result
                     pass
-            shutil.rmtree(workdir, ignore_errors=True)
+            if workdir is not None:
+                shutil.rmtree(workdir, ignore_errors=True)
             run.done = True
             with self._lock:
                 self._active = None
@@ -362,6 +384,13 @@ def live_router(live: LiveRuns) -> APIRouter:
 
     cross_origin = {"code": "cross_origin", "message": "Same-origin submission required"}
 
+    @router.get("/live/latest")
+    def latest() -> Any:
+        found = live.latest_run()
+        if found is None:
+            return JSONResponse(status_code=404, content={"code": "no_saved_run", "message": "No live run has been saved yet."})
+        return found
+
     @router.get("/live/status")
     def status(request: Request) -> dict[str, Any]:
         return live.page_state(request.cookies.get(PRESENTER_COOKIE))
@@ -398,7 +427,8 @@ def live_router(live: LiveRuns) -> APIRouter:
     @router.get("/live/runs/{run_id}/events")
     async def events(run_id: str, request: Request) -> Any:
         run = live.get(run_id)
-        if run is None or not live.may_start(request.cookies.get(PRESENTER_COOKIE)):
+        # Watching is open to anyone: /live/status names the active run so other pages can join it. Only starting needs the presenter.
+        if run is None:
             return JSONResponse(status_code=404, content={"code": "no_such_run", "message": "No such live run."})
 
         async def stream() -> AsyncIterator[str]:

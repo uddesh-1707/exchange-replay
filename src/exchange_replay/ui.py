@@ -38,6 +38,9 @@ SECURITY_HEADERS = (
 )
 
 
+DOCS_PATHS = frozenset({"/docs", "/redoc", "/docs/oauth2-redirect"})
+
+
 class SecurityHeaders:
     """Pure ASGI so a server-sent stream is never buffered by a wrapping response class."""
 
@@ -45,7 +48,8 @@ class SecurityHeaders:
         self.app = app
 
     async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
-        if scope["type"] != "http":
+        # FastAPI's own /docs and /redoc pages load their assets from a CDN and run inline scripts.
+        if scope["type"] != "http" or scope["path"] in DOCS_PATHS:
             await self.app(scope, receive, send)
             return
 
@@ -471,7 +475,9 @@ def _top_bar(
         )
         switcher = f'<nav class="cases" aria-label="Cases">{links}</nav>'
     if public_demo:
-        pill = "Replay of the latest live run" if live and live.get("latest_saved_at") else "Scripted no-key replay · no model"
+        pill = (
+            "Story replays a saved live run" if live and live["story_source"][0] == "live" else "Scripted no-key replay · no model"
+        )
         role = f'<span class="pill">Role: <strong>{_esc(_plain(ROLE_NAMES, session_role or "") ) if session_role else "none yet"}</strong></span>'
         session = (
             '<noscript><div class="roles">'
@@ -494,30 +500,31 @@ def _top_bar(
             '<button type="submit" class="ghost">Set role</button></form></details>'
         )
         reset = ""
-    live_button = (
-        '<button type="button" aria-pressed="false" aria-controls="live" data-live-toggle disabled>Live</button>'
+    live_buttons = (
+        '<button type="button" aria-pressed="false" aria-controls="latest" data-mode="latest" disabled>Latest run</button>'
+        '<button type="button" aria-pressed="false" aria-controls="live" data-mode="live" disabled>Live</button>'
         if live
         else '<button type="button" aria-pressed="false" disabled title="This server has no live model set up">Live</button>'
     )
     return f"""<header class="top">
     <div class="logo"><span class="mark" aria-hidden="true">X</span>Exchange Replay</div>
     <div class="seg" role="group" aria-label="Run mode">
-      <button type="button" aria-pressed="true">Replay</button>
-      {live_button}
+      <button type="button" aria-pressed="true" data-mode="replay">Replay</button>
+      {live_buttons}
     </div>
     {switcher}
     <span class="sp"></span>
-    <span class="pill"><span class="dot" aria-hidden="true"></span>{pill}</span>
+    <span class="pill"><span class="dot" aria-hidden="true"></span><span data-pill>{pill}</span></span>
     {role}{session}{reset}
     <button type="button" class="ghost" data-theme-toggle aria-label="Switch between dark and light theme">Theme</button>
   </header>"""
 
 
 def _live_panel(live: dict[str, Any]) -> str:
-    """The live-run panel: the Live button shows it and the page script streams steps into its list."""
+    """The Live and Latest run stages: the mode buttons swap them in for the story, and the page script fills them."""
     if live["paused"]:
         gate = ('<p class="note warn">NVIDIA\'s free daily limit is reached, so live runs are paused until tomorrow. '
-                'Replay still works.</p>')
+                'The scripted replay still works.</p>')
     elif live["can_start"]:
         left = live["runs_left_today"]
         gate = (
@@ -526,21 +533,34 @@ def _live_panel(live: dict[str, Any]) -> str:
         )
     elif live["access"] == "presenter":
         gate = (
-            '<p class="lede">Live runs are for the presenter. Replay plays the latest saved live run for everyone.</p>'
+            '<p class="lede">Only the presenter starts live runs. You can watch one in progress here, and the Latest run '
+            'button shows the last finished one.</p>'
             '<form class="signin" data-live-login><label>Presenter passcode '
             '<input type="password" name="passcode" autocomplete="off" required></label>'
             '<button type="submit" class="ghost">Sign in</button></form>'
         )
     else:
         gate = '<p class="lede">Live runs are not open on this server.</p>'
-    return f"""<section class="card live" id="live" aria-labelledby="live-h" hidden data-live>
+    saved = (
+        "Each finished run is saved. The story plays the latest one that proposes the same exchange, "
+        "and the Latest run button shows it whatever it chose."
+        if live["story_plays_live"]
+        else "Each finished run is saved on this server, and the Latest run button shows it."
+    )
+    active = f' data-active-run="{_esc(live["active_run_id"])}"' if live.get("active_run_id") else ""
+    return f"""<section class="card live" id="live" aria-labelledby="live-h" hidden data-live{active}>
       <h3 id="live-h">Live run · case 0</h3>
       <p class="muted">A real model, <code>{_esc(live['model'])}</code> on NVIDIA's free API, reads the shop and proposes the exchange.
-      It has the same five read-only tools and 12-read budget as the replay, and it cannot approve or commit anything.
-      Each finished run is saved, and Replay plays the latest one.</p>
+      It has the same five read-only tools as the story and cannot approve or commit anything. {saved}</p>
       {gate}
+      <p class="meter" data-live-meter hidden>Reads used <b data-reads>0</b> of 12 · model calls paced at 30 a minute</p>
       <ol class="live-steps" aria-live="polite" aria-label="Live steps"></ol>
-      <p class="error" role="alert" data-live-error hidden></p></section>"""
+      <div class="error" role="alert" data-live-error hidden><span data-live-error-text></span>
+        <button type="button" class="ghost" data-use-replay hidden>Use the scripted replay</button></div></section>
+    <section class="card live" id="latest" aria-labelledby="latest-h" hidden data-latest>
+      <h3 id="latest-h">Latest live run · read only</h3>
+      <p class="muted" data-latest-summary>Loading the latest saved run.</p>
+      <ol class="live-steps" aria-label="Steps of the latest live run" data-latest-steps></ol></section>"""
 
 
 def render_queue_page(
@@ -580,6 +600,7 @@ def render_queue_page(
       Case status: {_esc(_plain(CASE_STATUS, case['status']))}.</p>
     </section>
     {_live_panel(live) if live else ""}
+    <div data-story>
     {_tiles(selected, spans)}
     <div class="grid">
       {_rail(step, selected)}
@@ -596,6 +617,7 @@ def render_queue_page(
       <section class="audit-section"><h3>Audit history</h3>{_audit_table(selected['audit_events'])}</section>
       <p class="link"><a href="{trace_url}" target="_blank" rel="noopener">Open the redacted trace JSON</a></p>
     </details>
+    </div>
   </main>"""
     return f"""<!doctype html>
 <html lang="en" data-theme="dark" data-accent="blue">

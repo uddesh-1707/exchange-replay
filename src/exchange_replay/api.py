@@ -188,6 +188,16 @@ def create_app(
     def health() -> dict[str, Any]:
         return {"status": "ok", "read_only": store.read_only}
 
+    def _live_view(presenter_cookie: str | None) -> dict[str, Any] | None:
+        if live is None:
+            return None
+        view = live.page_state(presenter_cookie)
+        source = getattr(runner.driver, "source", None)
+        # Only a story whose driver can pin a saved live run promises to play one; a local app's story stays scripted.
+        view["story_plays_live"] = source is not None
+        view["story_source"] = source(CASE0_ID) if source is not None else ("scripted", None)
+        return view
+
     @app.get("/", response_class=HTMLResponse)
     def queue_home(
         case_id: str | None = Query(default=CASE0_ID),
@@ -210,7 +220,7 @@ def create_app(
             read_only=store.read_only,
             public_demo=public_demo,
             spans=store.get_trace_spans(selected["case"]["case_id"]) if selected else None,
-            live=live.page_state(exr_live_presenter) if live is not None else None,
+            live=_live_view(exr_live_presenter),
         )
 
     @app.post("/ui/session")

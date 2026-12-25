@@ -114,7 +114,10 @@ main { max-width: 1240px; margin: 0 auto; padding: 24px; }
 .act form { margin: 0; }
 .act .hint { font-size: 13px; flex-basis: 100%; }
 .error { color: var(--bad); background: var(--bad-d); border-radius: 10px; padding: 8px 12px; font-size: 14px; }
-.error[hidden] { display: none; }
+.error[hidden], [data-story][hidden] { display: none; }
+.error { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+.meter { color: var(--mut); font-size: 13.5px; margin: 0; }
+.meter b { color: var(--fg); }
 
 /* Live run panel */
 .live { margin: 16px 0; padding: 18px 20px; display: flex; flex-direction: column; gap: 12px; }
