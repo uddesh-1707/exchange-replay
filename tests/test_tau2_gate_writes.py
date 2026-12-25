@@ -477,3 +477,26 @@ def test_a_finished_session_is_not_kept_alive_by_the_agent_registry():
     ref = session()
     gc.collect()
     assert ref() is None
+
+
+def test_an_unclear_reply_tells_the_agent_to_ask_for_a_plain_yes_and_the_log_keeps_each_reading():
+    # Intent source: the ask that an unclear yes makes the gate note tell the agent to ask for a plain yes to the same
+    # terms, and that the transcript options show the reply each verdict read.
+    kind = "cancel_pending_order"
+    _, args = usable_reference_write(kind)
+    env, bridge, store = fresh_gate()
+    verify_customer(env, env.tools.db.orders[args["order_id"]].user_id)
+    proposal_id = bridge.propose(kind, args).proposal["proposal_id"]
+    bridge.record_agent_text(bridge.terms_block())
+
+    notes = bridge.on_customer_reply("Yes, but refund it to my PayPal instead.")
+
+    assert len(notes) == 1 and "plain yes to the same terms" in notes[0]
+    assert store.get_proposal(proposal_id)["status"] == "terms_shown"
+    bridge.record_agent_text(bridge.terms_block())
+    bridge.on_customer_reply("Yes, please go ahead.")
+    assert store.get_proposal(proposal_id)["status"] == "approved"
+    assert [(e["reply"], e["verdict"], e["proposals"]) for e in bridge.reply_log] == [
+        ("Yes, but refund it to my PayPal instead.", "unclear", [proposal_id]),
+        ("Yes, please go ahead.", "confirm", [proposal_id])]
+    assert bridge.reply_log[0]["notes"] == notes

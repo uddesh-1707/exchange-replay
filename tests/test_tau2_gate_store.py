@@ -6,6 +6,9 @@ single commit.
 
 from __future__ import annotations
 
+import json
+from pathlib import Path
+
 import pytest
 
 from exchange_replay.domain.models import DomainGuardError
@@ -112,6 +115,16 @@ def test_same_terms_open_twice_is_one_proposal_and_a_newer_one_on_the_target_rep
     ("Okay, thanks.", "confirm"),
     ("Yes?", "unclear"),
     ("Sure, 2 of them.", "unclear"),
+    ("Yes, that\u2019s correct. Please go ahead and make those changes.", "confirm"),
+    ("Yes \u2014 please proceed with the exchange.", "confirm"),
+    ("Yes, please cancel both orders.", "confirm"),
+    ("Yes, please update it to Suite 641.", "unclear"),
+    ("Yes, please process the return for the water bottle.", "unclear"),
+    ("Yes, please update both orders to that address.", "unclear"),
+    ("Yes, please refund to my gift card instead.", "unclear"),
+    ("Please go ahead and cancel the order.", "unclear"),
+    ("I want to return the other item as well.", "unclear"),
+    ("Yes, that\u2019s correct, but can you make it faster?", "unclear"),
 ])
 def test_only_an_unqualified_yes_confirms_the_terms_and_anything_else_is_asked_again(reply, expected):
     assert read_customer_reply(reply) == expected
@@ -126,3 +139,15 @@ def test_the_displayed_terms_are_part_of_what_a_yes_approves():
                                               terms_text=TERMS + " Refund goes to a gift card.", snapshot=SNAPSHOT)
     assert shown_differently["proposal_id"] != first["proposal_id"]
     assert shown_differently["terms_hash"] != first["terms_hash"]
+
+
+REPLIES = json.loads((Path(__file__).parent / "data" / "tau2_retail_customer_replies.json").read_text(encoding="utf-8"))
+
+
+def test_real_customer_replies_before_a_write_are_read_by_the_wider_yes_rule():
+    """Intent source: the chosen wider yes rule. The 513 replies come from tau2's published GPT-4.1 retail run (source
+    in the data file). A reading of every accepted reply found a plain yes in each and no restated or added detail."""
+    assert len(REPLIES["replies"]) == 513
+    confirmed = [r["reply"] for r in REPLIES["replies"] if read_customer_reply(r["reply"]) == "confirm"]
+    assert len(confirmed) == 85
+    assert not [r for r in confirmed if any(c.isdigit() for c in r) or "?" in r]

@@ -372,6 +372,24 @@ def graded_completely(task: Any, info: Any) -> bool:
     return True
 
 
+def write_transcript(directory: Path, agent_kind: str, task: Any, trial: int, sim: Any, bridge: Any) -> Path:
+    """One JSON per conversation: every message, and for the gated agent each customer reply the gate read with its
+    verdict and notes plus every proposal's final status. Kept out of the report and state file, which carry no text."""
+    payload: dict[str, Any] = {"task": str(task.id), "trial": trial, "agent": agent_kind,
+                               "termination": sim.termination_reason.value,
+                               "messages": [m.model_dump(mode="json") for m in sim.messages]}
+    if bridge is not None:
+        payload["gate_replies"] = bridge.reply_log
+        payload["proposals"] = [
+            {"proposal_id": p["proposal_id"], "action_kind": p["action_kind"], "target": p["target"],
+             "status": p["status"], "terms": p["terms_text"]}
+            for p in bridge.store.list_proposals(bridge.conversation_id)]
+    directory.mkdir(parents=True, exist_ok=True)
+    path = directory / f"{agent_kind}_task{task.id}_trial{trial}.json"
+    path.write_text(json.dumps(payload, indent=2, ensure_ascii=False, default=str), encoding="utf-8")
+    return path
+
+
 def _one_trial(agent_kind: str, task: Any, trial: int, cfg: argparse.Namespace, run: _Run) -> Trial:
     from tau2.agent.llm_agent import create_llm_agent
     from tau2.data_model.semantic_communication import CommunicateScoring, SemanticCommunicateSettings
@@ -412,6 +430,8 @@ def _one_trial(agent_kind: str, task: Any, trial: int, cfg: argparse.Namespace, 
             bridge = None
         scoring = CommunicateScoring(judge=SemanticCommunicateSettings(model=cfg.judge_model, model_args=judge_args))
         sim = run_simulation(orchestrator, evaluation_type=EvaluationType.ALL, communicate_scoring=scoring)
+        if cfg.transcripts_dir is not None:
+            write_transcript(cfg.transcripts_dir, agent_kind, task, trial, sim, bridge)
         if run.daily_limit_hit:
             return Trial(agent_kind, str(task.id), trial, False, 0.0, "daily_limit", DAILY_LIMIT)
         if run.budget_hit:
@@ -618,6 +638,8 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
     p.add_argument("--state-file", type=Path, help="save completed trials after each trial and resume from here")
     p.add_argument("--allow-single-agent", action="store_true", help="compute pass^k even when scoring gated agent only")
     p.add_argument("--mock-llm", action="store_true", help="test the run pipeline with litellm's canned replies; scores nothing")
+    p.add_argument("--transcripts-dir", type=Path,
+                   help="write one JSON per conversation (messages, gate notes, proposal statuses); keep it out of git")
     p.add_argument("--report", type=Path)
     p.add_argument("--json", dest="json_out", type=Path)
     cfg = p.parse_args(argv)

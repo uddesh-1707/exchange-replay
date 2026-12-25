@@ -67,6 +67,8 @@ class GateBridge:
         self._commit_calls: dict[str, str] = {}
         _BRIDGES[id(tools)] = self
         self._committed: list[tuple[str, str]] = []
+        # One entry per customer reply the gate read against shown terms: the reply, the verdict it got and the notes.
+        self.reply_log: list[dict[str, Any]] = []
         store.open_conversation(conversation_id)
 
     def observe_result(self, call_name: str, content: str, error: bool) -> None:
@@ -147,6 +149,8 @@ class GateBridge:
         if not shown:
             return notes
         verdict = read_customer_reply(text)
+        entry: dict[str, Any] = {"reply": text, "verdict": verdict, "proposals": list(shown), "notes": notes}
+        self.reply_log.append(entry)
         for proposal_id in shown:
             with self.lock:
                 proposal = self.store.get_proposal(proposal_id)
@@ -155,7 +159,8 @@ class GateBridge:
                 if verdict == "unclear":
                     self._last_shown.append(proposal_id)
                     notes.append(f"The reply did not clearly confirm {proposal_id}; the gate recorded no yes. "
-                                 "Its terms stay open and will be shown again.")
+                                 "Its terms stay open. Ask the customer for a plain yes to the same terms, "
+                                 "without adding or changing anything.")
                     continue
                 self.store.record_customer_decision(proposal_id, confirm=verdict == "confirm", evidence=text)
                 if verdict == "decline":

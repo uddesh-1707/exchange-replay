@@ -23,7 +23,10 @@ GATE_INSTRUCTION = (
     "Calling one records a proposal. The system then shows the customer the exact terms and asks for their yes, "
     "a supervisor check follows, and the system runs the write and reports the result. "
     "Gather every detail first; for an item change or exchange, make sure the customer has listed all the items, "
-    "because it can only be done once per order. Then call the write tool once and wait for the customer's reply. "
+    "because it can only be done once per order. "
+    "When one pending order needs an address or payment change and an item change, make the address or payment change "
+    "first: the item change locks the order, and the policy check then rejects any later change to it. "
+    "Then call the write tool once and wait for the customer's reply. "
     "Do not ask for a separate confirmation yourself and do not repeat the terms; the system adds them to your message. "
     "If a reply says a proposal was not confirmed, rejected or blocked, tell the customer plainly and follow the policy."
 )

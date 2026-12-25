@@ -487,3 +487,42 @@ def test_free_tier_daily_limit_stops_cleanly_and_state_resumes_and_reuses(live, 
     assert checkpoint["stats"]["calls"] == summary2["model_calls"]
     assert checkpoint["stats"]["tokens_by_role"] == summary2["tokens_by_role"]
     assert summary2["agents"]["gated"]["trials"] >= 2
+
+
+def test_transcripts_dir_writes_one_json_per_conversation_with_its_messages(live, tmp_path):
+    # Intent source: the ask for --transcripts-dir writing one JSON per conversation: task, trial, agent, messages.
+    live.go("--trials", "2", "--transcripts-dir", str(tmp_path))
+
+    files = sorted(p.name for p in tmp_path.iterdir())
+    assert files == sorted(f"{agent}_task{task}_trial{trial}.json" for agent in ("gated", "stock")
+                           for task in live.ids for trial in (0, 1))
+    one = json.loads((tmp_path / f"gated_task{live.ids[0]}_trial0.json").read_text(encoding="utf-8"))
+    assert (one["task"], one["trial"], one["agent"]) == (live.ids[0], 0, "gated")
+    assert CANNED["agent"] in [m["content"] for m in one["messages"] if m["role"] == "assistant"]
+    assert "I need some help." in [m["content"] for m in one["messages"] if m["role"] == "user"]
+    assert one["proposals"] == [] and one["gate_replies"] == []
+    assert "proposals" not in json.loads((tmp_path / f"stock_task{live.ids[0]}_trial0.json").read_text(encoding="utf-8"))
+
+
+def test_a_gated_transcript_names_each_proposal_status_and_the_reply_each_verdict_read(tmp_path):
+    from tau2.data_model.message import UserMessage as User
+    from tests.tau2_helpers import fresh_gate, usable_reference_write, verify_customer
+
+    kind = "cancel_pending_order"
+    _, args = usable_reference_write(kind)
+    env, bridge, _ = fresh_gate()
+    verify_customer(env, env.tools.db.orders[args["order_id"]].user_id)
+    proposal_id = bridge.propose(kind, args).proposal["proposal_id"]
+    bridge.record_agent_text(bridge.terms_block())
+    bridge.on_customer_reply("Yes, but make it faster.")
+    sim = SimpleNamespace(termination_reason=SimpleNamespace(value="user_stop"),
+                          messages=[User(role="user", content="Yes, but make it faster.")])
+
+    path = tau2_runner.write_transcript(tmp_path, "gated", SimpleNamespace(id="7"), 3, sim, bridge)
+
+    written = json.loads(path.read_text(encoding="utf-8"))
+    assert (written["task"], written["trial"], written["agent"]) == ("7", 3, "gated")
+    assert [p["status"] for p in written["proposals"]] == ["terms_shown"]
+    assert written["proposals"][0]["proposal_id"] == proposal_id
+    assert written["gate_replies"][0]["verdict"] == "unclear"
+    assert written["messages"][0]["content"] == "Yes, but make it faster."
