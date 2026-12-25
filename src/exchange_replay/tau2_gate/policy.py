@@ -14,7 +14,7 @@ YES_WORDS = {"yes", "yep", "yeah", "yup", "confirm", "confirmed", "approve", "ap
 # Words that may sit around a yes without adding a condition or a second request.
 FILLER_WORDS = {"please", "go", "ahead", "do", "it", "that", "that's", "is", "thats", "sounds", "good", "thanks", "thank",
                 "you", "i", "i'd", "like", "want", "to", "this", "these", "those", "all", "of", "them", "the",
-                "details", "terms", "with", "and", "as", "described", "summarized", "listed", "items", "exactly", "perfect",
+                "details", "terms", "with", "and", "as", "described", "summarized", "listed", "exactly", "perfect",
                 "everything", "looks", "great", "so", "much", "for", "a", "an", "my", "just", "are", "your", "help", "me",
                 "what", "need", "needed", "wanted", "fine", "now", "entire", "whole"}
 # Words that only name going ahead, whatever the shown action is.
@@ -37,6 +37,10 @@ ACTION_WORDS = {
 # "Order" counts only as the target of an explicit cancel in the same phrase ("cancel the whole order"), with no
 # punctuation between; anywhere else it may be a request to place or process an order.
 CANCELLED_ORDER = re.compile(r"\bcancel(?:\s+(?:the|this|that|whole|entire|my|these|those))*\s+order\b")
+# "Items" points at the displayed items only as "those items" or "these items" after an item write; "all of my items"
+# widens the scope and, after a payment or address change, names a target the terms never showed.
+SHOWN_ITEMS = re.compile(r"\b(?:those|these)\s+items\b")
+ITEM_WRITES = {"return_delivered_order_items", "exchange_delivered_order_items", "modify_pending_order_items"}
 OPENERS = YES_WORDS | {"that's", "thats", "that", "i", "i'd"}
 DECLINE = re.compile(r"^\W*(no|nope|nah|don't|do not|never mind|nevermind|cancel that|stop)\b", re.I)
 _DASHES = str.maketrans({"\u2018": "'", "\u2019": "'", "\u201b": "'", "\u2014": ",", "\u2013": ",", "\u2012": ",",
@@ -53,10 +57,12 @@ def read_customer_reply(text: str, action_kind: str | None = None) -> str:
     second request is never a yes."""
     lowered = text.translate(_DASHES).lower()
     words = re.findall(r"[a-z']+", lowered)
-    accepted = YES_WORDS | FILLER_WORDS | GENERIC_ACTION_WORDS | ACTION_WORDS.get(action_kind or "", set())
+    accepted = (YES_WORDS | FILLER_WORDS | GENERIC_ACTION_WORDS | ACTION_WORDS.get(action_kind or "", set())
+                | {"items"})  # "items" is checked as a phrase below
     leftover = re.sub(r"[a-z']+", lambda m: "" if m.group() in accepted else "x", lowered)
     order_is_noun = len(CANCELLED_ORDER.findall(lowered)) == words.count("order")
-    if (words and words[0] in OPENERS and any(w in YES_WORDS for w in words) and order_is_noun
+    shown_items = words.count("items") == (len(SHOWN_ITEMS.findall(lowered)) if action_kind in ITEM_WRITES else 0)
+    if (words and words[0] in OPENERS and any(w in YES_WORDS for w in words) and order_is_noun and shown_items
             and re.fullmatch(r"[\s,.!]*", leftover)):
         return "confirm"
     if DECLINE.match(text) and not any(w in YES_WORDS for w in words):
