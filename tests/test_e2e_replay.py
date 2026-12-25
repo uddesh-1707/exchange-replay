@@ -254,7 +254,7 @@ def test_full_case0_no_key_replay_restart_awaiting_and_post_commit_recovery(tmp_
     assert final_bundle["order"]["version"] == 2
     assert len([e for e in final_bundle["audit_events"] if e["event_type"] == "committed"]) == 1
 
-    # UI checks: renders V1 and V2, disables obsolete V1 buttons, shows receipt.
+    # UI checks: renders V1 and V2, offers no action on the obsolete V1, shows receipt.
     html_page = client2.get(f"/?case_id={CASE0_ID}").text
     assert "$16.63" in html_page
     assert "$40.88" in html_page
@@ -264,7 +264,7 @@ def test_full_case0_no_key_replay_restart_awaiting_and_post_commit_recovery(tmp_
     assert "Mechanical Keyboard (white, full size, clicky)" in html_page
     assert "Mastercard \u2022\u2022\u2022\u2022 2478" in html_page
     assert "Simulated payment" not in html_page
-    assert "disabled>Supervisor Approve V1</button>" in html_page
+    assert "Approve V1" not in html_page
 
     # Trace continuity across restarts: both blocked and committed outcomes persisted and redacted.
     trace_data = json.loads(client2.get(f"/api/cases/{CASE0_ID}/trace").text)

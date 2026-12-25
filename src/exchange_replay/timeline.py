@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import html
+import re
 from typing import Any
 
 KIND_LABELS = {
@@ -12,6 +13,16 @@ KIND_LABELS = {
     "approval": "Approval",
     "agent": "Agent phase",
 }
+
+
+def plain_reason(reason: str) -> str:
+    """Drop variant ids from a recorded reason; the item title that follows them says the same in words."""
+    reason = re.sub(
+        r"set \d{6,} available=(True|False)",
+        lambda m: "marked an item " + ("in stock" if m[1] == "True" else "out of stock"),
+        reason,
+    )
+    return re.sub(r"variant \d{6,} \((.*?)\)", r"\1", reason)
 
 
 def _kind(span: dict[str, Any]) -> str:
@@ -35,7 +46,7 @@ def _problem(span: dict[str, Any]) -> str | None:
     if attrs.get("guard.outcome"):
         return f"guard: {attrs['guard.outcome']}"
     if attrs.get("commit.blocked_reason"):
-        return f"blocked: {attrs['commit.blocked_reason']}"
+        return f"blocked: {plain_reason(str(attrs['commit.blocked_reason']))}"
     outcome = attrs.get("mcp.outcome")
     if outcome and outcome != "ok":
         return f"tool error: {outcome}"

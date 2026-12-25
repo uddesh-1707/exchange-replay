@@ -29,7 +29,7 @@ from exchange_replay.fixtures.case0 import (
     seed_case0,
 )
 from exchange_replay.tracing import TraceManager
-from exchange_replay.ui import render_queue_page
+from exchange_replay.ui import mount_static, render_queue_page
 
 
 _log = logging.getLogger("exchange_replay.api")
@@ -130,6 +130,7 @@ def create_app(
     app.state.runner = runner
     app.state.tracer = tracer
     app.state.faults = faults
+    mount_static(app)
 
     @app.middleware("http")
     async def guard_browser_forms(request: Request, call_next: Any) -> Any:

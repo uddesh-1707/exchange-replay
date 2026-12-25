@@ -41,7 +41,7 @@ dev = [
 where = ["src"]
 
 [tool.setuptools.package-data]
-exchange_replay = ["fixtures/*.json"]
+exchange_replay = ["fixtures/*.json", "static/*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

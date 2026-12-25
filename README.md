@@ -57,9 +57,9 @@ The same gate was then put in front of all seven write tools of τ²-bench retai
 
 **[exchange-replay.onrender.com](https://exchange-replay.onrender.com/)** runs the scripted replay of case `0` in your browser. No model runs and no model key is online.
 
-1. Pick a role in the header: **Customer**, **Supervisor** or **Demo fault**.
-2. Press **Start Case Replay**, then confirm V1 as the customer and approve it as the supervisor.
-3. As the demo fault, press **Demo Fault: Sell Out No-Backlight**, then press **Run Server Commit / Resume** and watch V1 get blocked.
+1. Press the one primary button on each of the nine steps. It picks the acting role (customer, supervisor or demo fault) for you and runs the step.
+2. Start the agent, then confirm V1 as the customer and approve it as the supervisor.
+3. Sell out the keyboard, then run the server commit and watch V1 get blocked.
 4. Confirm and approve V2, then run the commit again to see it commit once.
 5. Press **Reset demo** to return your own sandbox to the start.
 

@@ -25,6 +25,7 @@ from exchange_replay.agent.graph import ScriptedNoKeyDriver
 from exchange_replay.api import create_app
 from exchange_replay.domain.models import Role
 from exchange_replay.fixtures.case0 import CASE0_ID
+from exchange_replay.ui import mount_static
 
 SANDBOX_COOKIE = "exr_demo_sandbox"
 ROLE_COOKIE = "exr_cap_token"
@@ -195,6 +196,8 @@ class PublicDemoApp:
         def health() -> dict[str, Any]:
             return {"status": "ok", "mode": "public_demo", "driver": "scripted", "sandboxes": len(self.pool)}
 
+        mount_static(control)
+
         @control.get("/robots.txt", response_class=PlainTextResponse)
         def robots() -> str:
             return "User-agent: *\nDisallow: /\n"
@@ -237,7 +240,7 @@ class PublicDemoApp:
             await _send_text(send, 429, too_many, retry)
             return
         path = scope["path"]
-        if path in ("/health", "/robots.txt") or path.startswith("/demo/"):
+        if path in ("/health", "/robots.txt") or path.startswith(("/demo/", "/static/")):
             await self.control(scope, receive, send)
             return
 

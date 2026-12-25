@@ -1,11 +1,28 @@
-"""Server-rendered HTML supervisor queue for Exchange Replay."""
+"""Server-rendered guided page for Exchange Replay: one stage card per beat of the stale-approval story."""
 
 from __future__ import annotations
 
 import html
+import os
+import re
+from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
-from exchange_replay.timeline import render_timeline
+from fastapi import FastAPI
+from fastapi.staticfiles import StaticFiles
+
+from exchange_replay.timeline import build_timeline, plain_reason as _plain_reason, render_timeline
+
+STATIC_DIR = Path(__file__).parent / "static"
+
+# Where the plain-language tau2 report is published; unset, the panel names the file instead of linking a dead page.
+REPORT_URL_ENV = "EXCHANGE_REPLAY_REPORT_URL"
+REPORT_FILE = "evals/tau2_report.md"
+
+
+def mount_static(app: FastAPI) -> None:
+    app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 
 
 def _fmt_dollars(cents: int) -> str:
@@ -16,42 +33,440 @@ def _esc(val: Any) -> str:
     return html.escape(str(val if val is not None else ""))
 
 
-_DEMO_ROLE_BUTTONS = (("customer", "customer", "Customer"), ("supervisor", "supervisor", "Supervisor"), ("fault", "demo_fault", "Demo fault"))
+CASE_STATUS = {
+    "open": "Not started",
+    "awaiting_review": "Awaiting review",
+    "needs_new_confirmation": "Needs new confirmation",
+    "manual_handoff": "Handed to a person",
+    "completed": "Completed",
+}
+PROPOSAL_STATUS = {
+    "awaiting_customer": "Waiting for the customer",
+    "awaiting_supervisor": "Waiting for the supervisor",
+    "approved": "Approved",
+    "committed": "Committed",
+    "blocked": "Blocked",
+    "rejected": "Rejected",
+    "expired": "Expired",
+    "superseded": "Replaced",
+}
+EVENT_NAMES = {
+    "proposal_created": "Proposal created",
+    "customer_confirmed": "Customer confirmed",
+    "customer_declined": "Customer declined",
+    "supervisor_approved": "Supervisor approved",
+    "supervisor_rejected": "Supervisor rejected",
+    "demo_stock_changed": "Stock changed (demo)",
+    "blocked": "Commit blocked",
+    "committed": "Committed",
+}
+ROLE_NAMES = {"system_commit": "Server", "demo_fault": "Demo fault"}
 
-_DEMO_BANNER = """
-  <div class="demo-banner" role="note">
-    <span class="demo-tag">Replay</span>
-    <strong>Scripted no-key replay of pinned retail case 0.</strong>
-    No live model runs and no model key is online. This sandbox is yours alone;
-    <strong>Reset demo</strong> returns it to the start, and idle sandboxes are cleared.
-    <details>
-      <summary>Walk through the stale-approval replay</summary>
-      <ol>
-        <li>As <strong>Supervisor</strong>, press Start Case Replay. The agent proposes V1 ($16.63 refund).</li>
-        <li>As <strong>Customer</strong>, confirm V1. As <strong>Supervisor</strong>, approve V1.</li>
-        <li>As <strong>Demo fault</strong>, sell out the no-backlight keyboard after approval.</li>
-        <li>As <strong>Supervisor</strong>, run the server commit. V1 is blocked with zero writes and V2 ($40.88) is proposed.</li>
-        <li>Confirm V2 as Customer, approve it as Supervisor, then run the commit. V2 commits once with one receipt.</li>
-      </ol>
-    </details>
-  </div>"""
+
+def _plain(mapping: dict[str, str], key: str) -> str:
+    return mapping.get(key) or key.replace("_", " ").capitalize()
 
 
-def _render_demo_roles(session_role: str | None) -> str:
-    """Role buttons for the hosted replay; the server sets the role cookie, so no token reaches the page."""
-    current = ' class="current" aria-pressed="true"'
-    buttons = "".join(
-        f'<form method="post" action="/demo/role"><input type="hidden" name="role" value="{value}">'
-        f'<button type="submit"{current if session_role == role else ""}>{label}</button></form>'
-        for value, role, label in _DEMO_ROLE_BUTTONS
+@dataclass(frozen=True)
+class Step:
+    title: str
+    actor: str
+    short: str
+
+
+STEPS = (
+    Step("Agent reads the order", "Agent", "The agent reads"),
+    Step("Agent proposes V1", "Agent", "V1 proposed"),
+    Step("Customer confirms V1", "Customer", "Customer confirms"),
+    Step("Supervisor approves V1", "Supervisor", "Supervisor approves"),
+    Step("Stock sells out", "Store", "Stock sells out"),
+    Step("Server blocks V1, agent proposes V2", "Server", "Commit blocked"),
+    Step("Customer confirms V2", "Customer", "Fresh confirmation"),
+    Step("Supervisor approves V2", "Supervisor", "Fresh approval"),
+    Step("Committed once", "Server", "Committed"),
+)
+ACTOR_MARK = {"Agent": "A", "Customer": "C", "Supervisor": "S", "Server": "DB", "Store": "!"}
+
+
+@dataclass(frozen=True)
+class Action:
+    label: str
+    path: str  # form action, relative to the case
+    role: str  # value for /demo/role
+    server_role: tuple[str, ...]  # session roles the server accepts
+    hint: str
+    fields: str = "proposal"  # proposal | none | case_id
+
+
+def _step_of(bundle: dict[str, Any]) -> tuple[int, str | None]:
+    """The latest beat that happened (1 when nothing has), plus a note when the case left the script."""
+    case = bundle["case"]
+    proposals = bundle["proposals"]
+    if bundle["receipt"] and case["status"] == "completed":
+        return 9, None
+    if case["status"] == "manual_handoff":
+        reason = _plain_reason(case.get("handoff_reason") or "no reason recorded")
+        return (2 if len(proposals) < 2 else 6), f"The case was handed to a person: {reason}."
+    if not proposals:
+        return 1, None
+    active = next((p for p in proposals if p["proposal_id"] == case.get("active_proposal_id")), proposals[-1])
+    stocked_out = any(a["event_type"] == "demo_stock_changed" for a in bundle["audit_events"])
+    first = active["version"] == 1
+    scripted = {
+        "awaiting_customer": 2 if first else 6,
+        "awaiting_supervisor": 3 if first else 7,
+        "approved": (5 if stocked_out else 4) if first else 8,
+    }
+    if active["status"] in scripted:
+        return scripted[active["status"]], None
+    status = _plain(PROPOSAL_STATUS, active["status"]).lower()
+    return (2 if first else 6), f"V{active['version']} is {status}, so the story cannot go on by the script."
+
+
+def _next_action(step: int, bundle: dict[str, Any], note: str | None) -> Action | None:
+    case_id = bundle["case"]["case_id"]
+    base = f"/ui/cases/{case_id}"
+    active = next((p for p in bundle["proposals"] if p["proposal_id"] == bundle["case"].get("active_proposal_id")), None)
+    if note is not None:
+        if active is not None and active["status"] in ("approved", "blocked", "expired") and bundle["case"]["status"] != "manual_handoff":
+            return Action("Run the server commit", base + "/commit", "supervisor", ("supervisor",), "Supervisor runs the commit", "none")
+        return None
+    return {
+        1: Action("Start the agent", base + "/start", "supervisor", ("supervisor", "agent"), "Supervisor starts the case", "none"),
+        2: Action("Confirm V1 as the customer", base + "/customer-confirm", "customer", ("customer",), "Customer confirms the exact terms"),
+        3: Action("Approve V1 as the supervisor", base + "/supervisor-approve", "supervisor", ("supervisor",), "Supervisor approves the exact terms"),
+        4: Action("Sell out the keyboard", "/ui/demo/stock-fault", "fault", ("demo_fault",), "Demo fault removes the no-backlight keyboard", "case_id"),
+        5: Action("Run the server commit", base + "/commit", "supervisor", ("supervisor",), "Supervisor runs the commit; the server rechecks stock", "none"),
+        6: Action("Confirm V2 as the customer", base + "/customer-confirm", "customer", ("customer",), "Fresh confirmation of the new terms"),
+        7: Action("Approve V2 as the supervisor", base + "/supervisor-approve", "supervisor", ("supervisor",), "Fresh approval of the new terms"),
+        8: Action("Run the server commit", base + "/commit", "supervisor", ("supervisor",), "Supervisor runs the commit", "none"),
+    }.get(step)
+
+
+def _hidden(prop: dict[str, Any]) -> str:
+    return (
+        f'<input type="hidden" name="proposal_id" value="{_esc(prop["proposal_id"])}">'
+        f'<input type="hidden" name="proposal_version" value="{_esc(prop["version"])}">'
+        f'<input type="hidden" name="terms_hash" value="{_esc(prop["terms_hash"])}">'
     )
-    label = _esc(session_role) if session_role else "none chosen (read-only view)"
-    return f"""
-    <div class="auth-bar">
-      <span>Role: <strong>{label}</strong></span>
-      {buttons}
-      <form method="post" action="/demo/reset"><button type="submit" class="warn">Reset demo</button></form>
-    </div>"""
+
+
+def _diff(prop: dict[str, Any], gone_new: bool = False) -> str:
+    rows = "".join(
+        f'<div class="item"><span>{_esc(p["old_title"])}</span><small>{_fmt_dollars(p["old_price_cents"])}</small></div>'
+        f'<span class="arrow" aria-label="becomes">→</span>'
+        f'<div class="item{" gone" if gone_new else ""}"><span>{_esc(p["new_title"])}</span><small>{_fmt_dollars(p["new_price_cents"])}</small></div>'
+        for p in prop["item_pairs"]
+    )
+    return f'<div class="diff" role="group" aria-label="Items exchanged">{rows}</div>'
+
+
+def _tool_chips(bundle: dict[str, Any], spans: list[dict[str, Any]]) -> str:
+    done = {s["attributes"].get("mcp.tool") for s in spans if s["name"].startswith("mcp.")}
+    tools = (
+        ("find_customer", "Find the customer"),
+        ("get_order", "Read the order"),
+        ("get_policy_rules", "Read the exchange policy"),
+        ("search_catalog", "Search the catalog for keyboards and thermostats"),
+    )
+    chips = "".join(
+        f'<li class="chip{"" if key in done else " pending"}"><span aria-hidden="true">{"✓" if key in done else "○"}</span>'
+        f'{_esc(label)}<em>{"done" if key in done else "not yet"}</em></li>'
+        for key, label in tools
+    )
+    return f'<ul class="chips" aria-label="Read-only tools the agent uses">{chips}</ul>'
+
+
+def _stage_body(step: int, bundle: dict[str, Any], spans: list[dict[str, Any]], note: str | None) -> str:
+    proposals = bundle["proposals"]
+    v1 = proposals[0] if proposals else None
+    latest = proposals[-1] if proposals else None
+    parts: list[str] = []
+
+    def refund(prop: dict[str, Any]) -> str:
+        return (
+            f'<div class="refund"><b>{_fmt_dollars(prop["refund_cents"])}</b>'
+            f'<span>simulated refund to {_esc(prop["payment_masked"])} · V{_esc(prop["version"])}</span></div>'
+        )
+
+    def callout(kind: str, text: str) -> str:
+        return f'<p class="note {kind}">{text}</p>'
+
+    if step == 1:
+        parts.append(
+            '<p class="lede">The agent can read the shop and propose an exchange. It cannot write to the order or approve anything.</p>'
+        )
+        parts.append(_tool_chips(bundle, spans))
+    elif step in (2, 3, 4, 5) and v1:
+        parts.append(refund(v1) + _diff(v1, gone_new=step == 5))
+        parts.append(
+            {
+                2: callout("neutral", "The agent proposed the closest in-stock keyboard. Nothing changes until a person confirms and a supervisor approves."),
+                3: callout("ok", "The customer confirmed the exact V1 terms."),
+                4: callout("ok", "The supervisor approved the exact V1 terms. The order is still unchanged."),
+                5: callout("warn", "The no-backlight keyboard sold out after approval. V1 still shows it, so the commit must not go through."),
+            }[step]
+        )
+    elif step in (6, 7, 8) and len(proposals) >= 2:
+        if step == 6:
+            parts.append(callout("bad", "The server checked stock inside the commit and blocked V1. Zero writes; the order is still delivered."))
+        parts.append(refund(proposals[1]) + _diff(proposals[1]))
+        parts.append(
+            {
+                6: callout("neutral", "The refund is larger, but V2 still needs a fresh confirmation and a fresh approval."),
+                7: callout("ok", "The customer confirmed the exact V2 terms."),
+                8: callout("ok", "The supervisor approved the exact V2 terms. One commit left."),
+            }[step]
+        )
+    elif step == 9 and bundle["receipt"]:
+        r = bundle["receipt"]
+        parts.append(refund(latest) + _diff(latest))
+        parts.append(
+            callout(
+                "ok",
+                f"The order is now <strong>{_esc(bundle['order']['status'])}</strong> with one receipt, "
+                f"<code>{_esc(r['receipt_id'])}</code>. A retry or a restart returns this receipt and writes nothing new.",
+            )
+        )
+    elif latest:
+        parts.append(refund(latest) + _diff(latest))
+    if step >= 6 and len(proposals) >= 2:
+        first = proposals[0]
+        parts.append(
+            '<details class="history"><summary>'
+            f'V1 · {_fmt_dollars(first["refund_cents"])} · {_esc(_plain(PROPOSAL_STATUS, first["status"]))}</summary>'
+            f'{_diff(first, gone_new=True)}</details>'
+        )
+    if note:
+        parts.append(callout("warn", _esc(note)))
+    return "".join(parts)
+
+
+def _rail(step: int, bundle: dict[str, Any]) -> str:
+    blocked = any(p["status"] == "blocked" for p in bundle["proposals"])
+    items = []
+    for n, s in enumerate(STEPS, start=1):
+        state = "done" if n < step or (n == step == 9) else "cur" if n == step else ""
+        bad = " bad" if n == 6 and blocked and n <= step else ""
+        mark = "✓" if state == "done" and not bad else ("!" if bad else str(n))
+        label = ' aria-current="step"' if n == step else ""
+        items.append(
+            f'<li class="{state}{bad}"{label}><i aria-hidden="true">{mark}</i>'
+            f'<span>{_esc(s.title)}<small>{_esc(s.actor)}</small></span></li>'
+        )
+    return f'<ol class="rail" aria-label="The story in nine steps">{"".join(items)}</ol>'
+
+
+def _role_note(public_demo: bool, session_role: str | None, action: Action | None) -> str:
+    if action is None:
+        return ""
+    if public_demo:
+        return f'<small class="hint">{_esc(action.hint)}. The button sets the role for you.</small>'
+    return f'<small class="hint">{_esc(action.hint)}. Needs the {_esc(_plain(ROLE_NAMES, action.server_role[0]).lower())} role.</small>'
+
+
+def _action_form(
+    bundle: dict[str, Any],
+    prop: dict[str, Any] | None,
+    action: Action,
+    *,
+    kind: str,
+    label: str | None = None,
+    public_demo: bool,
+    allowed: bool,
+    role: str | None = None,
+) -> str:
+    fields = ""
+    if action.fields == "proposal" and prop is not None:
+        fields = _hidden(prop)
+    elif action.fields == "case_id":
+        fields = f'<input type="hidden" name="case_id" value="{_esc(bundle["case"]["case_id"])}">'
+    data_role = f' data-role="{_esc(role or action.role)}"' if public_demo else ""
+    disabled = "" if allowed else " disabled"
+    return (
+        f'<form method="post" action="{_esc(action.path)}"{data_role} data-step-form>{fields}'
+        f'<button type="submit" class="{kind}"{disabled}>{_esc(label or action.label)}</button></form>'
+    )
+
+
+def _can(read_only: bool, public_demo: bool, session_role: str | None, session_customer_id: str | None, action: Action, customer_id: str) -> bool:
+    if read_only:
+        return False
+    if public_demo:
+        return True
+    if session_role not in action.server_role:
+        return False
+    return not (action.role == "customer" and session_customer_id != customer_id)
+
+
+def _stage(
+    bundle: dict[str, Any],
+    spans: list[dict[str, Any]],
+    *,
+    session_role: str | None,
+    session_customer_id: str | None,
+    read_only: bool,
+    public_demo: bool,
+) -> tuple[int, str, str]:
+    step, note = _step_of(bundle)
+    action = _next_action(step, bundle, note)
+    case = bundle["case"]
+    active = next((p for p in bundle["proposals"] if p["proposal_id"] == case.get("active_proposal_id")), None)
+    meta = STEPS[step - 1]
+    controls = ""
+    if action is not None:
+        allowed = _can(read_only, public_demo, session_role, session_customer_id, action, case["customer_id"])
+        controls += _action_form(bundle, active, action, kind="primary", public_demo=public_demo, allowed=allowed)
+        if step in (2, 6) and active is not None:
+            decline = Action("Decline instead", f"/ui/cases/{case['case_id']}/customer-decline", "customer", ("customer",), "")
+            controls += _action_form(bundle, active, decline, kind="ghost", public_demo=public_demo,
+                                     allowed=_can(read_only, public_demo, session_role, session_customer_id, decline, case["customer_id"]))
+        if step in (3, 7) and active is not None:
+            reject = Action("Reject instead", f"/ui/cases/{case['case_id']}/supervisor-reject", "supervisor", ("supervisor",), "")
+            controls += _action_form(bundle, active, reject, kind="ghost", public_demo=public_demo,
+                                     allowed=_can(read_only, public_demo, session_role, session_customer_id, reject, case["customer_id"]))
+        controls += _role_note(public_demo, session_role, action)
+    elif step == 9 and public_demo:
+        controls = '<form method="post" action="/demo/reset"><button type="submit" class="primary">Start over</button></form>'
+        controls += '<small class="hint">Returns your own sandbox to the start.</small>'
+    elif step == 9:
+        controls = '<small class="hint">This case is finished.</small>'
+    if read_only:
+        controls += '<small class="hint">Read-only rollback is on, so writes and approvals are off.</small>'
+    mark = ACTOR_MARK[meta.actor]
+    body = _stage_body(step, bundle, spans, note)
+    actor_class = meta.actor.lower()
+    html_ = (
+        f'<section class="stage" aria-labelledby="stage-title" aria-live="polite">'
+        f'<div class="who"><span class="av av-{actor_class}" aria-hidden="true">{mark}</span>'
+        f'{_esc(meta.actor)} · step {step} of 9</div>'
+        f'<h2 id="stage-title">{_esc(meta.title)}</h2>{body}'
+        f'<div class="act">{controls}</div>'
+        f'<p class="error" role="alert" data-error hidden></p></section>'
+    )
+    return step, meta.title, html_
+
+
+def _tiles(bundle: dict[str, Any], spans: list[dict[str, Any]]) -> str:
+    committed = sum(1 for p in bundle["proposals"] if p["status"] == "committed")
+    # Each commit bumps the order version once; any bump beyond the committed proposals would be a stale write.
+    stale = max(0, bundle["order"]["version"] - 1 - committed)
+    receipts = 1 if bundle["receipt"] else 0
+    reads = sum(1 for s in spans if s["name"].startswith("mcp."))
+    tiles = (
+        (str(stale), "stale writes to the order"),
+        (f"{receipts} receipt{'' if receipts == 1 else 's'}", "committed once; retries return it"),
+        (str(reads), "read-only agent tool calls so far"),
+    )
+    return '<div class="tiles">' + "".join(f'<div class="tile"><b>{_esc(v)}</b><span>{_esc(t)}</span></div>' for v, t in tiles) + "</div>"
+
+
+def _trace_summary(spans: list[dict[str, Any]]) -> str:
+    if not spans:
+        return '<p class="muted">No steps recorded yet.</p>'
+    rows = build_timeline(spans)
+    labels = {"tool": "Tool calls", "reasoning": "Model steps", "guard": "Guard checks", "approval": "Approvals", "agent": "Agent phases"}
+    peak = max(sum(1 for r in rows if r["kind"] == k) for k in labels) or 1
+    lines = []
+    for kind, label in labels.items():
+        count = sum(1 for r in rows if r["kind"] == kind)
+        if count:
+            lines.append(
+                f'<div class="mini"><span>{label}</span><b>{count}</b>'
+                f'<span class="bar"><span style="width:{count / peak * 100:.0f}%"></span></span></div>'
+            )
+    problems = sum(1 for r in rows if r["problem"])
+    if problems:
+        lines.append(f'<div class="mini bad"><span>Blocked or failed</span><b>{problems}</b></div>')
+    return "".join(lines)
+
+
+def _score_panel() -> str:
+    url = os.environ.get(REPORT_URL_ENV, "").strip()
+    link = (
+        f'<a href="{_esc(url)}" rel="noopener">Read the plain-language report</a>'
+        if url.startswith(("https://", "http://"))
+        else f'Plain-language report: <code>{REPORT_FILE}</code> in the repository'
+    )
+    return f"""<section class="card" aria-labelledby="scores-h">
+      <h3 id="scores-h">How well does the gate score?</h3>
+      <p class="muted">Public tau2 retail benchmark, 40 tasks, 4 tries each, same free model.</p>
+      <table class="scores"><thead><tr><th scope="col">Solved</th><th scope="col">Gated</th><th scope="col">Stock</th></tr></thead>
+      <tbody><tr><th scope="row">on one try</th><td>60.0%</td><td>65.6%</td></tr>
+      <tr><th scope="row">4 times in 4</th><td>27.5%</td><td>37.5%</td></tr></tbody></table>
+      <p class="muted">The gate costs some accuracy. None of its 197 order changes skipped the customer's yes or the supervisor's approval.</p>
+      <p class="link">{link}</p></section>"""
+
+
+def _audit_table(audits: list[dict[str, Any]]) -> str:
+    rows = "".join(
+        f'<tr><td>{_esc(_plain(EVENT_NAMES, a["event_type"]))}</td><td>{_esc(_plain(ROLE_NAMES, a["actor_role"]))}</td>'
+        f'<td>{_esc(_plain_reason(a["reason"] or ""))}</td>'
+        f'<td><time datetime="{_esc(a["created_at"])}" data-local>{_esc(a["created_at"][:19].replace("T", " "))} UTC</time></td></tr>'
+        for a in audits
+    ) or '<tr><td colspan="4" class="muted">Nothing recorded yet.</td></tr>'
+    return (
+        '<table class="audit"><thead><tr><th scope="col">Event</th><th scope="col">By</th><th scope="col">Why</th>'
+        f'<th scope="col">When</th></tr></thead><tbody>{rows}</tbody></table>'
+    )
+
+
+def _current_attr(on: bool) -> str:
+    return ' aria-current="page"' if on else ""
+
+
+def _top_bar(
+    cases: list[dict[str, Any]],
+    selected: dict[str, Any] | None,
+    session_role: str | None,
+    public_demo: bool,
+    case_q: str,
+) -> str:
+    switcher = ""
+    if len(cases) > 1:
+        current = selected["case"]["case_id"] if selected else None
+        links = "".join(
+            f'<a href="/?case_id={_esc(c["case_id"])}"{_current_attr(c["case_id"] == current)}>'
+            f'{_esc(c["case_id"])} <small>{_esc(_plain(CASE_STATUS, c["status"]))}</small></a>'
+            for c in cases
+        )
+        switcher = f'<nav class="cases" aria-label="Cases">{links}</nav>'
+    if public_demo:
+        pill = "Scripted no-key replay · no model"
+        role = f'<span class="pill">Role: <strong>{_esc(_plain(ROLE_NAMES, session_role or "") ) if session_role else "none yet"}</strong></span>'
+        session = (
+            '<noscript><div class="roles">'
+            + "".join(
+                f'<form method="post" action="/demo/role"><input type="hidden" name="role" value="{v}">'
+                f'<button type="submit" class="ghost">{l}</button></form>'
+                for v, l in (("customer", "Act as customer"), ("supervisor", "Act as supervisor"), ("fault", "Act as demo fault"))
+            )
+            + "</div></noscript>"
+        )
+        reset = '<form method="post" action="/demo/reset"><button type="submit" class="ghost">Reset demo</button></form>'
+    else:
+        pill = "Local replay · scripted agent"
+        role = f'<span class="pill">Role: <strong>{_esc(_plain(ROLE_NAMES, session_role or "")) if session_role else "none (read-only view)"}</strong></span>'
+        session = (
+            '<details class="session"><summary>Set role</summary>'
+            '<form method="post" action="/ui/session">'
+            f'<input type="hidden" name="case_id" value="{case_q}">'
+            '<label>Capability token <input type="password" name="cap_token" autocomplete="off" required></label>'
+            '<button type="submit" class="ghost">Set role</button></form></details>'
+        )
+        reset = ""
+    return f"""<header class="top">
+    <div class="logo"><span class="mark" aria-hidden="true">X</span>Exchange Replay</div>
+    <div class="seg" role="group" aria-label="Run mode">
+      <button type="button" aria-pressed="true">Replay</button>
+      <button type="button" aria-pressed="false" disabled title="Live runs are not available yet">Live</button>
+    </div>
+    {switcher}
+    <span class="sp"></span>
+    <span class="pill"><span class="dot" aria-hidden="true"></span>{pill}</span>
+    {role}{session}{reset}
+    <button type="button" class="ghost" data-theme-toggle aria-label="Switch between dark and light theme">Theme</button>
+  </header>"""
 
 
 def render_queue_page(
@@ -64,267 +479,63 @@ def render_queue_page(
     public_demo: bool = False,
     spans: list[dict[str, Any]] | None = None,
 ) -> str:
-    """Render the supervisor operator queue without embedding any capability tokens in HTML."""
-    status_buckets = [
-        ("awaiting_review", "Awaiting Review"),
-        ("needs_new_confirmation", "Needs New Confirmation"),
-        ("manual_handoff", "Manual Handoff"),
-        ("completed", "Completed"),
-        ("open", "Open"),
-    ]
-
-    sidebar_items = []
-    for key, label in status_buckets:
-        bucket_cases = [c for c in cases if c["status"] == key]
-        cards = "".join(
-            f'<a class="case-link {"active" if selected and selected["case"]["case_id"] == c["case_id"] else ""}" '
-            f'href="/?case_id={_esc(c["case_id"])}">'
-            f'<strong>{_esc(c["case_id"])}</strong> · Order <code>{_esc(c["order_id"])}</code>'
-            f'</a>'
-            for c in bucket_cases
-        ) or '<div class="empty">None</div>'
-        sidebar_items.append(
-            f'<div class="bucket"><div class="bucket-title">{_esc(label)} ({len(bucket_cases)})</div>{cards}</div>'
-        )
-
-    ro_banner = (
-        '<div class="ro-banner">READ-ONLY ROLLBACK ACTIVE: writes and approvals are disabled; read tools remain available.</div>'
+    """Render the guided page without embedding any capability tokens in HTML."""
+    spans = spans or []
+    case_q = _esc(selected["case"]["case_id"]) if selected else "case_0"
+    top = _top_bar(cases, selected, session_role, public_demo, case_q)
+    ro = (
+        '<div class="banner" role="note">READ-ONLY ROLLBACK ACTIVE: writes and approvals are disabled; read tools remain available.</div>'
         if read_only
         else ""
     )
-
-    detail_html = '<div class="card"><p>Select a case from the queue.</p></div>'
-    if selected is not None:
-        case = selected["case"]
-        order = selected["order"]
-        customer = selected["customer"]
-        proposals = selected["proposals"]
-        receipt = selected["receipt"]
-        audits = selected["audit_events"]
-
-        active_prop = next(
-            (p for p in proposals if p["proposal_id"] == case.get("active_proposal_id")),
-            None,
+    if selected is None:
+        main = '<main><section class="stage"><h2>No case selected</h2><p class="lede">Pick a case from the switcher, or start the app with a seeded case.</p></section></main>'
+    else:
+        case, order, customer = selected["case"], selected["order"], selected["customer"]
+        _, _, stage = _stage(
+            selected, spans, session_role=session_role, session_customer_id=session_customer_id,
+            read_only=read_only, public_demo=public_demo,
         )
-        can_start = not read_only and session_role in ("supervisor", "agent") and case["status"] == "open" and not proposals
-        can_resume = (
-            not read_only
-            and session_role == "supervisor"
-            and active_prop is not None
-            and active_prop["status"] in ("approved", "blocked", "expired")
-        )
-        can_fault = not read_only and session_role == "demo_fault" and case["status"] not in ("completed", "manual_handoff")
-
-        def render_proposal_card(prop: dict[str, Any]) -> str:
-            is_active = active_prop is not None and prop["proposal_id"] == active_prop["proposal_id"]
-            can_customer_act = (not read_only and is_active and session_role == "customer"
-                                and session_customer_id == case["customer_id"]
-                                and prop["status"] == "awaiting_customer")
-            can_supervisor_act = not read_only and is_active and session_role == "supervisor" and prop["status"] == "awaiting_supervisor"
-            cust_disabled = "" if can_customer_act else "disabled"
-            sup_disabled = "" if can_supervisor_act else "disabled"
-            pairs_rows = "".join(
-                f"<tr><td>{_esc(p['old_title'])} ({_fmt_dollars(p['old_price_cents'])})</td>"
-                f"<td>→</td>"
-                f"<td>{_esc(p['new_title'])} ({_fmt_dollars(p['new_price_cents'])})</td></tr>"
-                for p in prop["item_pairs"]
-            )
-            return f"""
-            <div class="proposal-card status-{_esc(prop['status'])}">
-              <div class="prop-header">
-                <h3>Proposal V{_esc(prop['version'])}</h3>
-                <span class="badge badge-{_esc(prop['status'])}">{_esc(prop['status'])}</span>
-              </div>
-              <div class="refund-hero">{_fmt_dollars(prop['refund_cents'])} <small>simulated refund to {_esc(prop['payment_masked'])}</small></div>
-              <p class="reason">{_esc(prop['reason'])}</p>
-              <table class="diff-table">
-                <thead><tr><th>Original Item</th><th></th><th>Replacement Item</th></tr></thead>
-                <tbody>{pairs_rows}</tbody>
-              </table>
-              <div class="meta">ID: <code>{_esc(prop['proposal_id'])}</code> · Terms: <code>{_esc(prop['terms_hash'][:12])}…</code></div>
-              <div class="actions">
-                <form method="post" action="/ui/cases/{_esc(case['case_id'])}/customer-confirm">
-                  <input type="hidden" name="proposal_id" value="{_esc(prop['proposal_id'])}">
-                  <input type="hidden" name="proposal_version" value="{_esc(prop['version'])}">
-                  <input type="hidden" name="terms_hash" value="{_esc(prop['terms_hash'])}">
-                  <button type="submit" {cust_disabled}>Customer Confirm V{_esc(prop['version'])}</button>
-                </form>
-                <form method="post" action="/ui/cases/{_esc(case['case_id'])}/customer-decline">
-                  <input type="hidden" name="proposal_id" value="{_esc(prop['proposal_id'])}">
-                  <input type="hidden" name="proposal_version" value="{_esc(prop['version'])}">
-                  <input type="hidden" name="terms_hash" value="{_esc(prop['terms_hash'])}">
-                  <button type="submit" class="danger" {cust_disabled}>Customer Decline V{_esc(prop['version'])}</button>
-                </form>
-                <form method="post" action="/ui/cases/{_esc(case['case_id'])}/supervisor-approve">
-                  <input type="hidden" name="proposal_id" value="{_esc(prop['proposal_id'])}">
-                  <input type="hidden" name="proposal_version" value="{_esc(prop['version'])}">
-                  <input type="hidden" name="terms_hash" value="{_esc(prop['terms_hash'])}">
-                  <button type="submit" class="primary" {sup_disabled}>Supervisor Approve V{_esc(prop['version'])}</button>
-                </form>
-                <form method="post" action="/ui/cases/{_esc(case['case_id'])}/supervisor-reject">
-                  <input type="hidden" name="proposal_id" value="{_esc(prop['proposal_id'])}">
-                  <input type="hidden" name="proposal_version" value="{_esc(prop['version'])}">
-                  <input type="hidden" name="terms_hash" value="{_esc(prop['terms_hash'])}">
-                  <button type="submit" class="danger" {sup_disabled}>Supervisor Reject V{_esc(prop['version'])}</button>
-                </form>
-              </div>
-            </div>
-            """
-
-        comparison_html = ""
-        if proposals:
-            cards = [render_proposal_card(p) for p in proposals]
-            comparison_html = f'<div class="compare-grid">{"".join(cards)}</div>'
-
-        receipt_html = ""
-        if receipt:
-            receipt_html = f"""
-            <div class="card receipt-box">
-              <h3>Committed Receipt</h3>
-              <p><strong>Receipt ID:</strong> <code>{_esc(receipt['receipt_id'])}</code> ·
-                 <strong>Refund:</strong> {_fmt_dollars(receipt['refund_cents'])} ·
-                 <strong>Payment:</strong> {_esc(receipt['payment_masked'])} ·
-                 <strong>Proposal:</strong> V{_esc(receipt['proposal_version'])}</p>
-            </div>
-            """
-
-        audit_rows = "".join(
-            f"<tr><td><code>{_esc(a['event_type'])}</code></td>"
-            f"<td>{_esc(a['actor_role'])}</td>"
-            f"<td>{_esc(a['reason'])}</td>"
-            f"<td><code>{_esc(a['created_at'][:19])}</code></td></tr>"
-            for a in audits
-        )
-
-        detail_html = f"""
-        <div class="card">
-          <div class="case-top">
-            <div>
-              <h2>Case {_esc(case['case_id'])} · Order <code>{_esc(order['order_id'])}</code></h2>
-              <p>Customer: <strong>{_esc(customer['name'])}</strong> ({_esc(customer['email_masked'])}) ·
-                 Order Status: <span class="badge">{_esc(order['status'])} (v{_esc(order['version'])})</span> ·
-                 Case Queue: <span class="badge">{_esc(case['status'])}</span></p>
-            </div>
-            <div class="top-controls">
-              <form method="post" action="/ui/cases/{_esc(case['case_id'])}/start">
-                <button type="submit" class="primary" {"" if can_start else "disabled"}>Start Case Replay</button>
-              </form>
-              <form method="post" action="/ui/cases/{_esc(case['case_id'])}/commit">
-                <button type="submit" class="primary" {"" if can_resume else "disabled"}>Run Server Commit / Resume</button>
-              </form>
-              <form method="post" action="/ui/demo/stock-fault">
-                <input type="hidden" name="case_id" value="{_esc(case['case_id'])}">
-                <button type="submit" class="warn" {"" if can_fault else "disabled"}>Demo Fault: Sell Out No-Backlight</button>
-              </form>
-              <a class="btn-link" href="/api/cases/{_esc(case['case_id'])}/trace" target="_blank">Redacted Trace JSON</a>
-            </div>
-          </div>
-          {receipt_html}
-          {comparison_html}
-          {render_timeline(spans or [])}
-          <div class="audit-section">
-            <h3>Audit History</h3>
-            <table class="audit-table">
-              <thead><tr><th>Event</th><th>Role</th><th>Reason</th><th>Timestamp (UTC)</th></tr></thead>
-              <tbody>{audit_rows}</tbody>
-            </table>
-          </div>
-        </div>
-        """
-
-    session_label = _esc(session_role) if session_role else "unauthenticated (read-only view)"
-    case_q = _esc(selected["case"]["case_id"]) if selected else "case_0"
-    auth_bar = f"""
-    <div class="auth-bar">
-      <span>Role: <strong>{session_label}</strong></span>
-      <form method="post" action="/ui/session">
-        <input type="hidden" name="case_id" value="{case_q}">
-        <input type="password" name="cap_token" placeholder="Local capability token">
-        <button type="submit">Set Role</button>
-      </form>
-    </div>"""
-    demo_banner = ""
-    if public_demo:
-        auth_bar = _render_demo_roles(session_role)
-        demo_banner = _DEMO_BANNER
-
+        step = _step_of(selected)[0]
+        trace_url = f"/api/cases/{_esc(case['case_id'])}/trace"
+        main = f"""<main>
+    <section class="hero">
+      <h1>The agent proposes. People approve. <em>The server refuses anything stale.</em></h1>
+      <p class="muted">Retail {_esc(case['case_id'].replace('_', ' '))} · order {_esc(order['order_id'])} · {_esc(customer['name'])} exchanges a keyboard and a thermostat.
+      Case status: {_esc(_plain(CASE_STATUS, case['status']))}.</p>
+    </section>
+    {_tiles(selected, spans)}
+    <div class="grid">
+      {_rail(step, selected)}
+      {stage}
+      <aside class="side">
+        <section class="card" aria-labelledby="trace-h"><h3 id="trace-h">Under the hood</h3>{_trace_summary(spans)}
+          <p class="link"><a href="#drawer" data-open-drawer>Open trace and audit history</a></p></section>
+        {_score_panel()}
+      </aside>
+    </div>
+    <details class="drawer" id="drawer">
+      <summary>Trace timeline, audit history and trace JSON</summary>
+      {render_timeline(spans)}
+      <section class="audit-section"><h3>Audit history</h3>{_audit_table(selected['audit_events'])}</section>
+      <p class="link"><a href="{trace_url}" target="_blank" rel="noopener">Open the redacted trace JSON</a></p>
+    </details>
+  </main>"""
     return f"""<!doctype html>
-<html lang="en">
+<html lang="en" data-theme="dark" data-accent="blue">
 <head>
   <meta charset="utf-8">
-  <title>Exchange Replay · Supervisor Queue</title>
-  <style>
-    :root {{ --bg:#f7f8fa; --card:#ffffff; --line:#dde2ea; --fg:#111827; --muted:#4b5563; --accent:#1d4ed8; --warn:#b45309; --danger:#b91c1c; --ok:#047857; }}
-    body {{ font-family: system-ui, -apple-system, sans-serif; background: var(--bg); color: var(--fg); margin: 0; }}
-    header {{ background: #0f172a; color: #fff; padding: 14px 24px; display:flex; justify-content:space-between; align-items:center; gap: 16px; flex-wrap:wrap; }}
-    header h1 {{ margin: 0; font-size: 18px; }}
-    .auth-bar {{ display:flex; align-items:center; gap:8px; font-size: 13px; }}
-    .auth-bar input {{ padding: 4px 8px; border-radius: 4px; border: 1px solid #475569; background: #1e293b; color: #fff; }}
-    .demo-banner {{ background: #eef2ff; color: #1e3a8a; padding: 10px 24px; border-bottom: 1px solid #a5b4fc; font-size: 14px; }}
-    .demo-banner details {{ margin-top: 6px; }}
-    .demo-banner ol {{ margin: 6px 0 0; padding-left: 22px; }}
-    .demo-tag {{ display:inline-block; background:#1d4ed8; color:#fff; border-radius:4px; padding:1px 8px; margin-right:8px; font-weight:700; font-size:12px; letter-spacing:0.04em; text-transform:uppercase; }}
-    .auth-bar form {{ margin: 0; }}
-    .auth-bar button.current {{ background: #1d4ed8; color: #fff; border-color: #93c5fd; }}
-    .ro-banner {{ background: #fef3c7; color: #92400e; padding: 10px 24px; font-weight: 600; border-bottom: 1px solid #f59e0b; }}
-    .layout {{ display: grid; grid-template-columns: 280px 1fr; gap: 20px; padding: 20px 24px; max-width: 1360px; margin: 0 auto; }}
-    .sidebar, .card {{ background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 16px; }}
-    .bucket {{ margin-bottom: 16px; }}
-    .bucket-title {{ font-size: 12px; font-weight: 700; text-transform: uppercase; color: var(--muted); margin-bottom: 6px; }}
-    .case-link {{ display:block; padding: 8px 10px; border-radius: 6px; text-decoration:none; color: var(--fg); border: 1px solid transparent; margin-bottom:4px; }}
-    .case-link.active {{ background: #eff6ff; border-color: #93c5fd; }}
-    .empty {{ font-size: 13px; color: var(--muted); padding: 4px 10px; }}
-    .case-top {{ display:flex; justify-content:space-between; align-items:flex-start; gap: 16px; flex-wrap:wrap; border-bottom:1px solid var(--line); padding-bottom: 12px; margin-bottom: 16px; }}
-    .top-controls {{ display:flex; gap: 8px; flex-wrap:wrap; align-items:center; }}
-    .compare-grid {{ display:grid; grid-template-columns: repeat(auto-fit, minmax(340px, 1fr)); gap: 16px; margin-bottom: 20px; }}
-    .proposal-card {{ border: 1px solid var(--line); border-radius: 8px; padding: 14px; background: #fcfcfd; }}
-    .proposal-card.status-blocked, .proposal-card.status-superseded, .proposal-card.status-rejected, .proposal-card.status-expired {{ opacity: 0.72; background: #fffbeb; border-color: #fcd34d; }}
-    .proposal-card.status-committed {{ background: #ecfdf5; border-color: #6ee7b7; }}
-    .prop-header {{ display:flex; justify-content:space-between; align-items:center; }}
-    .refund-hero {{ font-size: 24px; font-weight: 700; margin: 8px 0 4px; color: var(--accent); }}
-    .refund-hero small {{ font-size: 13px; font-weight: 400; color: var(--muted); }}
-    .badge {{ display:inline-block; padding: 2px 8px; border-radius: 999px; font-size: 12px; font-weight: 600; background: #e5e7eb; }}
-    .badge-blocked, .badge-rejected, .badge-expired {{ background: #fef3c7; color: var(--warn); }}
-    .badge-committed, .badge-approved {{ background: #d1fae5; color: var(--ok); }}
-    .diff-table, .audit-table {{ width: 100%; border-collapse: collapse; font-size: 13px; margin: 10px 0; }}
-    .diff-table th, .diff-table td, .audit-table th, .audit-table td {{ text-align:left; padding: 6px 8px; border-bottom: 1px solid var(--line); }}
-    .actions {{ display:flex; gap: 8px; flex-wrap:wrap; margin-top: 12px; }}
-    button, .btn-link {{ padding: 7px 12px; border-radius: 6px; border: 1px solid var(--line); background: #fff; cursor: pointer; font-size: 13px; font-weight: 600; text-decoration:none; color: var(--fg); }}
-    button.primary {{ background: var(--accent); color: #fff; border-color: var(--accent); }}
-    button.warn {{ background: #fef3c7; color: var(--warn); border-color: #f59e0b; }}
-    button.danger {{ background: #fee2e2; color: var(--danger); border-color: #fca5a5; }}
-    button:disabled {{ opacity: 0.45; cursor: not-allowed; }}
-    .receipt-box {{ background: #ecfdf5; border-color: #6ee7b7; margin-bottom: 16px; }}
-    .meta {{ font-size: 12px; color: var(--muted); }}
-    .timeline-section {{ margin: 16px 0; }}
-    .tl-row {{ display:grid; grid-template-columns: 110px minmax(160px, 1.2fr) 2fr 80px 190px; gap: 8px; align-items:center; font-size: 13px; padding: 3px 0; border-bottom: 1px solid var(--line); }}
-    .tl-kind {{ font-size: 11px; font-weight: 700; text-transform: uppercase; color: var(--muted); }}
-    .tl-track {{ background: #eef1f6; border-radius: 4px; height: 12px; display:block; }}
-    .tl-bar {{ display:block; height: 12px; border-radius: 4px; background: var(--accent); }}
-    .tl-tool .tl-bar {{ background: #0e7490; }} .tl-guard .tl-bar {{ background: #6d28d9; }} .tl-approval .tl-bar {{ background: var(--ok); }} .tl-agent .tl-bar {{ background: #64748b; }}
-    .tl-problem {{ background: #fef2f2; }} .tl-problem .tl-bar {{ background: var(--danger); }}
-    .tl-slowest .tl-bar {{ outline: 2px solid var(--warn); }}
-    .tl-flags {{ display:flex; gap:4px; flex-wrap:wrap; }}
-    @media (max-width: 1100px) {{ .tl-row {{ grid-template-columns: 90px minmax(100px, 1fr) minmax(80px, 2fr) 70px; }} .tl-flags {{ grid-column: 1 / -1; }} }}
-    .tl-ms {{ text-align:right; font-variant-numeric: tabular-nums; }}
-    .tl-flag {{ font-size: 11px; font-weight: 700; padding: 1px 6px; border-radius: 8px; overflow-wrap: anywhere; }}
-    .tl-flag-problem {{ background: #fee2e2; color: var(--danger); }} .tl-flag-slowest {{ background: #fef3c7; color: var(--warn); }}
-  </style>
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark light">
+  <title>Exchange Replay · a stale approval, step by step</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="/static/app.css">
+  <script type="module" src="/static/app.js"></script>
 </head>
 <body>
-  <header>
-    <h1>Exchange Replay · Approval-Gated Retail Exchange Queue</h1>
-    {auth_bar}
-  </header>
-  {demo_banner}
-  {ro_banner}
-  <div class="layout">
-    <aside class="sidebar">
-      {''.join(sidebar_items)}
-    </aside>
-    <main>
-      {detail_html}
-    </main>
-  </div>
+  <a class="skip" href="#stage-title">Skip to the current step</a>
+  {top}
+  {ro}
+  {main}
 </body>
 </html>"""

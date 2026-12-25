@@ -2,8 +2,8 @@
 
 ## Queue States
 
-- **Open**: Case initialized; click **Start Case Replay** to run bounded MCP reads and prepare V1.
-- **Awaiting Review**: Customer confirmed exact terms; verify original vs. replacement items, masked payment method, and simulated refund before clicking **Supervisor Approve**.
+- **Open**: Case initialized; click **Start the agent** to run bounded MCP reads and prepare V1.
+- **Awaiting Review**: Customer confirmed exact terms; verify original vs. replacement items, masked payment method, and simulated refund before clicking **Approve V1 as the supervisor** (or V2).
 - **Needs New Confirmation**: Server blocked or expired a previously active proposal. Review all proposal versions side by side; obsolete V1 buttons are disabled and rejected server-side. Obtain fresh customer confirmation before approving V2.
 - **Manual Handoff**: Customer declined, supervisor rejected, or agent hit step budget. Order remains `delivered` with zero writes; handle manually outside the automated flow.
 - **Completed**: Order updated once to `exchange requested` with a committed audit event and unique receipt.
