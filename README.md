@@ -90,7 +90,7 @@ flowchart LR
 | [`mcp_server.py`](src/exchange_replay/mcp_server.py) | Read-only MCP tools: `find_customer`, `get_order`, `search_catalog`, `get_variant_availability`, `get_policy_rules`. |
 | [`agent/graph.py`](src/exchange_replay/agent/graph.py) | Bounded LangGraph workflow with a 12-call budget. The approval step pauses with `interrupt()` and has no side effects. |
 | [`domain/db.py`](src/exchange_replay/domain/db.py) | The only writer: re-validates every invariant and writes the order, audit event and receipt in one transaction. |
-| [`api.py`](src/exchange_replay/api.py) and [`ui.py`](src/exchange_replay/ui.py) | HTTP API with role-specific capability tokens, and the HTML supervisor queue. |
+| [`api.py`](src/exchange_replay/api.py) and [`ui.py`](src/exchange_replay/ui.py) | HTTP API with role-specific capability tokens, and the guided HTML page. |
 | [`tau2_gate/`](src/exchange_replay/tau2_gate/) | The same propose, confirm, approve and re-check steps for all seven τ²-bench retail write tools. |
 
 Invariants the store enforces:
@@ -169,7 +169,7 @@ The app is bound to `127.0.0.1:8000` and keeps its data in a Compose volume.
 
 ### Run the replay in the supervisor queue
 
-Open `http://127.0.0.1:8000/?case_id=case_0` and enter a local capability token in the header. In local sandbox mode the defaults are:
+Open `http://127.0.0.1:8000/?case_id=case_0` and enter a local capability token under **Set role** in the top bar. In local sandbox mode the defaults are:
 
 | Role | Token |
 | --- | --- |
@@ -177,7 +177,7 @@ Open `http://127.0.0.1:8000/?case_id=case_0` and enter a local capability token 
 | Customer | `cap_customer_local` |
 | Demo fault | `cap_demo_fault_local` |
 
-Press **Start Case Replay**, then follow the steps in [the reviewer walkthrough](docs/walkthrough.md). To keep data across restarts, start the server again with the same `EXCHANGE_REPLAY_DATA_DIR`. For a fresh replay, point it at a new directory.
+Press **Start the agent**, then follow the steps in [the reviewer walkthrough](docs/walkthrough.md). To keep data across restarts, start the server again with the same `EXCHANGE_REPLAY_DATA_DIR`. For a fresh replay, point it at a new directory.
 
 ### Configuration
 
@@ -268,7 +268,7 @@ exchange-replay/
 │   ├── fixtures/         # Pinned τ²-bench case 0 data
 │   ├── tau2_gate/        # Gated agent, environment, store and policy for τ²-bench retail
 │   ├── api.py            # FastAPI endpoints and capability tokens
-│   ├── ui.py             # HTML supervisor queue
+│   ├── ui.py             # guided HTML page
 │   ├── mcp_server.py     # Read-only MCP server and client
 │   ├── public_demo.py    # Public demo host with per-visitor sandboxes
 │   ├── timeline.py       # Trace timeline for the queue
