@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 import math
+import threading
 from math import comb
 from typing import Any
 
@@ -96,6 +97,7 @@ class SpendGuard:
         self.by_role: dict[str, float] = {}
         self.tokens_by_role: dict[str, list[int]] = {}
         self.calls = 0
+        self._lock = threading.Lock()
 
     def cost(self, input_tokens: int, output_tokens: int) -> float:
         return input_tokens * self.price_in / 1e6 + output_tokens * self.price_out / 1e6
@@ -117,16 +119,24 @@ class SpendGuard:
         self._add(role, self.cost(input_tokens, output_tokens), input_tokens, output_tokens)
 
     def charge_unknown(self, role: str, bound: float, input_tokens: int) -> None:
-        self.unreconciled += 1
+        with self._lock:
+            self.unreconciled += 1
         self._add(role, bound, input_tokens, self.output_cap_tokens)
 
     def _add(self, role: str, cost: float, input_tokens: int, output_tokens: int) -> None:
-        self.spent += cost
-        self.by_role[role] = self.by_role.get(role, 0.0) + cost
-        tokens = self.tokens_by_role.setdefault(role, [0, 0])
-        tokens[0] += input_tokens
-        tokens[1] += output_tokens
-        self.calls += 1
+        with self._lock:
+            self.spent += cost
+            self.by_role[role] = self.by_role.get(role, 0.0) + cost
+            tokens = self.tokens_by_role.setdefault(role, [0, 0])
+            tokens[0] += input_tokens
+            tokens[1] += output_tokens
+            self.calls += 1
+
+    def snapshot(self) -> dict[str, Any]:
+        """A consistent copy of the totals, for a checkpoint written while workers still add calls."""
+        with self._lock:
+            return {"spent": self.spent, "calls": self.calls, "unreconciled": self.unreconciled,
+                    "by_role": dict(self.by_role), "tokens_by_role": {r: list(t) for r, t in self.tokens_by_role.items()}}
 
 
 def summarize(trials: list[Trial], *, test_ids: list[str], outside_dev_ids: set[str], inspected_ids: set[str],
@@ -219,7 +229,10 @@ def render_report(summary: dict[str, Any]) -> str:
         f"- Trials per task: {summary['trials_per_task']}. "
         + ("Free-tier mode (billing not verified by the runner); " if summary.get("free_tier") else f"Spend ceiling ${summary['ceiling_usd']:.2f}; ")
         + f"calls run one at a time with an output cap of {summary['output_cap_tokens']:,} tokens"
-        + (f", paced at {summary['rpm_limit']} RPM." if summary.get("rpm_limit") else "."),
+        + (f", paced at {summary['rpm_limit']:g} RPM by {summary.get('workers', 1)} "
+           f"{'worker' if summary.get('workers', 1) == 1 else 'workers'} sharing the one cap "
+           f"(average {summary.get('average_rpm', 0)} RPM, busiest minute {summary.get('peak_rpm', 0)} calls)."
+           if summary.get("rpm_limit") else "."),
         f"- Cost, estimated from token use at ${summary['prices']['input']}/M input and "
         f"${summary['prices']['output']}/M output tokens, not read from a bill: ${summary['recorded_cost_usd']:.2f} over "
         f"{summary['model_calls']} calls ({roles}). {summary['unreconciled_calls']} calls raised or returned no "

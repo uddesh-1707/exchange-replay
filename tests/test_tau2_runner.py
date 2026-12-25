@@ -446,7 +446,7 @@ def test_rate_pacer_sleeps_when_exceeding_rpm(monkeypatch):
     pacer.wait()
     pacer.wait()
 
-    assert len(slept) == 1 and slept[0] > 59.0
+    assert sum(slept) > 59.0 and pacer.peak_per_minute() == 2  # the third call waits out a minute, spaced from the second
 
 
 def test_free_tier_daily_limit_stops_cleanly_and_state_resumes_and_reuses(live, tmp_path, monkeypatch):

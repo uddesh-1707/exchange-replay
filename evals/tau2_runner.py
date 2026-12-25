@@ -17,8 +17,11 @@ import hashlib
 import json
 import os
 import platform
+import random
 import sys
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import contextmanager
 from importlib import metadata
 from pathlib import Path
@@ -61,6 +64,14 @@ FREE_TIER_MODELS = {
     "gemini/gemini-3.1-flash-lite",
     "gemini/gemini-2.5-flash",
 }
+# NVIDIA's build.nvidia.com free catalog, served through litellm's nvidia_nim provider. One model plays the agent, the
+# simulated customer and the judge, so the score names a single model; the key lives in NVIDIA_NIM_API_KEY, which is
+# the variable litellm reads for this provider.
+NVIDIA_PREFIX = "nvidia_nim/"
+NVIDIA_KEY_ENV = "NVIDIA_NIM_API_KEY"
+NVIDIA_MODELS = {"nvidia_nim/nvidia/nemotron-3.5-lightning-30b-a3b"}
+# build.nvidia.com's published limit for a free account, requests per minute across everything the account sends.
+NVIDIA_RPM_LIMIT = 40.0
 # Google's published maximum input for Gemini 3.8 Flash, the only priced model. Every call reserves this many input
 # tokens before dispatch, because the provider rejects a longer request without billing it and no estimate of the built
 # request is a proven bound; the reservation settles to the call's trusted usage afterwards. A call is admitted only while
@@ -74,10 +85,17 @@ def unsupported_profile(cfg: Any) -> str | None:
         return None
     if getattr(cfg, "free_tier", False):
         for role, model in (("agent", cfg.agent_model), ("customer", cfg.user_model), ("judge", cfg.judge_model)):
-            if model not in FREE_TIER_MODELS:
-                return f"The {role} model {model} is not in the free-tier allowlist: {', '.join(sorted(FREE_TIER_MODELS))}."
+            if model not in FREE_TIER_MODELS | NVIDIA_MODELS:
+                return (f"The {role} model {model} is not in the free-tier allowlist: "
+                        f"{', '.join(sorted(FREE_TIER_MODELS | NVIDIA_MODELS))}.")
         if cfg.price_in != 0.0 or cfg.price_out != 0.0:
             return "Free-tier runs must have $0 input and output prices."
+        models = {cfg.agent_model, cfg.user_model, cfg.judge_model}
+        if any(m.startswith(NVIDIA_PREFIX) for m in models):
+            if len(models) != 1:
+                return "An NVIDIA run uses one model for the agent, the customer and the judge."
+            if getattr(cfg, "rpm", 0.0) <= 0 or cfg.rpm > NVIDIA_RPM_LIMIT:
+                return f"An NVIDIA run must set --rpm above 0 and at most {NVIDIA_RPM_LIMIT:g}, the free account's limit."
         return None
     for role, model in (("agent", cfg.agent_model), ("customer", cfg.user_model), ("judge", cfg.judge_model)):
         if model not in PRICED_MODELS:
@@ -166,7 +184,8 @@ def role_of(call_name: str | None) -> str:
 
 
 class _Run:
-    """What the metered provider tells the trial loop: whether a call hit the spend ceiling or daily quota."""
+    """What the metered provider tells one trial: whether a call hit the spend ceiling or daily quota. Each worker
+    thread installs its own in _RUN, so concurrent trials never read each other's flags."""
 
     budget_hit = False
     daily_limit_hit = False
@@ -177,6 +196,9 @@ class DailyLimitExceeded(Exception):
     """Raised when the provider reports the free-tier daily request quota is exhausted."""
 
 
+_RUN: contextvars.ContextVar["_Run | None"] = contextvars.ContextVar("trial_run", default=None)
+
+
 def is_daily_limit_error(exc: BaseException) -> bool:
     """True when an HTTP 429 error comes from a per-day quota rather than a per-minute burst."""
     text = str(exc).lower()
@@ -184,26 +206,49 @@ def is_daily_limit_error(exc: BaseException) -> bool:
 
 
 class RatePacer:
-    """Sliding 60-second window pacer to keep dispatch rate under an RPM limit."""
+    """Sliding 60-second window pacer shared by every worker, so the account's total stays under an RPM limit.
+
+    A caller reserves its dispatch time under the lock and sleeps outside it, so waiting workers do not block each
+    other. `penalize` pushes every later dispatch back after a 429, which is how all workers back off together."""
 
     def __init__(self, rpm: float = 0.0) -> None:
         self.rpm = float(rpm)
         self._times: deque[float] = deque()
+        self._lock = threading.Lock()
+        self._not_before = 0.0
+        self.schedule: list[float] = []
 
     def wait(self) -> None:
         if self.rpm <= 0:
             return
-        now = time.monotonic()
-        while self._times and now - self._times[0] >= 60.0:
-            self._times.popleft()
-        if len(self._times) >= self.rpm:
-            delay = 60.0 - (now - self._times[0]) + 0.05
-            if delay > 0:
-                time.sleep(delay)
+        with self._lock:
             now = time.monotonic()
-            while self._times and now - self._times[0] >= 60.0:
+            # Dispatches are spread evenly rather than sent in a burst: NVIDIA answered 429 to 16 calls sent in about three
+            # seconds, well inside its per-minute limit.
+            at = max(now, self._not_before, self._times[-1] + 60.0 / self.rpm if self._times else 0.0)
+            while self._times and at - self._times[0] >= 60.0:
                 self._times.popleft()
-        self._times.append(time.monotonic())
+            if len(self._times) >= self.rpm:
+                at = max(at, self._times[-int(self.rpm)] + 60.0 + 0.05)
+            self._times.append(at)
+            self.schedule.append(at)
+        delay = at - time.monotonic()
+        if delay > 0:
+            time.sleep(delay)
+
+    def penalize(self, seconds: float) -> None:
+        with self._lock:
+            self._not_before = max(self._not_before, time.monotonic() + seconds)
+
+    def peak_per_minute(self) -> int:
+        """The most dispatches that fell inside any 60-second window: the figure to hold against the account's limit."""
+        with self._lock:
+            times, peak, lo = list(self.schedule), 0, 0
+        for hi, t in enumerate(times):
+            while t - times[lo] >= 60.0:
+                lo += 1
+            peak = max(peak, hi - lo + 1)
+        return peak
 
 
 def _produced_output(response: Any) -> bool:
@@ -239,7 +284,7 @@ _TRANSIENT_BACKOFFS = (2.0, 4.0, 8.0)
 
 
 @contextmanager
-def metered_provider(guard: SpendGuard, run: _Run, pacer: RatePacer | None = None) -> Any:
+def metered_provider(guard: SpendGuard, default_run: _Run, pacer: RatePacer | None = None) -> Any:
     """Meter every model call tau2 makes (agent, customer and judge all go through one `completion`), one at a time.
 
     Each attempt has an output cap and disables library retries. The runner reserves the model's maximum input plus
@@ -262,6 +307,7 @@ def metered_provider(guard: SpendGuard, run: _Run, pacer: RatePacer | None = Non
             _ROLE.reset(token)
 
     def completion(*args: Any, **kwargs: Any) -> Any:
+        run = _RUN.get() or default_run
         input_tokens = MAX_INPUT_TOKENS
         try:
             bound = guard.begin_call(input_tokens)
@@ -283,7 +329,11 @@ def metered_provider(guard: SpendGuard, run: _Run, pacer: RatePacer | None = Non
                     run.daily_limit_reason = str(exc).splitlines()[0][:200]
                     raise DailyLimitExceeded(run.daily_limit_reason) from exc
                 if attempt < len(_TRANSIENT_BACKOFFS):
-                    time.sleep(_TRANSIENT_BACKOFFS[attempt])
+                    pause = _TRANSIENT_BACKOFFS[attempt] * random.uniform(1.0, 1.5)
+                    if pacer is not None:
+                        pacer.penalize(pause)
+                    else:
+                        time.sleep(pause)
                     continue
                 raise
             except unbilled_errors:
@@ -417,10 +467,7 @@ def _save_state(path: Path | None, models: dict[str, str], trials: list[Trial], 
              "reward": t.reward, "termination": t.termination, "error": t.error, "gate": t.gate}
             for t in trials if t.error is None
         ],
-        "stats": {
-            "spent": guard.spent, "calls": guard.calls, "unreconciled": guard.unreconciled,
-            "by_role": guard.by_role, "tokens_by_role": guard.tokens_by_role,
-        },
+        "stats": guard.snapshot(),
     }
     tmp = path.with_suffix(path.suffix + ".tmp")
     tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
@@ -431,11 +478,16 @@ def run_live(cfg: argparse.Namespace) -> tuple[dict[str, Any], int]:
     from loguru import logger
 
     logger.remove()
-    key = os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY")
-    if not key and not cfg.mock_llm:
-        return {"status": "not_run", "reason": "No GEMINI_API_KEY or GOOGLE_API_KEY is set."}, 2
-    if key:
-        os.environ["GEMINI_API_KEY"] = key
+    nvidia = any(m.startswith(NVIDIA_PREFIX) for m in (cfg.agent_model, cfg.user_model, cfg.judge_model))
+    if nvidia:
+        if not os.environ.get(NVIDIA_KEY_ENV) and not cfg.mock_llm:
+            return {"status": "not_run", "reason": f"No {NVIDIA_KEY_ENV} is set."}, 2
+    else:
+        key = os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY")
+        if not key and not cfg.mock_llm:
+            return {"status": "not_run", "reason": "No GEMINI_API_KEY or GOOGLE_API_KEY is set."}, 2
+        if key:
+            os.environ["GEMINI_API_KEY"] = key
     digests = verify_pinned_data()
     # tau2 reads the judge model as a module constant, so it is replaced in-process and reported in the summary.
     import tau2.evaluator.evaluator_nl_assertions as nl
@@ -469,30 +521,58 @@ def run_live(cfg: argparse.Namespace) -> tuple[dict[str, Any], int]:
     done_keys = {(t.agent, t.task_id, t.trial) for t in trials}
     run = _Run()
     pacer = RatePacer(getattr(cfg, "rpm", 0.0))
+    workers = max(1, int(getattr(cfg, "workers", 1)))
     stopped = ""
     # Trial-major order, so a run that stops early still has complete earlier trials for pass^1.
     work = [(a, t, n) for n in range(cfg.trials) for t in tasks for a in agents
             if (a, str(t.id), n) not in done_keys]
-    with metered_provider(guard, run, pacer=pacer):
-        for agent_kind, task, n in work:
-            if not guard.may_start():
-                stopped = (f"spend ${guard.spent:.2f} plus one conversation's reserve would pass the "
-                           f"${cfg.max_cost_usd:.2f} ceiling")
-                break
-            result = _one_trial(agent_kind, task, n, cfg, run)
+    state_file = getattr(cfg, "state_file", None)
+    stop = threading.Event()
+    started = time.monotonic()
+
+    def work_item(agent_kind: str, task: Any, n: int) -> Trial | None:
+        if stop.is_set():
+            return None
+        if not guard.may_start():
+            stop.set()
+            return None
+        mine = _Run()
+        token = _RUN.set(mine)
+        try:
+            result = _one_trial(agent_kind, task, n, cfg, mine)
+        finally:
+            _RUN.reset(token)
+        if result.error in (DAILY_LIMIT, NOT_FINISHED):
+            stop.set()  # here, not when the result is folded in, so no worker starts a conversation in between
+        return result
+
+    # Results are folded in on this thread only, so the trial list and the checkpoint have one writer.
+    with metered_provider(guard, run, pacer=pacer), ThreadPoolExecutor(max_workers=workers) as pool:
+        futures = {pool.submit(work_item, a, t, n): (a, t, n) for a, t, n in work}
+        for future in as_completed(futures):
+            result = future.result()
+            if result is None:
+                continue
             trials.append(result)
-            _save_state(getattr(cfg, "state_file", None), models, trials, guard)
-            if result.error == DAILY_LIMIT:
-                stopped = f"daily free-tier limit reached ({run.daily_limit_reason})"
-                break
-            if result.error == NOT_FINISHED:
+            _save_state(state_file, models, trials, guard)
+            if result.error == DAILY_LIMIT and not stopped:
+                stopped = "daily free-tier limit reached"
+                stop.set()
+            if result.error == NOT_FINISHED and not stopped:
                 stopped = f"a model call could have passed the ${cfg.max_cost_usd:.2f} ceiling"
-                break
+                stop.set()
+    if not stopped and stop.is_set():
+        stopped = (f"spend ${guard.spent:.2f} plus one conversation's reserve would pass the "
+                   f"${cfg.max_cost_usd:.2f} ceiling")
+    elapsed = time.monotonic() - started
     inspected = inspected_ids()
     outside = {i for i in known if i not in inspected}
     summary = {
         "status": "run", "mock_llm": bool(cfg.mock_llm), "free_tier": bool(getattr(cfg, "free_tier", False)),
-        "rpm_limit": getattr(cfg, "rpm", 0.0), "single_agent_ok": bool(getattr(cfg, "allow_single_agent", False)),
+        "rpm_limit": getattr(cfg, "rpm", 0.0), "workers": workers, "elapsed_seconds": round(elapsed, 1),
+        "average_rpm": round(len(pacer.schedule) * 60.0 / elapsed, 2) if elapsed > 0 else 0.0,
+        "peak_rpm": pacer.peak_per_minute(), "calls_this_run": len(pacer.schedule),
+        "single_agent_ok": bool(getattr(cfg, "allow_single_agent", False)),
         "selected_tasks": len(test_ids),
         "intended_tasks": len(known), "outside_development": len(outside),
         "trials_per_task": cfg.trials, "ceiling_usd": cfg.max_cost_usd, "output_cap_tokens": OUTPUT_CAP_TOKENS,
@@ -534,6 +614,7 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
     p.add_argument("--reserve-usd", type=float, default=DEFAULT_RESERVE_USD)
     p.add_argument("--free-tier", action="store_true", help="assume free-tier pricing; verify provider billing separately")
     p.add_argument("--rpm", type=float, default=0.0, help="pace provider calls to stay under this requests-per-minute cap")
+    p.add_argument("--workers", type=int, default=1, help="run this many conversations at once, all under the one --rpm cap")
     p.add_argument("--state-file", type=Path, help="save completed trials after each trial and resume from here")
     p.add_argument("--allow-single-agent", action="store_true", help="compute pass^k even when scoring gated agent only")
     p.add_argument("--mock-llm", action="store_true", help="test the run pipeline with litellm's canned replies; scores nothing")

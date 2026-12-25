@@ -73,6 +73,18 @@ pytest -m full_split
 
 Run it when the replay, the gate, the scored runner or its checks, or the pinned data change, and before a release. It takes about two minutes and needs no API key.
 
+### Optional: tau2 retail score on NVIDIA's free catalog
+
+`evals/tau2_runner.py` can score the retail split at $0 on `nvidia_nim/nvidia/nemotron-3.5-lightning-30b-a3b` from build.nvidia.com, one model for the agent, the simulated customer and the judge. The key goes in `NVIDIA_NIM_API_KEY`. Use one account, set `--rpm` to at most 40 (the free limit for the whole account), and set `--workers` for parallel conversations; all workers share the one cap and back off together on a 429. `--state-file` saves each finished conversation and resumes from it.
+
+```
+python -m evals.tau2_runner --live --spend-approval REF --extra-trials-approval REF --free-tier --rpm 38 --workers 4 \
+  --agent-model nvidia_nim/nvidia/nemotron-3.5-lightning-30b-a3b --user-model nvidia_nim/nvidia/nemotron-3.5-lightning-30b-a3b \
+  --judge-model nvidia_nim/nvidia/nemotron-3.5-lightning-30b-a3b --state-file run.json --report report.md
+```
+
+NVIDIA's terms allow testing and evaluation, not production use, and it may use prompts.
+
 To restart against **persistent** data instead of a fresh replay, reuse the same `EXCHANGE_REPLAY_DATA_DIR` path. Open `http://127.0.0.1:8000/?case_id=case_0` and authenticate in the header with a local capability token (`cap_supervisor_local`, `cap_customer_local`, or `cap_demo_fault_local` by default in local sandbox mode).
 
 ## Repository Layout
