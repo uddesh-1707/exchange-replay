@@ -85,6 +85,8 @@ python -m evals.tau2_runner --live --spend-approval REF --extra-trials-approval 
 
 NVIDIA's terms allow testing and evaluation, not production use, and it may use prompts.
 
+**Results:** on the 40 tau2 retail test tasks, 4 trials each, with `nvidia/nemotron-3.5-lightning-30b-a3b` in all three roles at $0 estimated cost, the gated agent scored below the stock tau2 agent. pass^1 was 0.594 for the gate against 0.662 for stock, and pass^4 was 0.200 against 0.425. The full table, per-action results and gate counts are in [`evals/tau2_report.md`](evals/tau2_report.md).
+
 To restart against **persistent** data instead of a fresh replay, reuse the same `EXCHANGE_REPLAY_DATA_DIR` path. Open `http://127.0.0.1:8000/?case_id=case_0` and authenticate in the header with a local capability token (`cap_supervisor_local`, `cap_customer_local`, or `cap_demo_fault_local` by default in local sandbox mode).
 
 ## Repository Layout
