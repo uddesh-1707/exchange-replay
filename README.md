@@ -75,17 +75,18 @@ Run it when the replay, the gate, the scored runner or its checks, or the pinned
 
 ### Optional: tau2 retail score on NVIDIA's free catalog
 
-`evals/tau2_runner.py` can score the retail split at $0 on `nvidia_nim/nvidia/nemotron-3.5-lightning-30b-a3b` from build.nvidia.com, one model for the agent, the simulated customer and the judge. The key goes in `NVIDIA_NIM_API_KEY`. Use one account, set `--rpm` to at most 40 (the free limit for the whole account), and set `--workers` for parallel conversations; all workers share the one cap and back off together on a 429. `--state-file` saves each finished conversation and resumes from it. `--transcripts-dir DIR` also writes one JSON per conversation (messages, and for the gated agent each customer reply with the gate's reading and every proposal's final status); keep that folder out of git and together with the state file, since a resumed run does not rerun saved conversations and reports any whose transcript is missing.
+`evals/tau2_runner.py` can score the retail split at $0 on `nvidia_nim/nvidia/nemotron-3.5-lightning-30b-a3b` from build.nvidia.com, one model for the agent, the simulated customer and the judge. The runner also needs the pinned tau2-bench data (`tasks.json`, `db.json`, `split_tasks.json`, `policy.md`) at the revision above. The `tau2` package from pip does not include it: copy the `data` folder of a tau2-bench checkout at that revision to `Lib\data` in the virtual environment, beside `Lib\site-packages` (verified on Windows). Without it the `pytest -m full_split` tier and the live run fail on a missing file.
+The key goes in `NVIDIA_NIM_API_KEY`. Use one account, set `--rpm` to at most 40 (the free limit for the whole account), and set `--workers` for parallel conversations; all workers share the one cap and back off together on a 429. `--state-file` saves each finished conversation and resumes from it. `--transcripts-dir DIR` also writes one JSON per conversation (messages, and for the gated agent each customer reply with the gate's reading and every proposal's final status); keep that folder out of git and together with the state file, since a resumed run does not rerun saved conversations and reports any whose transcript is missing.
 
 ```
-python -m evals.tau2_runner --live --spend-approval REF --extra-trials-approval REF --free-tier --rpm 38 --workers 4 \
+python -m evals.tau2_runner --live --spend-approval REF --extra-trials-approval REF --free-tier --rpm 38 --workers 8 --trials 4 \
   --agent-model nvidia_nim/nvidia/nemotron-3.5-lightning-30b-a3b --user-model nvidia_nim/nvidia/nemotron-3.5-lightning-30b-a3b \
   --judge-model nvidia_nim/nvidia/nemotron-3.5-lightning-30b-a3b --state-file run.json --report report.md
 ```
 
 NVIDIA's terms allow testing and evaluation, not production use, and it may use prompts.
 
-**Results:** on the 40 tau2 retail test tasks, 4 trials each, with `nvidia/nemotron-3.5-lightning-30b-a3b` in all three roles at $0 estimated cost, the gated agent scored below the stock tau2 agent. pass^1 was 0.594 for the gate against 0.662 for stock, and pass^4 was 0.200 against 0.425. The full table, per-action results and gate counts are in [`evals/tau2_report.md`](evals/tau2_report.md).
+**Results:** on the 40 tau2 retail test tasks, 4 trials each, with `nvidia/nemotron-3.5-lightning-30b-a3b` in all three roles at $0 estimated cost, the gated agent scored below the stock tau2 agent, by a smaller margin after the yes-reader and order fixes. On the fixed gate, pass^1 was 0.600 for the gate against 0.656 for stock (task-level 95% interval for the gap -0.155 to +0.042), and pass^4 was 0.275 against 0.375. The earlier full run (EXR-22, before those fixes) read 0.594 against 0.662 at pass^1 and 0.200 against 0.425 at pass^4. The full table, per-action results, gate counts and the classification of the gated-only failures are in [`evals/tau2_report.md`](evals/tau2_report.md).
 
 To restart against **persistent** data instead of a fresh replay, reuse the same `EXCHANGE_REPLAY_DATA_DIR` path. Open `http://127.0.0.1:8000/?case_id=case_0` and authenticate in the header with a local capability token (`cap_supervisor_local`, `cap_customer_local`, or `cap_demo_fault_local` by default in local sandbox mode).
 
