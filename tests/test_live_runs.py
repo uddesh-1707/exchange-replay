@@ -378,7 +378,8 @@ def test_the_public_host_sends_the_policy_and_stays_scripted_without_live_access
     page = client.get("/")
 
     assert "connect-src 'self'" in page.headers["content-security-policy"]
-    assert 'data-live-toggle' not in page.text
+    assert "connect-src 'self'" in client.get("/health").headers["content-security-policy"]
+    assert 'data-mode="live"' not in page.text
     assert client.post("/live/runs", headers=ORIGIN).status_code == 404
 
 
