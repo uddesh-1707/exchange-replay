@@ -241,4 +241,4 @@ python -m evals.tau2_runner --live --spend-approval REF --extra-trials-approval 
   --judge-model nvidia_nim/nvidia/nemotron-3.5-lightning-30b-a3b --state-file run.json --transcripts-dir transcripts --report report.md
 ```
 
-The key goes in `NVIDIA_NIM_API_KEY`. The command needs the optional `tau2` extra and the pinned τ²-bench data at the default lookup path; see the [README](../README.md#optional-tau2-retail-score-on-nvidias-free-catalog). Keep `run.json` and `transcripts` together and outside git: a resumed run reruns only attempts missing from the state file, and it reports saved attempts whose transcript is missing.
+The key goes in `NVIDIA_NIM_API_KEY`. The command needs the optional `tau2` extra and the pinned τ²-bench data at the default lookup path; see the [README](../README.md#evaluation). Keep `run.json` and `transcripts` together and outside git: a resumed run reruns only attempts missing from the state file, and it reports saved attempts whose transcript is missing.

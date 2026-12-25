@@ -1,14 +1,200 @@
 # Exchange Replay
 
-**Approval-gated retail exchange agent that blocks stale approvals, requests fresh confirmation, and recovers safely after restarts.**
+**An AI customer-support agent for retail exchanges that can never change an order on its own.** Every write waits for the customer's yes to exact terms and a supervisor's approval, and is re-checked against live stock and prices just before it commits. A stale approval is blocked, the customer is asked again, and a crash after commit never repeats the change.
 
-## Public Replay Demo
+[![Live demo](https://img.shields.io/badge/demo-exchange--replay.onrender.com-2ea44f)](https://exchange-replay.onrender.com/)
+[![Python](https://img.shields.io/badge/python-3.11%2B-3776ab)](pyproject.toml)
+[![Benchmark](https://img.shields.io/badge/%CF%84%C2%B2--bench%20retail-pass%5E1%200.600-blue)](evals/tau2_report.md)
+[![No API key needed](https://img.shields.io/badge/tests-no%20API%20key%20needed-lightgrey)](#testing)
 
-Try the scripted no-key replay in a browser: **[exchange-replay.onrender.com](https://exchange-replay.onrender.com/)**
+**[Try the live demo](https://exchange-replay.onrender.com/)** · **[Read the benchmark report](evals/tau2_report.md)** · **[Walk through the replay](docs/walkthrough.md)** · **[Design and invariants](docs/design.md)**
 
-The hosted demo runs the scripted replay of pinned case `0` only; no live model runs and no model key is online. Pick **Customer**, **Supervisor** or **Demo fault** in the header, and press **Reset demo** to return your own sandbox to the start. It runs on a free plan that sleeps when idle, so the first visit can take about a minute. See [Public demo hosting](docs/runbook.md#public-demo-hosting) for how it is deployed and limited.
+---
 
-**Trace debugging:** the supervisor queue shows a per-case [trace timeline](docs/runbook.md#audit--trace-inspection) readable without any trace viewer, and redacted spans can also go to a local Phoenix. The debugging write-up, [`docs/debugging.md`](docs/debugging.md), explains how to read a trace and is waiting on live training-case runs for its failure entries. To start the app and Phoenix together (UI at `http://127.0.0.1:6006`):
+## Table of contents
+
+- [Why this exists](#why-this-exists)
+- [Features](#features)
+- [Live demo](#live-demo)
+- [How it works](#how-it-works)
+- [Results](#results)
+- [Quick start](#quick-start)
+- [Usage](#usage)
+- [Evaluation](#evaluation)
+- [Testing](#testing)
+- [Project structure](#project-structure)
+- [Documentation](#documentation)
+- [Roadmap](#roadmap)
+- [Contributing](#contributing)
+
+## Why this exists
+
+In a multi-step support conversation, stock or prices can change **after** the customer and a supervisor approve an exchange but **before** the order is written. An agent that writes on the old approval ships the wrong item or charges the wrong amount.
+
+Exchange Replay shows the fix on a real case from the public [τ²-bench](https://github.com/sierra-research/tau2-bench) retail benchmark (train case `0`, customer `yusuf_rossi_9620`, delivered order `#W2378156`):
+
+1. **V1 is approved.** The customer wants a clicky full-size RGB keyboard, which is out of stock, and a Google-compatible thermostat. The agent proposes the no-backlight keyboard ($269.16) and the thermostat ($249.01) for a **$16.63** refund. The customer confirms and the supervisor approves.
+2. **Stock changes.** A demo-only fault sells out the no-backlight keyboard before the commit.
+3. **The stale write is blocked.** The server re-checks stock inside one SQLite transaction, blocks V1, records a `blocked` audit event and leaves the order `delivered`.
+4. **V2 needs a fresh yes.** The agent proposes the in-stock white-backlight keyboard ($244.91) for a **$40.88** refund. The refund is larger, but V2 still needs new customer and supervisor approval.
+5. **The commit is restart-safe.** V2 commits once (`exchange requested`). A crash or retry after the commit returns the original receipt without writing again.
+
+The same gate was then put in front of all seven write tools of τ²-bench retail and scored against the benchmark's own agent. See [Results](#results).
+
+## Features
+
+- **Approval-gated writes.** The agent has read-only tools only. Every order change is a proposal with exact terms and a terms hash, and it needs a customer yes and then a supervisor approval.
+- **Commit-time re-check.** Stock, prices and order state are compared with what was approved inside one `BEGIN IMMEDIATE` SQLite transaction. Any difference blocks the write, with zero order changes.
+- **Restart and retry safety.** LangGraph checkpoints (`SqliteSaver`) and unique receipts per proposal mean a crash after commit returns the stored receipt instead of writing twice.
+- **Read-only MCP server.** Customer, order, catalog, stock and policy lookups go through an MCP server with no write or approval tools.
+- **Supervisor queue.** A FastAPI and HTML queue shows proposal versions side by side, disables obsolete approvals and enforces separate customer, supervisor and demo-fault roles on the server.
+- **Server-enforced read-only rollback.** `EXCHANGE_REPLAY_READ_ONLY=1` turns every write, approval and fault endpoint into `503 read_only_mode` while reads and audits keep working.
+- **Redacted tracing.** OpenTelemetry spans are kept in SQLite with allowlisted attributes and masked payment details, drawn as a trace timeline in the queue, and can be forwarded to a local [Arize Phoenix](https://github.com/Arize-ai/phoenix).
+- **Scripted, live and replay drivers.** The default scripted driver needs no API key. An optional live driver uses a tool-calling model (Anthropic, OpenAI or Google), and its redacted recordings replay with no key.
+- **τ²-bench integration.** A gated agent registered with τ²-bench, a no-key reference replay of all 114 retail tasks, and a scored runner with rate pacing, spend ceilings, resumable state and saved transcripts.
+
+## Live demo
+
+**[exchange-replay.onrender.com](https://exchange-replay.onrender.com/)** runs the scripted replay of case `0` in your browser. No model runs and no model key is online.
+
+1. Pick a role in the header: **Customer**, **Supervisor** or **Demo fault**.
+2. Press **Start Case Replay**, then confirm V1 as the customer and approve it as the supervisor.
+3. As the demo fault, press **Demo Fault: Sell Out No-Backlight**, then press **Run Server Commit / Resume** and watch V1 get blocked.
+4. Confirm and approve V2, then run the commit again to see it commit once.
+5. Press **Reset demo** to return your own sandbox to the start.
+
+Each visitor gets a private sandbox. The demo runs on a free plan that sleeps when idle, so the first visit can take about a minute. See [Public demo hosting](docs/runbook.md#public-demo-hosting) for how it is deployed and rate-limited.
+
+## How it works
+
+The agent's reasoning and read tools are kept apart from the store that owns orders and approvals. Only the store can write, and only inside one transaction that re-checks every rule.
+
+```mermaid
+flowchart LR
+    C([Customer]) -->|confirms exact terms| API
+    S([Supervisor]) -->|approves| API
+    subgraph Agent["Agent (no write tools)"]
+        G[Bounded LangGraph workflow<br/>scripted, live or replay driver]
+    end
+    G -->|read-only lookups| MCP[Read-only MCP server]
+    G -->|proposal with terms hash| API[FastAPI and supervisor queue]
+    API --> DB[(SQLite order and approval store)]
+    MCP --> DB
+    DB -->|"BEGIN IMMEDIATE: re-check stock, price,<br/>approvals; write once; unique receipt"| R[Receipt or blocked audit event]
+    G -. checkpoints .-> CK[(SqliteSaver)]
+    API -. redacted spans .-> T[Trace timeline / Phoenix]
+```
+
+| Component | Role |
+| --- | --- |
+| [`mcp_server.py`](src/exchange_replay/mcp_server.py) | Read-only MCP tools: `find_customer`, `get_order`, `search_catalog`, `get_variant_availability`, `get_policy_rules`. |
+| [`agent/graph.py`](src/exchange_replay/agent/graph.py) | Bounded LangGraph workflow with a 12-call budget. The approval step pauses with `interrupt()` and has no side effects. |
+| [`domain/db.py`](src/exchange_replay/domain/db.py) | The only writer: re-validates every invariant and writes the order, audit event and receipt in one transaction. |
+| [`api.py`](src/exchange_replay/api.py) and [`ui.py`](src/exchange_replay/ui.py) | HTTP API with role-specific capability tokens, and the HTML supervisor queue. |
+| [`tau2_gate/`](src/exchange_replay/tau2_gate/) | The same propose, confirm, approve and re-check steps for all seven τ²-bench retail write tools. |
+
+Invariants the store enforces:
+
+| Invariant | Behavior on violation |
+| --- | --- |
+| The agent cannot approve or write | `403 forbidden_role` / `forbidden_writer` |
+| The customer confirms before the supervisor | `409 missing_customer_confirmation` |
+| A proposal is immutable and expires | `409 stale_proposal_version` / `proposal_expired` |
+| Stock and price are re-validated at commit | Zero order writes, `blocked` audit event, case moves to `needs_new_confirmation` |
+| A retry after commit is safe | Stored receipt returned (`idempotent_replay=True`), zero extra writes |
+| A decline or unresolved case | Order stays `delivered`, case moves to `manual_handoff` |
+
+The full table, the state transitions and the τ²-bench gate are described in [docs/design.md](docs/design.md).
+
+## Results
+
+On the 40 tasks of the τ²-bench retail test split, 4 attempts each, with NVIDIA's free `nemotron-3.5-lightning-30b-a3b` as agent, simulated customer and judge, at $0 estimated cost:
+
+| Measure | Gated agent (this project) | Stock τ²-bench agent | Gap |
+| --- | --- | --- | --- |
+| pass^1: solved on one try | **0.600** | 0.656 | -0.056 |
+| pass^2 | 0.421 | 0.521 | -0.100 |
+| pass^3 | 0.325 | 0.438 | -0.113 |
+| pass^4: solved 4 times out of 4 | **0.275** | 0.375 | -0.100 |
+
+- **Accuracy:** the gate costs about 5.6 points on one try. The 95% interval for that gap (-15.5 to +4.2 points) includes zero, so this run cannot show that the gate is worse.
+- **Safety:** none of the 197 writes the gated agent committed skipped the customer's yes or the supervisor's approval, and one write was blocked at its final re-check.
+- **Honest limits:** this is a custom run, not a leaderboard entry, because the customer and judge use the same small model. 8 of the 40 tasks were inspected while the gate was built; on the other 32 alone, pass^1 is 0.586 against 0.664.
+
+**[Read the full benchmark report](evals/tau2_report.md)** for what was tested, how it was run, why the gated agent loses points, and the complete tables.
+
+## Quick start
+
+Requirements: Python 3.11 or newer. Docker is optional. No API key is needed.
+
+**Linux / macOS**
+
+```bash
+git clone https://github.com/uddesh-1707/exchange-replay.git
+cd exchange-replay
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -e ".[dev]"
+
+pytest                                     # deterministic test suite, under five minutes
+export EXCHANGE_REPLAY_DATA_DIR="$(mktemp -d)"   # fresh, disposable data
+uvicorn exchange_replay.api:app --host 127.0.0.1 --port 8000
+```
+
+**Windows (PowerShell)**
+
+```powershell
+git clone https://github.com/uddesh-1707/exchange-replay.git
+cd exchange-replay
+python -m venv .venv
+.\.venv\Scripts\Activate.ps1
+pip install -e ".[dev]"
+
+pytest
+$env:EXCHANGE_REPLAY_DATA_DIR = Join-Path $env:TEMP ("exr-" + [guid]::NewGuid().ToString("N").Substring(0,8))
+uvicorn exchange_replay.api:app --host 127.0.0.1 --port 8000
+```
+
+Then open `http://127.0.0.1:8000/?case_id=case_0`.
+
+**Docker Compose**
+
+```bash
+docker compose up --build
+```
+
+The app is bound to `127.0.0.1:8000` and keeps its data in a Compose volume.
+
+## Usage
+
+### Run the replay in the supervisor queue
+
+Open `http://127.0.0.1:8000/?case_id=case_0` and enter a local capability token in the header. In local sandbox mode the defaults are:
+
+| Role | Token |
+| --- | --- |
+| Supervisor | `cap_supervisor_local` |
+| Customer | `cap_customer_local` |
+| Demo fault | `cap_demo_fault_local` |
+
+Press **Start Case Replay**, then follow the steps in [the reviewer walkthrough](docs/walkthrough.md). To keep data across restarts, start the server again with the same `EXCHANGE_REPLAY_DATA_DIR`. For a fresh replay, point it at a new directory.
+
+### Configuration
+
+| Variable | Purpose | Default |
+| --- | --- | --- |
+| `EXCHANGE_REPLAY_DATA_DIR` | Where the SQLite databases, checkpoints and spans are kept | `.local_data` |
+| `EXCHANGE_REPLAY_DRIVER` | `scripted`, `replay` or `live` | `scripted` |
+| `EXCHANGE_REPLAY_MODEL_PROVIDER` / `EXCHANGE_REPLAY_MODEL_NAME` | Live driver model (`anthropic`, `openai`, `google_genai`) | unset |
+| `EXCHANGE_REPLAY_REPLAY_DIR` | Where live runs write redacted replays | `<data dir>/replays` |
+| `EXCHANGE_REPLAY_READ_ONLY` | `1` rejects every write, approval and fault endpoint | unset |
+| `EXCHANGE_REPLAY_OTLP_ENDPOINT` | Forward redacted spans to a local Phoenix | unset (SQLite only) |
+
+The live driver reads the provider's own key (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY` or `GOOGLE_API_KEY`) from the environment and needs the `live` extra: `pip install -e ".[live]"`. Without a key it reports NOT RUN.
+
+### Trace debugging
+
+The supervisor queue shows a per-case [trace timeline](docs/runbook.md#audit--trace-inspection) that needs no trace viewer. [docs/debugging.md](docs/debugging.md) explains how to read it. To start the app together with a local Phoenix (UI at `http://127.0.0.1:6006`):
 
 ```bash
 EXCHANGE_REPLAY_OTLP_ENDPOINT=http://phoenix:6006/v1/traces docker compose --profile tracing up --build
@@ -19,88 +205,106 @@ $env:EXCHANGE_REPLAY_OTLP_ENDPOINT = "http://phoenix:6006/v1/traces"; docker com
 Remove-Item Env:EXCHANGE_REPLAY_OTLP_ENDPOINT   # afterwards, so later runs stay SQLite-only
 ```
 
-`docker compose up` is SQLite-only whenever `EXCHANGE_REPLAY_OTLP_ENDPOINT` is not set in your shell.
+`docker compose up` stays SQLite-only whenever `EXCHANGE_REPLAY_OTLP_ENDPOINT` is not set in your shell.
 
-## The Failure It Solves
+## Evaluation
 
-In multi-step support workflows, inventory or prices can change *after* a customer and supervisor approve an exchange but *before* the order mutation commits.
+### Scripted comparison on a frozen held-out set
 
-In pinned `tau2-bench` retail train case `0` (revision `9daa383b5fe51615248e320759c86a9e100ba5fa`; customer `yusuf_rossi_9620`, delivered order `#W2378156` with five lines, of which the keyboard and thermostat are exchanged; upstream row IDs and digests are kept in `src/exchange_replay/fixtures/case0_pinned.json`):
-1. **V1 ($16.63 simulated refund):** Customer wants a clicky full-size RGB keyboard (out of stock) and a Google-compatible thermostat instead of Apple HomeKit. The agent proposes the no-backlight fallback (`$269.16`) + thermostat (`$249.01`) for a `$16.63` refund. Customer confirms and supervisor approves.
-2. **Post-Approval Stock Change:** A demo-only fault marks the no-backlight keyboard unavailable before commit.
-3. **Zero Stale Writes:** The server-side SQLite transaction revalidates stock, blocks V1, records a `blocked` audit event, and leaves the order `delivered`.
-4. **V2 ($40.88 simulated refund):** The agent proposes the in-stock white-backlight keyboard (`$244.91`) for a `$40.88` refund. Even though the refund is larger, V2 requires fresh customer and supervisor confirmation.
-5. **Restart-Safe Commit:** Once V2 is approved, it commits once (`exchange requested`), and any post-commit crash or retry returns the original receipt without repeating the mutation.
-
-## No-Key Quickstart (Fresh Checkout)
-
-### Windows (PowerShell)
-```powershell
-python -m venv .venv
-.\.venv\Scripts\Activate.ps1
-pip install -e ".[dev]"
-
-# Run the deterministic gate (< 5 minutes, no API key required)
-pytest -v
-
-# Disposable fresh replay (allocates a unique temp directory each run)
-$env:EXCHANGE_REPLAY_DATA_DIR = Join-Path $env:TEMP ("exr-" + [guid]::NewGuid().ToString("N").Substring(0,8))
-uvicorn exchange_replay.api:app --host 127.0.0.1 --port 8000
-```
-
-### Linux / macOS (Bash)
 ```bash
-python3 -m venv .venv
-source .venv/bin/activate
-pip install -e ".[dev]"
+python -m evals.runner --report evals/report.md
+```
 
-# Run the deterministic gate (< 5 minutes, no API key required)
+This runs seven frozen τ²-bench retail tasks, three of which must end in a transfer to a human, under a plain loop and the guided-recovery loop. With no model it uses the scripted driver and says so in [evals/report.md](evals/report.md); those numbers prove the harness, not a model.
+
+### τ²-bench retail score
+
+The τ²-bench runner needs the optional `tau2` extra, which needs Python 3.12 or newer, and the pinned τ²-bench data (`tasks.json`, `db.json`, `split_tasks.json`, `policy.md`) at revision `9daa383b5fe51615248e320759c86a9e100ba5fa`. The `tau2` package from pip does not include the data: copy the `data` folder of a tau2-bench checkout at that revision to `Lib\data` in the virtual environment, beside `Lib\site-packages` (verified on Windows). Then run the no-key reference replay through the real gate:
+
+```bash
+pip install -e ".[dev,tau2]"
+python -m evals.tau2_runner --replay test
+```
+
+To score live on NVIDIA's free catalog, put the key in `NVIDIA_NIM_API_KEY` and run:
+
+```bash
+python -m evals.tau2_runner --live --spend-approval REF --extra-trials-approval REF --free-tier --rpm 38 --workers 8 --trials 4 \
+  --agent-model nvidia_nim/nvidia/nemotron-3.5-lightning-30b-a3b --user-model nvidia_nim/nvidia/nemotron-3.5-lightning-30b-a3b \
+  --judge-model nvidia_nim/nvidia/nemotron-3.5-lightning-30b-a3b --state-file run.json --transcripts-dir transcripts --report report.md
+```
+
+- `--rpm` is shared by all `--workers`; keep it at or below 40, the free limit for the whole account. A 429 backs off every worker together.
+- `--state-file` saves each finished conversation, so a stopped run resumes without repeating them.
+- `--transcripts-dir` writes one JSON per conversation. Keep it with the state file and out of git.
+- Without `--live` and `--spend-approval`, the runner prints NOT RUN and calls no model.
+
+NVIDIA's terms allow testing and evaluation, not production use, and NVIDIA may use the prompts.
+
+## Testing
+
+```bash
 pytest -v
-
-# Disposable fresh replay (allocates a unique temp directory each run)
-export EXCHANGE_REPLAY_DATA_DIR="$(mktemp -d)"
-uvicorn exchange_replay.api:app --host 127.0.0.1 --port 8000
 ```
 
-### Optional: whole tau2 retail split tier
+The default suite is deterministic, needs no API key and finishes in under five minutes. It covers the write guard and commit transaction, the end-to-end no-key replay, restart and concurrency, the HTTP capability boundary, the public demo host, tracing and redaction, and the evaluation harness.
 
-Three tests replay all 114 tau2 retail tasks and score the pinned 40 with stand-in models. They are left out of the default run to keep it under five minutes, and they skip unless the `tau2` extra is installed, which needs Python 3.12 or newer (3.13 is what they were checked on). Add the extra to the same environment on either platform, then run the tier:
+A slower tier replays all 114 τ²-bench retail tasks through the gate and scores the pinned 40 with stand-in models. It needs the `tau2` extra on Python 3.12 or newer and takes about two minutes:
 
-```
+```bash
 pip install -e ".[dev,tau2]"
 pytest -m full_split
 ```
 
-Run it when the replay, the gate, the scored runner or its checks, or the pinned data change, and before a release. It takes about two minutes and needs no API key.
+Run it when the replay, the gate, the scored runner or the pinned data change, and before a release.
 
-### Optional: tau2 retail score on NVIDIA's free catalog
-
-`evals/tau2_runner.py` can score the retail split at $0 on `nvidia_nim/nvidia/nemotron-3.5-lightning-30b-a3b` from build.nvidia.com, one model for the agent, the simulated customer and the judge. The runner also needs the pinned tau2-bench data (`tasks.json`, `db.json`, `split_tasks.json`, `policy.md`) at the revision above. The `tau2` package from pip does not include it: copy the `data` folder of a tau2-bench checkout at that revision to `Lib\data` in the virtual environment, beside `Lib\site-packages` (verified on Windows). Without it the `pytest -m full_split` tier and the live run fail on a missing file.
-The key goes in `NVIDIA_NIM_API_KEY`. Use one account, set `--rpm` to at most 40 (the free limit for the whole account), and set `--workers` for parallel conversations; all workers share the one cap and back off together on a 429. `--state-file` saves each finished conversation and resumes from it. `--transcripts-dir DIR` also writes one JSON per conversation (messages, and for the gated agent each customer reply with the gate's reading and every proposal's final status); keep that folder out of git and together with the state file, since a resumed run does not rerun saved conversations and reports any whose transcript is missing.
+## Project structure
 
 ```
-python -m evals.tau2_runner --live --spend-approval REF --extra-trials-approval REF --free-tier --rpm 38 --workers 8 --trials 4 \
-  --agent-model nvidia_nim/nvidia/nemotron-3.5-lightning-30b-a3b --user-model nvidia_nim/nvidia/nemotron-3.5-lightning-30b-a3b \
-  --judge-model nvidia_nim/nvidia/nemotron-3.5-lightning-30b-a3b --state-file run.json --report report.md
+exchange-replay/
+├── src/exchange_replay/
+│   ├── agent/            # LangGraph workflow, ReAct baseline, live and replay drivers
+│   ├── domain/           # Order, proposal, approval, receipt and audit store; demo fault switch
+│   ├── fixtures/         # Pinned τ²-bench case 0 data
+│   ├── tau2_gate/        # Gated agent, environment, store and policy for τ²-bench retail
+│   ├── api.py            # FastAPI endpoints and capability tokens
+│   ├── ui.py             # HTML supervisor queue
+│   ├── mcp_server.py     # Read-only MCP server and client
+│   ├── public_demo.py    # Public demo host with per-visitor sandboxes
+│   ├── timeline.py       # Trace timeline for the queue
+│   └── tracing.py        # Redacted OpenTelemetry export to SQLite and Phoenix
+├── evals/                # Held-out set, runners, τ²-bench runner and reports
+├── tests/                # Deterministic test suite
+├── docs/                 # Design, runbook, walkthrough, debugging
+├── Dockerfile            # Local container (loopback-bound via compose.yaml)
+├── Dockerfile.demo       # Public demo image
+├── compose.yaml          # App plus optional Phoenix tracing profile
+└── render.yaml           # Free Render web service for the demo
 ```
 
-NVIDIA's terms allow testing and evaluation, not production use, and it may use prompts.
+## Documentation
 
-**Results:** on the 40 tau2 retail test tasks, 4 trials each, with `nvidia/nemotron-3.5-lightning-30b-a3b` in all three roles at $0 estimated cost, the gated agent scored below the stock tau2 agent, by a smaller margin after the yes-reader and order fixes. On the fixed gate, pass^1 was 0.600 for the gate against 0.656 for stock (task-level 95% interval for the gap -0.155 to +0.042), and pass^4 was 0.275 against 0.375. The earlier full run, before those fixes, read 0.594 against 0.662 at pass^1 and 0.200 against 0.425 at pass^4. [`evals/tau2_report.md`](evals/tau2_report.md) explains in plain terms what was tested, how it was run and what the results show, with the full tables, per-action results, gate counts and failure classification in its appendix.
+| Document | What it covers |
+| --- | --- |
+| [Benchmark report](evals/tau2_report.md) | The τ²-bench retail run in plain language, with full tables in the appendix |
+| [Design and invariants](docs/design.md) | Architecture, invariant table, evaluation design and the τ²-bench gate |
+| [Reviewer walkthrough](docs/walkthrough.md) | Step by step through the case 0 stale-approval replay |
+| [Supervisor runbook](docs/runbook.md) | Queue states, read-only rollback, trace inspection and demo hosting |
+| [Debugging with traces](docs/debugging.md) | How to read the trace timeline |
+| [Scripted evaluation report](evals/report.md) | The frozen held-out comparison under the scripted driver |
 
-To restart against **persistent** data instead of a fresh replay, reuse the same `EXCHANGE_REPLAY_DATA_DIR` path. Open `http://127.0.0.1:8000/?case_id=case_0` and authenticate in the header with a local capability token (`cap_supervisor_local`, `cap_customer_local`, or `cap_demo_fault_local` by default in local sandbox mode).
+## Roadmap
 
-## Repository Layout
+- [x] Approval-gated exchange with commit-time re-check and restart-safe receipts
+- [x] Supervisor queue, read-only rollback and redacted tracing
+- [x] Public no-key replay demo
+- [x] Gate for all seven τ²-bench retail write tools, scored against the stock agent
+- [ ] Accept one clear yes that confirms several proposals at once
+- [ ] Redesign the demo page as a guided story
+- [ ] Add a live model run to the public demo
+- [ ] Count in-flight calls against the spend ceiling when the τ²-bench runner uses several workers
+- [ ] Record real failures found with traces in [docs/debugging.md](docs/debugging.md)
 
-- `src/exchange_replay/domain/` — Deterministic order, proposal, approval, receipt, customer-message and audit store (`db.py`), canonical hashing (`models.py`), and isolated demo fault switch (`faults.py`).
-- `src/exchange_replay/mcp_server.py` — Read-only MCP server (`MCPServer`) and typed runtime client (`ReadOnlyMCPClient`) with zero write or approval tools.
-- `src/exchange_replay/agent/` — Bounded LangGraph workflow with `SqliteSaver` checkpoints (`graph.py`) and plain ReAct baseline (`baseline.py`).
-- `src/exchange_replay/agent/live.py` — Optional live tool-calling model driver, redacted replay recorder and no-key replay driver (default driver stays scripted; see `docs/design.md`).
-- `src/exchange_replay/api.py` & `ui.py` — FastAPI endpoints with distinct local capability tokens (`X-Capability-Token` / `HttpOnly` cookie), server-side read-only rollback (`EXCHANGE_REPLAY_READ_ONLY=1`), and HTML supervisor queue.
-- `src/exchange_replay/tracing.py` — SQLite-persisted allowlisted OpenTelemetry span exporter, plus optional redacted OTLP forwarding to Phoenix. `timeline.py` builds the queue's trace timeline.
-- `tests/` — Deterministic write-guard gate, end-to-end no-key replay, HTTP capability boundary, and eval harness tests.
-- `evals/` — Manifest (`manifest.json`), the frozen held-out set with fixture and request digests (`frozen_holdout.json`: seven tau2 retail tasks, three of which must end in a transfer to a human), the fixture builder (`build_pinned.py`), comparison runner (`runner.py`) and report (`report.md`; live model runs are marked `NOT RUN` until a key and spend are approved). Run `python -m evals.runner --report evals/report.md` for the scripted no-key run.
-- `docs/` — [Design & Invariants](docs/design.md), [Supervisor Runbook](docs/runbook.md), and [Reviewer Walkthrough](docs/walkthrough.md).
-- `src/exchange_replay/public_demo.py` — Public demo host: one disposable scripted-replay sandbox per visitor, role buttons, reset and rate limits.
-- `compose.yaml` & `Dockerfile` — Loopback-bound (`127.0.0.1:8000`) container packaging.
-- `Dockerfile.demo` & `render.yaml` — Public replay demo image and its free Render web service.
+## Contributing
+
+Issues and pull requests are welcome. Before opening a pull request, run `pytest` and make sure it passes, and run `pytest -m full_split` as well if you changed the τ²-bench gate, the runner or the pinned data.
