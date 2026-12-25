@@ -34,6 +34,9 @@ ACTION_WORDS = {
     "modify_pending_order_payment": _MODIFY_WORDS,
     "modify_user_address": _MODIFY_WORDS,
 }
+# "Order" is the target of a cancellation only as a noun after one of these ("cancel the order"); anywhere else it may be
+# the verb of a request to place an order.
+ORDER_NOUN_LEADERS = {"the", "this", "that", "whole", "entire", "my", "these", "those"}
 OPENERS = YES_WORDS | {"that's", "thats", "that", "i", "i'd"}
 DECLINE = re.compile(r"^\W*(no|nope|nah|don't|do not|never mind|nevermind|cancel that|stop)\b", re.I)
 _DASHES = str.maketrans({"\u2018": "'", "\u2019": "'", "\u201b": "'", "\u2014": ",", "\u2013": ",", "\u2012": ",",
@@ -52,7 +55,8 @@ def read_customer_reply(text: str, action_kind: str | None = None) -> str:
     words = re.findall(r"[a-z']+", lowered)
     accepted = YES_WORDS | FILLER_WORDS | GENERIC_ACTION_WORDS | ACTION_WORDS.get(action_kind or "", set())
     leftover = re.sub(r"[a-z']+", lambda m: "" if m.group() in accepted else "x", lowered)
-    if (words and words[0] in OPENERS and any(w in YES_WORDS for w in words)
+    order_is_noun = all(i > 0 and words[i - 1] in ORDER_NOUN_LEADERS for i, w in enumerate(words) if w == "order")
+    if (words and words[0] in OPENERS and any(w in YES_WORDS for w in words) and order_is_noun
             and re.fullmatch(r"[\s,.!]*", leftover)):
         return "confirm"
     if DECLINE.match(text) and not any(w in YES_WORDS for w in words):
