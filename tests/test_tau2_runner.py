@@ -501,7 +501,8 @@ def test_transcripts_dir_writes_one_json_per_conversation_with_its_messages(live
     assert CANNED["agent"] in [m["content"] for m in one["messages"] if m["role"] == "assistant"]
     assert "I need some help." in [m["content"] for m in one["messages"] if m["role"] == "user"]
     assert one["proposals"] == [] and one["gate_replies"] == []
-    assert "proposals" not in json.loads((tmp_path / f"stock_task{live.ids[0]}_trial0.json").read_text(encoding="utf-8"))
+    stock = json.loads((tmp_path / f"stock_task{live.ids[0]}_trial0.json").read_text(encoding="utf-8"))
+    assert "proposals" not in stock and "gate_replies" not in stock
 
 
 def test_a_gated_transcript_names_each_proposal_status_and_the_reply_each_verdict_read(tmp_path):
@@ -581,10 +582,8 @@ def test_checking_the_transcripts_folder_leaves_a_file_the_user_already_keeps_th
 
 def test_a_transcript_that_cannot_be_saved_stops_the_run_and_names_the_folder(live, tmp_path, monkeypatch):
     # Intent source: a write failure after the preflight must stop queued work, not spend calls on more conversations.
-    def cannot_save(*args, **kwargs):
-        raise tau2_runner.TranscriptWriteError("disk full")
-
-    monkeypatch.setattr(tau2_runner, "write_transcript", cannot_save)
+    # A directory where the first conversation's file belongs makes the real write fail while the preflight passes.
+    (tmp_path / f"gated_task{live.ids[0]}_trial0.json").mkdir()
     summary, _ = live.go("--trials", "1", "--transcripts-dir", str(tmp_path))
 
     assert "--transcripts-dir" in summary["stopped_early"] and str(tmp_path) in summary["stopped_early"]
