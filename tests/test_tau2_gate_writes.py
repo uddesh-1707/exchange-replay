@@ -500,3 +500,32 @@ def test_an_unclear_reply_tells_the_agent_to_ask_for_a_plain_yes_and_the_log_kee
         ("Yes, but refund it to my PayPal instead.", "unclear", [proposal_id]),
         ("Yes, please go ahead.", "confirm", [proposal_id])]
     assert bridge.reply_log[0]["notes"] == notes
+
+
+def test_the_model_is_told_the_write_order_and_gets_the_plain_yes_note_after_an_unclear_reply():
+    # Intent source: the ask that the gate instruction puts an address or payment change before an item change on one
+    # pending order, and that an unclear yes tells the agent to ask for a plain yes to the same terms. A stand-in model
+    # records exactly what the model would be sent; whether a real model follows it is not tested here.
+    kind = "cancel_pending_order"
+    _, args = usable_reference_write(kind)
+    env, bridge, _ = fresh_gate()
+    verify_customer(env, env.tools.db.orders[args["order_id"]].user_id)
+    bridge.propose(kind, args)
+    sent = []
+
+    def model(messages, **_):
+        sent.append(messages)
+        return AssistantMessage(role="assistant", content="Understood.")
+
+    agent = GatedRetailAgent(tools=env.get_tools(), domain_policy=env.get_policy(), llm="scripted", bridge=bridge,
+                             generate_fn=lambda **kw: model(kw["messages"]))
+    state = agent.get_init_state()
+    agent.generate_next_message(UserMessage(role="user", content="Please cancel my order."), state)
+    agent.generate_next_message(UserMessage(role="user", content="Yes, but refund me faster."), state)
+
+    system = sent[0][0].content
+    assert system.index("make the address or payment change first") < system.index("item change locks the order")
+    assert "ask the customer in your next message for a plain yes to the same terms" in system
+    last_user = [m for m in sent[1] if m.role == "user"][-1].content
+    assert last_user.startswith("Yes, but refund me faster.\n\n[Approval gate] ")
+    assert "Ask the customer for a plain yes to the same terms" in last_user

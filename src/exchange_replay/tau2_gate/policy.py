@@ -10,34 +10,46 @@ PENDING_ONLY_KINDS = ("cancel_pending_order", "modify_pending_order_address", "m
                       "modify_pending_order_payment")
 
 YES_WORDS = {"yes", "yep", "yeah", "yup", "confirm", "confirmed", "approve", "approved", "sure", "correct", "ok", "okay",
-             "proceed", "right", "perfect"}
+             "proceed", "right"}
 # Words that may sit around a yes without adding a condition or a second request.
 FILLER_WORDS = {"please", "go", "ahead", "do", "it", "that", "that's", "is", "thats", "sounds", "good", "thanks", "thank",
-                "you", "i", "i'd", "i'll", "like", "want", "to", "this", "these", "those", "all", "of", "them", "the",
-                "details", "terms", "with", "and", "as", "described", "summarized", "listed", "both", "items", "exactly",
-                "everything", "looks", "great", "so", "much", "for", "a", "an", "my", "just", "then", "are", "your", "help", "me",
+                "you", "i", "i'd", "like", "want", "to", "this", "these", "those", "all", "of", "them", "the",
+                "details", "terms", "with", "and", "as", "described", "summarized", "listed", "items", "exactly", "perfect",
+                "everything", "looks", "great", "so", "much", "for", "a", "an", "my", "just", "are", "your", "help", "me",
                 "what", "need", "needed", "wanted", "fine", "now", "entire", "whole"}
-# Verbs and nouns that only name going ahead with the action the terms already showed. A yes that adds a detail
-# (an item, an amount, a payment method, a reason) uses a word outside these lists and is read as unclear.
-ACTION_WORDS = {"process", "return", "exchange", "cancel", "change", "update", "make", "order", "refund", "changes", "updates", "orders", "exchanges", "returns",
-                "modification"}
-ACCEPTED_WORDS = YES_WORDS | FILLER_WORDS | ACTION_WORDS
-OPENERS = YES_WORDS | {"that's", "thats", "that", "i", "i'd", "i'll"}
+# Words that only name going ahead, whatever the shown action is.
+GENERIC_ACTION_WORDS = {"process", "make", "order", "refund"}
+# The verb that names each gated write. A reply naming another action, such as a cancel after an exchange was shown,
+# is a different request and reads as unclear. Plurals of "order" and "both" are left out: with one proposal shown
+# they widen the scope to orders the terms never named.
+_MODIFY_WORDS = {"change", "changes", "update", "updates", "modification"}
+ACTION_WORDS = {
+    "cancel_pending_order": {"cancel"},
+    "exchange_delivered_order_items": {"exchange", "exchanges"},
+    "return_delivered_order_items": {"return", "returns"},
+    "modify_pending_order_items": _MODIFY_WORDS,
+    "modify_pending_order_address": _MODIFY_WORDS,
+    "modify_pending_order_payment": _MODIFY_WORDS,
+    "modify_user_address": _MODIFY_WORDS,
+}
+OPENERS = YES_WORDS | {"that's", "thats", "that", "i", "i'd"}
 DECLINE = re.compile(r"^\W*(no|nope|nah|don't|do not|never mind|nevermind|cancel that|stop)\b", re.I)
 _DASHES = str.maketrans({"\u2018": "'", "\u2019": "'", "\u201b": "'", "\u2014": ",", "\u2013": ",", "\u2012": ",",
                          "\u2015": ","})
 
 
-def read_customer_reply(text: str) -> str:
+def read_customer_reply(text: str, action_kind: str | None = None) -> str:
     """'confirm' only for an unqualified yes to the terms just shown, 'decline' for a clear no, else 'unclear'.
 
     The reply must open with a yes word, "that's" or "I", and every word must be a yes word, plain filler or a word
-    that only names going ahead with the shown action. Nothing but commas, full stops and exclamation marks may sit
+    that only names going ahead with the shown action (`action_kind` is the write tool of the proposal whose
+    terms were shown). Nothing but commas, full stops and exclamation marks may sit
     between words (curly quotes and dashes are normalised first), so a question ("Yes?"), a digit, a condition or a
     second request is never a yes."""
     lowered = text.translate(_DASHES).lower()
     words = re.findall(r"[a-z']+", lowered)
-    leftover = re.sub(r"[a-z']+", lambda m: "" if m.group() in ACCEPTED_WORDS else "x", lowered)
+    accepted = YES_WORDS | FILLER_WORDS | GENERIC_ACTION_WORDS | ACTION_WORDS.get(action_kind or "", set())
+    leftover = re.sub(r"[a-z']+", lambda m: "" if m.group() in accepted else "x", lowered)
     if (words and words[0] in OPENERS and any(w in YES_WORDS for w in words)
             and re.fullmatch(r"[\s,.!]*", leftover)):
         return "confirm"

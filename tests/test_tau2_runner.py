@@ -524,5 +524,46 @@ def test_a_gated_transcript_names_each_proposal_status_and_the_reply_each_verdic
     assert (written["task"], written["trial"], written["agent"]) == ("7", 3, "gated")
     assert [p["status"] for p in written["proposals"]] == ["terms_shown"]
     assert written["proposals"][0]["proposal_id"] == proposal_id
-    assert written["gate_replies"][0]["verdict"] == "unclear"
+    assert written["gate_replies"] == [{
+        "reply": "Yes, but make it faster.", "verdict": "unclear", "proposals": [proposal_id],
+        "notes": [f"The reply did not clearly confirm {proposal_id}; the gate recorded no yes. Its terms stay open. "
+                  "Ask the customer for a plain yes to the same terms, without adding or changing anything."]}]
     assert written["messages"][0]["content"] == "Yes, but make it faster."
+
+
+def test_a_conversation_whose_grading_fails_still_has_its_transcript(live, tmp_path, monkeypatch):
+    # Intent source: one JSON per conversation; tau2 grades inside run_simulation, so a judge failure must not lose it.
+    import tau2.runner.simulation as simulation
+
+    def failing_grade(**_):
+        raise ConnectionError("judge down")
+
+    monkeypatch.setattr(simulation, "evaluate_simulation", failing_grade)
+    summary, _ = live.go("--trials", "1", "--transcripts-dir", str(tmp_path))
+
+    assert sorted(p.name for p in tmp_path.iterdir()) == sorted(
+        f"{agent}_task{task}_trial0.json" for agent in ("gated", "stock") for task in live.ids)
+    assert all(d["errors"] == 1 * len(live.ids) for d in summary["agents"].values())
+
+
+def test_a_transcripts_folder_that_cannot_be_written_stops_the_run_before_any_provider_call(live, tmp_path):
+    blocker = tmp_path / "file"
+    blocker.write_text("not a folder", encoding="utf-8")
+
+    summary, code = live.go("--trials", "1", "--transcripts-dir", str(blocker))
+
+    assert code == 2 and summary["status"] == "not_run" and "--transcripts-dir" in summary["reason"]
+    assert live.calls == []
+
+
+def test_a_resumed_run_names_the_conversations_whose_transcripts_are_not_in_the_folder(live, tmp_path):
+    state_file, saved = tmp_path / "state.json", tmp_path / "saved"
+    live.go("--trials", "1", "--state-file", str(state_file), "--transcripts-dir", str(saved))
+    (saved / f"stock_task{live.ids[0]}_trial0.json").unlink()
+    calls = len(live.calls)
+
+    summary, _ = live.go("--trials", "1", "--state-file", str(state_file), "--transcripts-dir", str(saved))
+
+    assert len(live.calls) == calls  # nothing was rerun
+    assert summary["transcripts_missing"] == [f"stock/task{live.ids[0]}/trial0"]
+    assert "Transcripts missing for 1 resumed" in tau2_runner.render_report(summary)

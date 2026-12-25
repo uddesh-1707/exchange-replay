@@ -243,6 +243,10 @@ def render_report(summary: dict[str, Any]) -> str:
         f"original eight-case development set; the other "
         f"{summary['intended_tasks'] - summary['outside_development']} were inspected while the agent was built. "
         "Reference paths of all of them were replayed without a model.", ""]
+    if summary.get("transcripts_missing"):
+        lines += [f"**Transcripts missing for {len(summary['transcripts_missing'])} resumed conversations** "
+                  "(keep the state file and the transcripts folder together): "
+                  + ", ".join(summary["transcripts_missing"]), ""]
     if summary.get("stopped_early"):
         lines += [f"**The run stopped early:** {summary['stopped_early']}", ""]
     for agent, data in summary["agents"].items():

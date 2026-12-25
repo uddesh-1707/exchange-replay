@@ -372,6 +372,26 @@ def graded_completely(task: Any, info: Any) -> bool:
     return True
 
 
+class TranscriptWriteError(Exception):
+    """A conversation finished but its transcript could not be saved; kept apart from provider and grading failures."""
+
+
+def transcript_path(directory: Path, agent_kind: str, task_id: Any, trial: int) -> Path:
+    return directory / f"{agent_kind}_task{task_id}_trial{trial}.json"
+
+
+def check_transcripts_dir(directory: Path) -> str | None:
+    """Why this folder cannot take transcripts, or None. Run before any provider call so no spend is wasted on it."""
+    try:
+        directory.mkdir(parents=True, exist_ok=True)
+        probe = directory / ".write_check"
+        probe.write_text("", encoding="utf-8")
+        probe.unlink()
+    except OSError as exc:
+        return f"--transcripts-dir {directory} cannot be written: {exc.strerror or type(exc).__name__}."
+    return None
+
+
 def write_transcript(directory: Path, agent_kind: str, task: Any, trial: int, sim: Any, bridge: Any) -> Path:
     """One JSON per conversation: every message, and for the gated agent each customer reply the gate read with its
     verdict and notes plus every proposal's final status. Kept out of the report and state file, which carry no text."""
@@ -384,9 +404,12 @@ def write_transcript(directory: Path, agent_kind: str, task: Any, trial: int, si
             {"proposal_id": p["proposal_id"], "action_kind": p["action_kind"], "target": p["target"],
              "status": p["status"], "terms": p["terms_text"]}
             for p in bridge.store.list_proposals(bridge.conversation_id)]
-    directory.mkdir(parents=True, exist_ok=True)
-    path = directory / f"{agent_kind}_task{task.id}_trial{trial}.json"
-    path.write_text(json.dumps(payload, indent=2, ensure_ascii=False, default=str), encoding="utf-8")
+    path = transcript_path(directory, agent_kind, task.id, trial)
+    try:
+        directory.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(payload, indent=2, ensure_ascii=False, default=str), encoding="utf-8")
+    except OSError as exc:
+        raise TranscriptWriteError(str(exc)) from exc
     return path
 
 
@@ -429,9 +452,18 @@ def _one_trial(agent_kind: str, task: Any, trial: int, cfg: argparse.Namespace, 
                                         max_steps=200, seed=seed)
             bridge = None
         scoring = CommunicateScoring(judge=SemanticCommunicateSettings(model=cfg.judge_model, model_args=judge_args))
+        if getattr(cfg, "transcripts_dir", None) is not None:
+            # tau2 grades inside run_simulation, so a judge failure would discard a finished conversation; saving
+            # right after the conversation ends keeps it whatever grading does.
+            conversation = orchestrator.run
+
+            def run_and_save() -> Any:
+                finished = conversation()
+                write_transcript(cfg.transcripts_dir, agent_kind, task, trial, finished, bridge)
+                return finished
+
+            orchestrator.run = run_and_save
         sim = run_simulation(orchestrator, evaluation_type=EvaluationType.ALL, communicate_scoring=scoring)
-        if cfg.transcripts_dir is not None:
-            write_transcript(cfg.transcripts_dir, agent_kind, task, trial, sim, bridge)
         if run.daily_limit_hit:
             return Trial(agent_kind, str(task.id), trial, False, 0.0, "daily_limit", DAILY_LIMIT)
         if run.budget_hit:
@@ -527,6 +559,10 @@ def run_live(cfg: argparse.Namespace) -> tuple[dict[str, Any], int]:
                            free_tier=bool(getattr(cfg, "free_tier", False)))
     except ValueError as exc:
         return {"status": "not_run", "reason": str(exc)}, 2
+    if getattr(cfg, "transcripts_dir", None) is not None:
+        unwritable = check_transcripts_dir(cfg.transcripts_dir)
+        if unwritable:
+            return {"status": "not_run", "reason": unwritable}, 2
     refused = unsupported_profile(cfg)
     if refused:
         return {"status": "not_run", "reason": refused}, 2
@@ -539,6 +575,10 @@ def run_live(cfg: argparse.Namespace) -> tuple[dict[str, Any], int]:
         guard.by_role = {k: float(v) for k, v in (prev_stats.get("by_role") or {}).items()}
         guard.tokens_by_role = {k: [int(v[0]), int(v[1])] for k, v in (prev_stats.get("tokens_by_role") or {}).items()}
     done_keys = {(t.agent, t.task_id, t.trial) for t in trials}
+    transcripts_dir = getattr(cfg, "transcripts_dir", None)
+    # Resumed trials are not rerun, so their transcripts must already be in this folder; any that are not are reported.
+    transcripts_missing = sorted(f"{a}/task{i}/trial{n}" for a, i, n in done_keys
+                                 if transcripts_dir is not None and not transcript_path(transcripts_dir, a, i, n).exists())
     run = _Run()
     pacer = RatePacer(getattr(cfg, "rpm", 0.0))
     workers = max(1, int(getattr(cfg, "workers", 1)))
@@ -611,6 +651,7 @@ def run_live(cfg: argparse.Namespace) -> tuple[dict[str, Any], int]:
                             withhold=bool(cfg.mock_llm) or len(test_ids) != len(known) or (
                                 not cfg.with_stock and not getattr(cfg, "allow_single_agent", False))),
         "stopped_early": stopped or None,
+        "transcripts_missing": transcripts_missing,
     }
     summary["run_kind"] = classify(summary)
     return summary, 0

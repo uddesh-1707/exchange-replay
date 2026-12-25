@@ -28,6 +28,8 @@ GATE_INSTRUCTION = (
     "first: the item change locks the order, and the policy check then rejects any later change to it. "
     "Then call the write tool once and wait for the customer's reply. "
     "Do not ask for a separate confirmation yourself and do not repeat the terms; the system adds them to your message. "
+    "The one exception is a gate note saying a reply did not clearly confirm: then ask the customer in your next "
+    "message for a plain yes to the same terms, which the system shows again, and change nothing in the proposal. "
     "If a reply says a proposal was not confirmed, rejected or blocked, tell the customer plainly and follow the policy."
 )
 

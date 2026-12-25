@@ -115,9 +115,8 @@ def test_same_terms_open_twice_is_one_proposal_and_a_newer_one_on_the_target_rep
     ("Okay, thanks.", "confirm"),
     ("Yes?", "unclear"),
     ("Sure, 2 of them.", "unclear"),
-    ("Yes, that\u2019s correct. Please go ahead and make those changes.", "confirm"),
     ("Yes \u2014 please proceed with the exchange.", "confirm"),
-    ("Yes, please cancel both orders.", "confirm"),
+    ("Yes, please cancel both orders.", "unclear"),
     ("Yes, please update it to Suite 641.", "unclear"),
     ("Yes, please process the return for the water bottle.", "unclear"),
     ("Yes, please update both orders to that address.", "unclear"),
@@ -127,7 +126,21 @@ def test_same_terms_open_twice_is_one_proposal_and_a_newer_one_on_the_target_rep
     ("Yes, that\u2019s correct, but can you make it faster?", "unclear"),
 ])
 def test_only_an_unqualified_yes_confirms_the_terms_and_anything_else_is_asked_again(reply, expected):
-    assert read_customer_reply(reply) == expected
+    assert read_customer_reply(reply, "exchange_delivered_order_items") == expected
+
+
+@pytest.mark.parametrize("reply, kind, expected", [
+    ("Yes, please cancel the order.", "exchange_delivered_order_items", "unclear"),
+    ("Yes, please cancel the order.", "cancel_pending_order", "confirm"),
+    ("Yes, please process the return.", "cancel_pending_order", "unclear"),
+    ("Yes, I will confirm then.", "cancel_pending_order", "unclear"),
+    ("I'll confirm later.", "cancel_pending_order", "unclear"),
+    ("No, my order is perfect as is.", "cancel_pending_order", "decline"),
+    ("Yes, that\u2019s correct. Please go ahead and make those changes.", "modify_pending_order_items", "confirm"),
+])
+def test_a_yes_names_only_the_shown_action_and_a_clear_no_stays_a_decline(reply, kind, expected):
+    # Intent source: the plan widens what counts as a yes and leaves what counts as a no unchanged.
+    assert read_customer_reply(reply, kind) == expected
 
 
 def test_the_displayed_terms_are_part_of_what_a_yes_approves():
@@ -144,10 +157,12 @@ def test_the_displayed_terms_are_part_of_what_a_yes_approves():
 REPLIES = json.loads((Path(__file__).parent / "data" / "tau2_retail_customer_replies.json").read_text(encoding="utf-8"))
 
 
-def test_real_customer_replies_before_a_write_are_read_by_the_wider_yes_rule():
-    """Intent source: the chosen wider yes rule. The 513 replies come from tau2's published GPT-4.1 retail run (source
-    in the data file). A reading of every accepted reply found a plain yes in each and no restated or added detail."""
-    assert len(REPLIES["replies"]) == 513
-    confirmed = [r["reply"] for r in REPLIES["replies"] if read_customer_reply(r["reply"]) == "confirm"]
-    assert len(confirmed) == 85
-    assert not [r for r in confirmed if any(c.isdigit() for c in r) or "?" in r]
+def test_real_customer_replies_before_a_write_are_read_as_hand_labelled():
+    """Intent source: the chosen wider yes rule, tested on the 513 replies from tau2's published GPT-4.1 retail run (source
+    in the data file). Each label was set by reading the reply against the write that followed; a reply that restates
+    a detail, widens the scope or names another action is labelled unclear."""
+    replies = REPLIES["replies"]
+    assert len(replies) == 513
+    wrong = [r["reply"] for r in replies if read_customer_reply(r["reply"], r["action_kind"]) != r["expected"]]
+    assert wrong == []
+    assert sum(r["expected"] == "confirm" for r in replies) == 75

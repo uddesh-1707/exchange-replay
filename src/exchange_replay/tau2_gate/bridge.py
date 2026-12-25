@@ -148,14 +148,15 @@ class GateBridge:
         shown, self._last_shown = self._last_shown, []
         if not shown:
             return notes
-        verdict = read_customer_reply(text)
-        entry: dict[str, Any] = {"reply": text, "verdict": verdict, "proposals": list(shown), "notes": notes}
+        entry: dict[str, Any] = {"reply": text, "verdict": None, "proposals": list(shown), "notes": notes}
         self.reply_log.append(entry)
         for proposal_id in shown:
             with self.lock:
                 proposal = self.store.get_proposal(proposal_id)
                 if proposal["status"] != "terms_shown":
                     continue
+                verdict = read_customer_reply(text, proposal["action_kind"])
+                entry["verdict"] = verdict
                 if verdict == "unclear":
                     self._last_shown.append(proposal_id)
                     notes.append(f"The reply did not clearly confirm {proposal_id}; the gate recorded no yes. "
