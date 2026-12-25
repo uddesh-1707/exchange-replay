@@ -567,3 +567,37 @@ def test_a_resumed_run_names_the_conversations_whose_transcripts_are_not_in_the_
     assert len(live.calls) == calls  # nothing was rerun
     assert summary["transcripts_missing"] == [f"stock/task{live.ids[0]}/trial0"]
     assert "Transcripts missing for 1 resumed" in tau2_runner.render_report(summary)
+
+
+def test_checking_the_transcripts_folder_leaves_a_file_the_user_already_keeps_there(tmp_path):
+    # Intent source: a preflight must not cost the user a file; the folder may hold their own notes.
+    mine = tmp_path / ".write_check"
+    mine.write_text("keep me", encoding="utf-8")
+
+    assert tau2_runner.check_transcripts_dir(tmp_path) is None
+
+    assert mine.read_text(encoding="utf-8") == "keep me" and [p.name for p in tmp_path.iterdir()] == [".write_check"]
+
+
+def test_a_transcript_that_cannot_be_saved_stops_the_run_and_names_the_folder(live, tmp_path, monkeypatch):
+    # Intent source: a write failure after the preflight must stop queued work, not spend calls on more conversations.
+    def cannot_save(*args, **kwargs):
+        raise tau2_runner.TranscriptWriteError("disk full")
+
+    monkeypatch.setattr(tau2_runner, "write_transcript", cannot_save)
+    summary, _ = live.go("--trials", "1", "--transcripts-dir", str(tmp_path))
+
+    assert "--transcripts-dir" in summary["stopped_early"] and str(tmp_path) in summary["stopped_early"]
+    assert {c["role"] for c in live.calls} <= {"agent", "customer"} and live.agent == "gated"
+
+
+def test_a_directory_named_like_a_transcript_does_not_count_as_one_on_resume(live, tmp_path):
+    state_file, saved = tmp_path / "state.json", tmp_path / "saved"
+    live.go("--trials", "1", "--state-file", str(state_file), "--transcripts-dir", str(saved))
+    name = saved / f"gated_task{live.ids[0]}_trial0.json"
+    name.unlink()
+    name.mkdir()
+
+    summary, _ = live.go("--trials", "1", "--state-file", str(state_file), "--transcripts-dir", str(saved))
+
+    assert summary["transcripts_missing"] == [f"gated/task{live.ids[0]}/trial0"]

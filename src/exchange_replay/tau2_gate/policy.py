@@ -18,15 +18,16 @@ FILLER_WORDS = {"please", "go", "ahead", "do", "it", "that", "that's", "is", "th
                 "everything", "looks", "great", "so", "much", "for", "a", "an", "my", "just", "are", "your", "help", "me",
                 "what", "need", "needed", "wanted", "fine", "now", "entire", "whole"}
 # Words that only name going ahead, whatever the shown action is.
-GENERIC_ACTION_WORDS = {"process", "make", "order", "refund"}
+GENERIC_ACTION_WORDS = {"process", "make", "order"}
 # The verb that names each gated write. A reply naming another action, such as a cancel after an exchange was shown,
-# is a different request and reads as unclear. Plurals of "order" and "both" are left out: with one proposal shown
-# they widen the scope to orders the terms never named.
+# is a different request and reads as unclear. Plurals of "order", "exchange" and "return", and "both",
+# are left out: with one proposal shown they widen the scope to orders the terms never named. "Refund" belongs only
+# to the writes that refund, so it cannot approve an address or payment change.
 _MODIFY_WORDS = {"change", "changes", "update", "updates", "modification"}
 ACTION_WORDS = {
-    "cancel_pending_order": {"cancel"},
-    "exchange_delivered_order_items": {"exchange", "exchanges"},
-    "return_delivered_order_items": {"return", "returns"},
+    "cancel_pending_order": {"cancel", "refund"},
+    "exchange_delivered_order_items": {"exchange", "refund"},
+    "return_delivered_order_items": {"return", "refund"},
     "modify_pending_order_items": _MODIFY_WORDS,
     "modify_pending_order_address": _MODIFY_WORDS,
     "modify_pending_order_payment": _MODIFY_WORDS,

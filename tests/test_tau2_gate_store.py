@@ -100,46 +100,45 @@ def test_same_terms_open_twice_is_one_proposal_and_a_newer_one_on_the_target_rep
     assert newer["status"] == "proposed"
 
 
-@pytest.mark.parametrize("reply, expected", [
-    ("Yes, please go ahead.", "confirm"),
-    ("yes", "confirm"),
-    ("Yes, I confirm.", "confirm"),
-    ("No, I changed my mind.", "decline"),
-    ("No.", "decline"),
-    ("Yes, but can you use my PayPal instead?", "unclear"),
-    ("Wait, how long does the refund take?", "unclear"),
-    ("What is the price difference?", "unclear"),
-    ("Yes if the refund is instant.", "unclear"),
-    ("Sure, and can you also cancel my other order?", "unclear"),
-    ("I think so, maybe yes.", "unclear"),
-    ("Okay, thanks.", "confirm"),
-    ("Yes?", "unclear"),
-    ("Sure, 2 of them.", "unclear"),
-    ("Yes \u2014 please proceed with the exchange.", "confirm"),
-    ("Yes, please cancel both orders.", "unclear"),
-    ("Yes, please update it to Suite 641.", "unclear"),
-    ("Yes, please process the return for the water bottle.", "unclear"),
-    ("Yes, please update both orders to that address.", "unclear"),
-    ("Yes, please refund to my gift card instead.", "unclear"),
-    ("Please go ahead and cancel the order.", "unclear"),
-    ("I want to return the other item as well.", "unclear"),
-    ("Yes, that\u2019s correct, but can you make it faster?", "unclear"),
-])
-def test_only_an_unqualified_yes_confirms_the_terms_and_anything_else_is_asked_again(reply, expected):
-    assert read_customer_reply(reply, "exchange_delivered_order_items") == expected
-
-
 @pytest.mark.parametrize("reply, kind, expected", [
+    ("Yes, please go ahead.", "cancel_pending_order", "confirm"),
+    ("yes", "cancel_pending_order", "confirm"),
+    ("Yes, I confirm.", "return_delivered_order_items", "confirm"),
+    ("No, I changed my mind.", "cancel_pending_order", "decline"),
+    ("No.", "cancel_pending_order", "decline"),
+    ("Yes, but can you use my PayPal instead?", "exchange_delivered_order_items", "unclear"),
+    ("Wait, how long does the refund take?", "return_delivered_order_items", "unclear"),
+    ("What is the price difference?", "exchange_delivered_order_items", "unclear"),
+    ("Yes if the refund is instant.", "cancel_pending_order", "unclear"),
+    ("Sure, and can you also cancel my other order?", "cancel_pending_order", "unclear"),
+    ("I think so, maybe yes.", "cancel_pending_order", "unclear"),
+    ("Okay, thanks.", "cancel_pending_order", "confirm"),
+    ("Yes?", "cancel_pending_order", "unclear"),
+    ("Sure, 2 of them.", "return_delivered_order_items", "unclear"),
+    ("Yes \u2014 please proceed with the exchange.", "exchange_delivered_order_items", "confirm"),
+    ("Yes, that\u2019s correct. Please go ahead and make those changes.", "modify_pending_order_items", "confirm"),
+    ("Yes, please cancel both orders.", "cancel_pending_order", "unclear"),
+    ("Yes, please proceed with these exchanges.", "exchange_delivered_order_items", "unclear"),
+    ("Yes, please proceed with these returns.", "return_delivered_order_items", "unclear"),
+    ("Yes, please update it to Suite 641.", "modify_pending_order_address", "unclear"),
+    ("Yes, please process the return for the water bottle.", "return_delivered_order_items", "unclear"),
+    ("Yes, please update both orders to that address.", "modify_pending_order_address", "unclear"),
+    ("Yes, please refund to my gift card instead.", "return_delivered_order_items", "unclear"),
+    ("Yes, please go ahead and refund it.", "modify_pending_order_address", "unclear"),
+    ("Yes, please go ahead and refund it.", "return_delivered_order_items", "confirm"),
+    ("Please go ahead and cancel the order.", "cancel_pending_order", "unclear"),
+    ("I want to return the other item as well.", "return_delivered_order_items", "unclear"),
+    ("Yes, that\u2019s correct, but can you make it faster?", "modify_pending_order_items", "unclear"),
     ("Yes, please cancel the order.", "exchange_delivered_order_items", "unclear"),
     ("Yes, please cancel the order.", "cancel_pending_order", "confirm"),
     ("Yes, please process the return.", "cancel_pending_order", "unclear"),
     ("Yes, I will confirm then.", "cancel_pending_order", "unclear"),
     ("I'll confirm later.", "cancel_pending_order", "unclear"),
     ("No, my order is perfect as is.", "cancel_pending_order", "decline"),
-    ("Yes, that\u2019s correct. Please go ahead and make those changes.", "modify_pending_order_items", "confirm"),
 ])
-def test_a_yes_names_only_the_shown_action_and_a_clear_no_stays_a_decline(reply, kind, expected):
-    # Intent source: the plan widens what counts as a yes and leaves what counts as a no unchanged.
+def test_a_yes_names_only_the_shown_action_and_scope_and_a_clear_no_stays_a_decline(reply, kind, expected):
+    # Intent source: the plan widens what counts as a yes to words that only name going ahead with the shown action,
+    # and leaves what counts as a no unchanged.
     assert read_customer_reply(reply, kind) == expected
 
 
@@ -165,4 +164,3 @@ def test_real_customer_replies_before_a_write_are_read_as_hand_labelled():
     assert len(replies) == 513
     wrong = [r["reply"] for r in replies if read_customer_reply(r["reply"], r["action_kind"]) != r["expected"]]
     assert wrong == []
-    assert sum(r["expected"] == "confirm" for r in replies) == 75

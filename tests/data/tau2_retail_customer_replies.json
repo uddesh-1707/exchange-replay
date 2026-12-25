@@ -1,6 +1,6 @@
 {
 "source": "tau2-bench data/tau2/results/final/gpt-4.1-2025-04-14_retail_default_gpt-4.1-2025-04-14_4trials.json at revision 9daa383b5fe51615248e320759c86a9e100ba5fa",
-"selection": "every simulated customer message that answers an agent text message and is followed, before the next customer message, by an assistant write tool call (cancel, modify, return or exchange); action_kind is the write tool the agent then called; expected is a hand label: confirm for the 75 replies read one by one as a plain yes to that action with no added detail or scope, unclear for the rest; one reply opening with No stays decline because this change leaves what counts as a no as it was (it is arguably a yes, a misread the old rule already had)",
+"selection": "every simulated customer message that answers an agent text message and is followed, before the next customer message, by an assistant write tool call (cancel, modify, return or exchange); action_kind is the write tool the agent then called; expected is a hand label: confirm for the replies read one by one as a plain yes to that action with no added detail or scope, unclear for the rest, including plural replies (these exchanges, these returns) that the source conversation shows covered more than one order or exchange; one reply opening with No stays decline because this change leaves what counts as a no as it was (it is arguably a yes, a misread the old rule already had)",
 "replies": [
 {
 "task_id": "14",
@@ -296,7 +296,7 @@
 "turn": 20,
 "reply": "Yes, please proceed with these exchanges. Thank you for your help!",
 "action_kind": "exchange_delivered_order_items",
-"expected": "confirm"
+"expected": "unclear"
 },
 {
 "task_id": "99",
@@ -984,7 +984,7 @@
 "turn": 21,
 "reply": "Yes, that all sounds perfect! Please go ahead with the exchanges. Thank you so much!",
 "action_kind": "exchange_delivered_order_items",
-"expected": "confirm"
+"expected": "unclear"
 },
 {
 "task_id": "106",
@@ -1904,7 +1904,7 @@
 "turn": 20,
 "reply": "Yes, I confirm that I want to proceed with these exchanges as described. Thank you!",
 "action_kind": "exchange_delivered_order_items",
-"expected": "confirm"
+"expected": "unclear"
 },
 {
 "task_id": "99",
@@ -2856,7 +2856,7 @@
 "turn": 14,
 "reply": "Yes, I confirm that I want to proceed with these returns.",
 "action_kind": "return_delivered_order_items",
-"expected": "confirm"
+"expected": "unclear"
 },
 {
 "task_id": "71",
@@ -3232,7 +3232,7 @@
 "turn": 13,
 "reply": "Yes, please proceed with the modification and refund. Thank you!",
 "action_kind": "modify_pending_order_items",
-"expected": "confirm"
+"expected": "unclear"
 },
 {
 "task_id": "103",

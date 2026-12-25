@@ -19,6 +19,7 @@ import os
 import platform
 import random
 import sys
+import tempfile
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -372,6 +373,9 @@ def graded_completely(task: Any, info: Any) -> bool:
     return True
 
 
+TRANSCRIPT_FAILED = "TranscriptWriteError"
+
+
 class TranscriptWriteError(Exception):
     """A conversation finished but its transcript could not be saved; kept apart from provider and grading failures."""
 
@@ -384,9 +388,10 @@ def check_transcripts_dir(directory: Path) -> str | None:
     """Why this folder cannot take transcripts, or None. Run before any provider call so no spend is wasted on it."""
     try:
         directory.mkdir(parents=True, exist_ok=True)
-        probe = directory / ".write_check"
-        probe.write_text("", encoding="utf-8")
-        probe.unlink()
+        # mkstemp creates a new, uniquely named file, so a file the user already keeps here is never touched.
+        handle, probe = tempfile.mkstemp(prefix=".write_check_", dir=directory)
+        os.close(handle)
+        os.unlink(probe)
     except OSError as exc:
         return f"--transcripts-dir {directory} cannot be written: {exc.strerror or type(exc).__name__}."
     return None
@@ -482,6 +487,8 @@ def _one_trial(agent_kind: str, task: Any, trial: int, cfg: argparse.Namespace, 
             return Trial(agent_kind, str(task.id), trial, False, reward, sim.termination_reason.value, UNGRADED, gate)
         return Trial(agent_kind, str(task.id), trial, abs(reward - 1.0) <= 1e-6, reward, sim.termination_reason.value,
                      None, gate)
+    except TranscriptWriteError:
+        return Trial(agent_kind, str(task.id), trial, False, 0.0, "error", TRANSCRIPT_FAILED)
     except Exception as exc:  # a provider or simulation failure is not a finished trial: it is reported, never scored
         if run.daily_limit_hit:
             return Trial(agent_kind, str(task.id), trial, False, 0.0, "daily_limit", DAILY_LIMIT)
@@ -578,7 +585,7 @@ def run_live(cfg: argparse.Namespace) -> tuple[dict[str, Any], int]:
     transcripts_dir = getattr(cfg, "transcripts_dir", None)
     # Resumed trials are not rerun, so their transcripts must already be in this folder; any that are not are reported.
     transcripts_missing = sorted(f"{a}/task{i}/trial{n}" for a, i, n in done_keys
-                                 if transcripts_dir is not None and not transcript_path(transcripts_dir, a, i, n).exists())
+                                 if transcripts_dir is not None and not transcript_path(transcripts_dir, a, i, n).is_file())
     run = _Run()
     pacer = RatePacer(getattr(cfg, "rpm", 0.0))
     workers = max(1, int(getattr(cfg, "workers", 1)))
@@ -602,7 +609,7 @@ def run_live(cfg: argparse.Namespace) -> tuple[dict[str, Any], int]:
             result = _one_trial(agent_kind, task, n, cfg, mine)
         finally:
             _RUN.reset(token)
-        if result.error in (DAILY_LIMIT, NOT_FINISHED):
+        if result.error in (DAILY_LIMIT, NOT_FINISHED, TRANSCRIPT_FAILED):
             stop.set()  # here, not when the result is folded in, so no worker starts a conversation in between
         return result
 
@@ -617,6 +624,9 @@ def run_live(cfg: argparse.Namespace) -> tuple[dict[str, Any], int]:
             _save_state(state_file, models, trials, guard)
             if result.error == DAILY_LIMIT and not stopped:
                 stopped = "daily free-tier limit reached"
+                stop.set()
+            if result.error == TRANSCRIPT_FAILED and not stopped:
+                stopped = f"a transcript could not be written to --transcripts-dir {cfg.transcripts_dir}"
                 stop.set()
             if result.error == NOT_FINISHED and not stopped:
                 stopped = f"a model call could have passed the ${cfg.max_cost_usd:.2f} ceiling"
