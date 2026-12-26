@@ -138,6 +138,7 @@ source .venv/bin/activate
 pip install -e ".[dev]"
 
 pytest                                     # deterministic test suite, under five minutes
+HYPOTHESIS_PROFILE=deep pytest tests/test_approval_state_machine.py   # nightly depth: more interleavings of the approval state machine
 export EXCHANGE_REPLAY_DATA_DIR="$(mktemp -d)"   # fresh, disposable data
 uvicorn exchange_replay.api:app --host 127.0.0.1 --port 8000
 ```
