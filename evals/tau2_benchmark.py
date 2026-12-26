@@ -56,8 +56,16 @@ def run_args(plan: dict[str, Any], agent: dict[str, Any], runs: Path, spend: str
     return ["--live", "--spend-approval", spend, "--extra-trials-approval", extra, "--free-tier", "--rpm", f"{RPM:g}",
             "--workers", str(agent.get("workers", WORKERS)), "--trials", str(plan["trials"]), "--independent-judge",
             "--agent-model", agent["model"], "--user-model", plan["customer"], "--judge-model", plan["judge"],
+            *(["--task-ids", *agent["task_ids"]] if agent.get("task_ids") else []),
             "--state-file", str(folder / "state.json"), "--transcripts-dir", str(folder / "transcripts"),
             "--json", str(folder / "result.json"), "--report", str(folder / "report.md")]
+
+
+def finished(result: dict[str, Any]) -> bool:
+    """Both agents have the required finished trials on every selected task. A run on a task subset reads as a smoke
+    run to the runner, which blanks its rates; the report recomputes them from the state file, so this is the test."""
+    agents = result.get("agents") or {}
+    return result.get("status") == "run" and bool(agents) and all(a["complete"] for a in agents.values())
 
 
 def run_all(plan: dict[str, Any], runs: Path, spend: str, extra: str) -> int:
@@ -69,9 +77,9 @@ def run_all(plan: dict[str, Any], runs: Path, spend: str, extra: str) -> int:
         for _ in range(RETRY_PASSES):
             code = tau2_runner.main(run_args(plan, agent, runs, spend, extra))
             result = json.loads((folder / "result.json").read_text(encoding="utf-8"))
-            if code or result.get("stopped_early") or result.get("run_kind") == "benchmark":
+            if code or result.get("stopped_early") or finished(result):
                 break
-        if code or result.get("stopped_early") or result.get("run_kind") != "benchmark":
+        if code or result.get("stopped_early") or not finished(result):
             print(f"{agent['model']} did not finish: {result.get('stopped_early') or result.get('reason') or result.get('run_kind')}")
             return code or 1
     return 0
@@ -107,24 +115,26 @@ def render_section(plan: dict[str, Any], sections: list[dict[str, Any]]) -> str:
     k_max = plan["trials"]
     judge, customer = plan["judge"], plan["customer"]
     out = [START, "", "## Multi-model benchmark", "",
-           f"Each agent model below ran the same {sections[0]['tasks']} test tasks, {k_max} attempts per task, once "
-           "gated and once stock, against one simulated customer and one judge that no agent shares a family with. "
+           f"Each agent model below ran {k_max} attempts per task, once gated and once stock, on the tasks counted in "
+           "the scores table, against one simulated customer and one judge that no agent shares a family with. "
            "This run uses the gate after the fix that reads a yes to several proposals. The earlier single-model "
            "numbers above came before that fix, so they are not comparable with these.", "",
            f"- Customer model, fixed for every run: `{customer}`.",
            f"- Judge, from a family none of the agents use: `{judge}`.",
            "- Cost: $0. Every call used NVIDIA's free catalog, paced at 38 requests per minute.", ""]
+    if plan.get("subset_note"):
+        out += [plan["subset_note"], ""]
     if plan.get("earlier_transcripts_note"):
         out += [plan["earlier_transcripts_note"], ""]
     if plan.get("swaps"):
         out += ["**Models swapped before the run**", ""]
         out += [f"- `{s['from']}` became `{s['to']}`: {s['why']}" for s in plan["swaps"]]
         out.append("")
-    out += ["### Scores", "", "| Agent model | Gate | " + " | ".join(f"pass^{k}" for k in range(1, k_max + 1)) + " |",
-            "| --- | --- | " + " | ".join("---" for _ in range(k_max)) + " |"]
+    out += ["### Scores", "", "| Agent model | Test tasks | Gate | " + " | ".join(f"pass^{k}" for k in range(1, k_max + 1)) + " |",
+            "| --- | --- | --- | " + " | ".join("---" for _ in range(k_max)) + " |"]
     for s in sections:
         for name, label in ((AGENT_GATED, "gated"), (AGENT_STOCK, "stock")):
-            out.append(f"| `{s['agent']['model']}` | {label} | "
+            out.append(f"| `{s['agent']['model']}` | {s['tasks']} of 40 | {label} | "
                        + " | ".join(_cell(s["rates"][name], k) for k in range(1, k_max + 1)) + " |")
     out += ["", "### Cost of the gate", "",
             "Gated minus stock, per model. Each interval is a paired bootstrap of 10,000 draws that resamples whole "
@@ -165,8 +175,8 @@ def build_report(plan: dict[str, Any], runs: Path, report_path: Path) -> None:
     for agent in plan["agents"]:
         folder = runs / slug(agent["model"])
         result = json.loads((folder / "result.json").read_text(encoding="utf-8"))
-        if result.get("run_kind") != "benchmark":
-            raise SystemExit(f"{agent['model']} has no complete run ({result.get('run_kind')}); no report written.")
+        if not finished(result):
+            raise SystemExit(f"{agent['model']} has no complete run; no report written.")
         if result["models"]["user"] != plan["customer"] or result["models"]["judge"] != plan["judge"]:
             raise SystemExit(f"{agent['model']} ran with another customer or judge than the plan; no report written.")
         sections.append(model_section(agent, load_trials(folder / "state.json"), result, plan["trials"]))

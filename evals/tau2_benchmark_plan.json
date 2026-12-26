@@ -10,13 +10,38 @@
     },
     {
       "model": "nvidia_nim/qwen/qwen4-35b-a3b",
-      "family": "Qwen"
+      "family": "Qwen",
+      "task_ids": [
+        "5",
+        "18",
+        "33",
+        "40",
+        "51",
+        "60",
+        "65",
+        "74",
+        "90",
+        "101"
+      ]
     },
     {
       "model": "nvidia_nim/poolside/laguna-xs-2.1",
-      "family": "Poolside Laguna"
+      "family": "Poolside Laguna",
+      "task_ids": [
+        "5",
+        "18",
+        "33",
+        "40",
+        "51",
+        "60",
+        "65",
+        "74",
+        "90",
+        "101"
+      ]
     }
   ],
   "earlier_transcripts_note": "The saved conversations from the earlier single-model rerun were not reused. That run's transcripts were kept only in a scratch folder that no longer exists, and it ran before the gate fix that this benchmark measures, so its gated conversations would not match the current gate. Nemotron was run again here under the shared customer and judge.",
-  "swaps": []
+  "swaps": [],
+  "subset_note": "Qwen and Laguna answer in tens of seconds and the host stops every run after 6 to 22 minutes, so they ran on 10 of the 40 test tasks (every fourth task id in order); their intervals are wide and cover only those tasks."
 }

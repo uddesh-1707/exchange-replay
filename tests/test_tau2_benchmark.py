@@ -75,11 +75,11 @@ def _write_run(tmp_path, plan, customer=None):
             trials += [{"agent": agent, "task_id": task, "trial": n, "success": ok, "reward": float(ok),
                         "termination": "user_stop", "error": None, "gate": {}} for n, ok in enumerate(passes)]
     (folder / "state.json").write_text(json.dumps({"trials": trials}), encoding="utf-8")
-    result = {"run_kind": "benchmark", "models": {"agent": NEMOTRON, "user": customer or plan["customer"],
+    result = {"models": {"agent": NEMOTRON, "user": customer or plan["customer"],
                                                  "judge": plan["judge"]},
-              "model_calls": 10, "recorded_cost_usd": 0.0,
-              "agents": {AGENT_GATED: {"gate": {"commits": 4, "commits_without_confirm": 1, "refused_unapproved": 2}},
-                         AGENT_STOCK: {"gate": {"ungated_writes": 5}}}}
+              "status": "run", "model_calls": 10, "recorded_cost_usd": 0.0,
+              "agents": {AGENT_GATED: {"complete": True, "gate": {"commits": 4, "commits_without_confirm": 1, "refused_unapproved": 2}},
+                         AGENT_STOCK: {"complete": True, "gate": {"ungated_writes": 5}}}}
     (folder / "result.json").write_text(json.dumps(result), encoding="utf-8")
 
 
@@ -93,8 +93,8 @@ def test_the_section_reports_each_models_rates_gap_and_writes_that_skipped_conse
     text = report.read_text(encoding="utf-8")
 
     # gated: task 1 passes 2 of 2, task 2 passes 0 of 2 -> pass^1 0.500, pass^2 0.500; stock: 0.75 and 0.500.
-    assert f"| `{NEMOTRON}` | gated | 0.500 | 0.500 |" in text
-    assert f"| `{NEMOTRON}` | stock | 0.750 | 0.500 |" in text
+    assert f"| `{NEMOTRON}` | 2 of 40 | gated | 0.500 | 0.500 |" in text
+    assert f"| `{NEMOTRON}` | 2 of 40 | stock | 0.750 | 0.500 |" in text
     assert f"| `{NEMOTRON}` | 1 | -0.250 |" in text
     assert f"| `{NEMOTRON}` | 4 | 1 | 2 | 5 |" in text
     assert "it keeps failing tool calls" in text and text.index("Multi-model") < text.index("## Learn more")
