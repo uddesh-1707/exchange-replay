@@ -4,8 +4,7 @@ import sqlite3
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from threading import Barrier, Event
-
-import pytest
+import time
 
 from exchange_replay.agent.graph import ExchangeWorkflowRunner, ScriptedNoKeyDriver
 from exchange_replay.domain.db import ExchangeStore
@@ -71,12 +70,6 @@ def test_overlapping_workflow_starts_keep_resumable_checkpoint(tmp_path: Path) -
     runners = [ExchangeWorkflowRunner(ExchangeStore(db), str(ckpt), driver=CoordinatedDriver()),
                ExchangeWorkflowRunner(ExchangeStore(db), str(ckpt))]
     try:
-        lock_path = str(db.resolve()) + ".lifecycle-lock"
-        with runners[0]._lifecycle_lock():
-            with sqlite3.connect(lock_path, timeout=0, isolation_level=None) as contender:
-                with pytest.raises(sqlite3.OperationalError, match="locked"):
-                    contender.execute("BEGIN IMMEDIATE")
-
         def first_start():
             return runners[0].start_case(case_id=CASE0_ID, customer_id=CASE0_CUSTOMER_ID, order_id=CASE0_ORDER_ID, preferences=CASE0_PREFERENCES)
 
@@ -88,7 +81,7 @@ def test_overlapping_workflow_starts_keep_resumable_checkpoint(tmp_path: Path) -
         with ThreadPoolExecutor(max_workers=2) as pool:
             first, second = pool.submit(first_start), pool.submit(second_start)
             results = [first.result(), second.result()]
-        assert any(result.get("outcome") == "already_active" for result in results)
+        assert any(result.get("outcome") in ("already_active", "in_progress") for result in results)
         bundle = store.get_case_bundle(CASE0_ID)
         assert len(bundle["proposals"]) == 1
         prop = bundle["proposals"][0]
@@ -103,3 +96,60 @@ def test_overlapping_workflow_starts_keep_resumable_checkpoint(tmp_path: Path) -
     finally:
         for runner in runners:
             runner.close()
+
+
+def test_a_case_lock_never_waits_and_never_touches_other_cases(tmp_path: Path) -> None:
+    """EXR-44 review: lock per case, and no caller queues behind a run that is inside a model call."""
+    db = tmp_path / "ex.db"
+    store = ExchangeStore(db)
+    seed_case0(store)
+    runner = ExchangeWorkflowRunner(store, str(tmp_path / "checkpoint.db"))
+    try:
+        with runner._lifecycle_lock("case_a") as first:
+            assert first is True
+            with runner._lifecycle_lock("case_b") as other:
+                assert other is True
+            started = time.monotonic()
+            with runner._lifecycle_lock("case_a") as second:
+                assert second is False
+            assert time.monotonic() - started < 1.0
+            result = runner.start_case(case_id="case_a", customer_id="c", order_id="o")
+            assert result == {"outcome": "in_progress"}
+            assert runner.resume_case(case_id="case_a") == {"outcome": "in_progress"}
+        with runner._lifecycle_lock("case_a") as released:
+            assert released is True
+    finally:
+        runner.close()
+
+
+def test_a_start_that_is_inside_a_model_call_does_not_block_another_start(tmp_path: Path) -> None:
+    """EXR-44 review: a second start on the same case returns while the first waits on its model."""
+    db, ckpt = tmp_path / "ex.db", tmp_path / "checkpoint.db"
+    store = ExchangeStore(db)
+    seed_case0(store)
+    in_model, release = Event(), Event()
+
+    class SlowDriver(ScriptedNoKeyDriver):
+        def next_action(self, context, observations):
+            if not observations:
+                in_model.set()
+                assert release.wait(timeout=10)
+            return super().next_action(context, observations)
+
+    slow = ExchangeWorkflowRunner(ExchangeStore(db), str(ckpt), driver=SlowDriver())
+    other = ExchangeWorkflowRunner(ExchangeStore(db), str(ckpt))
+    kwargs = dict(case_id=CASE0_ID, customer_id=CASE0_CUSTOMER_ID, order_id=CASE0_ORDER_ID, preferences=CASE0_PREFERENCES)
+    try:
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            running = pool.submit(lambda: slow.start_case(**kwargs))
+            assert in_model.wait(timeout=10)
+            started = time.monotonic()
+            assert other.start_case(**kwargs) == {"outcome": "in_progress"}
+            assert time.monotonic() - started < 1.0
+            release.set()
+            assert running.result(timeout=20)["__interrupt__"]
+        assert len(store.get_case_bundle(CASE0_ID)["proposals"]) == 1
+    finally:
+        release.set()
+        slow.close()
+        other.close()

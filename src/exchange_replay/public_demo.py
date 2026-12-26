@@ -10,6 +10,7 @@ from __future__ import annotations
 import os
 import secrets
 import shutil
+import threading
 import tempfile
 import time
 from collections import OrderedDict
@@ -20,6 +21,7 @@ from pathlib import Path
 from typing import Any
 
 from fastapi import FastAPI, Form, Request
+from starlette.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse, PlainTextResponse, RedirectResponse
 
 from exchange_replay.agent.graph import ScriptedNoKeyDriver
@@ -70,6 +72,8 @@ class SandboxPool:
         self.limits = limits
         self.clock = clock
         self._sandboxes: OrderedDict[str, Sandbox] = OrderedDict()
+        # Guards only the dict: pool calls arrive from worker threads, and file work and app teardown run outside it.
+        self._mutex = threading.Lock()
         root.mkdir(parents=True, exist_ok=True)
 
     def __len__(self) -> int:
@@ -77,16 +81,20 @@ class SandboxPool:
 
     def get(self, sandbox_id: str) -> Sandbox | None:
         self._evict_idle()
-        sandbox = self._sandboxes.get(sandbox_id)
-        if sandbox is not None:
-            sandbox.last_used = self.clock()
-            self._sandboxes.move_to_end(sandbox_id)
-        return sandbox
+        with self._mutex:
+            sandbox = self._sandboxes.get(sandbox_id)
+            if sandbox is not None:
+                sandbox.last_used = self.clock()
+                self._sandboxes.move_to_end(sandbox_id)
+            return sandbox
 
     def create(self, scripted: bool = False) -> tuple[str, Sandbox]:
         self._evict_idle()
-        while len(self._sandboxes) >= self.limits.max_sandboxes:
-            oldest = next(iter(self._sandboxes))
+        while True:
+            with self._mutex:
+                if len(self._sandboxes) < self.limits.max_sandboxes:
+                    break
+                oldest = next(iter(self._sandboxes))
             self.discard(oldest)
         sandbox_id = secrets.token_urlsafe(16)
         path = self.root / sandbox_id
@@ -101,7 +109,8 @@ class SandboxPool:
             mount_live_routes=False,
         )
         sandbox = Sandbox(app=app, path=path, last_used=self.clock())
-        self._sandboxes[sandbox_id] = sandbox
+        with self._mutex:
+            self._sandboxes[sandbox_id] = sandbox
         return sandbox_id, sandbox
 
     def _driver(self, scripted: bool = False) -> Any:
@@ -112,21 +121,25 @@ class SandboxPool:
         return PinnedLiveReplayDriver(self.live.latest_dir)
 
     def discard(self, sandbox_id: str) -> None:
-        sandbox = self._sandboxes.pop(sandbox_id, None)
+        with self._mutex:
+            sandbox = self._sandboxes.pop(sandbox_id, None)
         if sandbox is not None:
             sandbox.app.state.runner.close()
             sandbox.app.state.tracer.close()
             shutil.rmtree(sandbox.path, ignore_errors=True)
 
     def close_all(self) -> None:
-        for sandbox_id in list(self._sandboxes):
+        with self._mutex:
+            ids = list(self._sandboxes)
+        for sandbox_id in ids:
             self.discard(sandbox_id)
 
     def _evict_idle(self) -> None:
         now = self.clock()
-        for sandbox_id, sandbox in list(self._sandboxes.items()):
-            if now - sandbox.last_used >= self.limits.idle_seconds:
-                self.discard(sandbox_id)
+        with self._mutex:
+            expired = [i for i, sb in self._sandboxes.items() if now - sb.last_used >= self.limits.idle_seconds]
+        for sandbox_id in expired:
+            self.discard(sandbox_id)
 
 
 _client_ip = client_ip
@@ -258,14 +271,14 @@ class PublicDemoApp:
             await self.control(scope, receive, send)
             return
 
-        sandbox = self.pool.get(_cookies(scope).get(SANDBOX_COOKIE, ""))
+        sandbox = await run_in_threadpool(self.pool.get, _cookies(scope).get(SANDBOX_COOKIE, ""))
         if sandbox is not None:
             await sandbox.app(scope, receive, send)
             return
         if not (self.new_per_ip.allow(ip) and self.new_global.allow("all")):
             await _send_text(send, 429, too_many, retry)
             return
-        sandbox_id, sandbox = self.pool.create(_cookies(scope).get(SOURCE_COOKIE) == "scripted")
+        sandbox_id, sandbox = await run_in_threadpool(self.pool.create, _cookies(scope).get(SOURCE_COOKIE) == "scripted")
         cookie = f"{SANDBOX_COOKIE}={sandbox_id}; Path=/; HttpOnly; SameSite=Lax"
         if _is_https(scope):
             cookie += "; Secure"
@@ -283,7 +296,7 @@ class PublicDemoApp:
             if message["type"] == "lifespan.startup":
                 await send({"type": "lifespan.startup.complete"})
             elif message["type"] == "lifespan.shutdown":
-                self.pool.close_all()
+                await run_in_threadpool(self.pool.close_all)
                 await send({"type": "lifespan.shutdown.complete"})
                 return
 

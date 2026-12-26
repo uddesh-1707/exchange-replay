@@ -193,3 +193,38 @@ def test_idle_and_oldest_sandboxes_are_cleared(tmp_path: Path) -> None:
     assert app.pool.get(second.cookies[SANDBOX_COOKIE]) is None
     assert len(app.pool) == 0
     app.pool.close_all()
+
+
+def test_sandbox_create_and_discard_run_off_the_event_loop(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """EXR-44 review: building or deleting a sandbox is blocking file work and must not stall the event loop."""
+    import asyncio
+    import threading
+
+    import httpx
+
+    from exchange_replay.public_demo import SandboxPool
+
+    clock = FakeClock()
+    app = PublicDemoApp(tmp_path, DemoLimits(max_sandboxes=1, idle_seconds=600), clock=clock)
+    seen: dict[str, int] = {}
+    for name in ("create", "discard"):
+        original = getattr(SandboxPool, name)
+
+        def wrapper(self, *args, _original=original, _name=name, **kwargs):
+            seen[_name] = threading.get_ident()
+            return _original(self, *args, **kwargs)
+
+        monkeypatch.setattr(SandboxPool, name, wrapper)
+
+    async def visit() -> int:
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://testserver") as client:
+            assert (await client.get(f"/?case_id={CASE0_ID}")).status_code == 200
+            clock.now += 600
+            assert (await client.get("/health")).status_code == 200
+            assert (await client.get(f"/?case_id={CASE0_ID}")).status_code == 200
+        return threading.get_ident()
+
+    loop_thread = asyncio.run(visit())
+    assert seen["create"] != loop_thread
+    assert seen["discard"] != loop_thread
+    app.pool.close_all()

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import hashlib
 import itertools
 import sqlite3
 from collections.abc import Callable
@@ -472,13 +473,24 @@ class ExchangeWorkflowRunner:
             return {"outcome": "manual_handoff" if changed else "state_changed", "handoff_reason": reason}
 
     @contextmanager
-    def _lifecycle_lock(self):
-        # A separate SQLite lock file serializes checkpoint writers without locking the order database.
-        path = str(Path(self.store.db_path).resolve()) + ".lifecycle-lock"
-        conn = sqlite3.connect(path, timeout=30, isolation_level=None)
+    def _lifecycle_lock(self, case_id: str):
+        """Claim one case's workflow run, or yield False when another run already holds it.
+
+        The claim is a per-case SQLite lock file that never waits: a second caller returns at once instead of
+        queueing behind a run that is inside a model call, and runs on other cases are never affected.
+        """
+        safe = hashlib.sha256(case_id.encode()).hexdigest()[:16]
+        path = str(Path(self.store.db_path).resolve()) + f".lifecycle-{safe}.lock"
+        conn = sqlite3.connect(path, timeout=0, isolation_level=None)
         try:
-            conn.execute("BEGIN IMMEDIATE")
-            yield
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+            except sqlite3.OperationalError as exc:
+                if "locked" not in str(exc):
+                    raise
+                yield False
+                return
+            yield True
             conn.commit()
         finally:
             conn.close()
@@ -493,7 +505,9 @@ class ExchangeWorkflowRunner:
         max_steps: int = 12,
     ) -> dict[str, Any]:
         self.store._require_writable()
-        with self._lifecycle_lock():
+        with self._lifecycle_lock(case_id) as claimed:
+            if not claimed:
+                return {"outcome": "in_progress"}
             return self._start_case_locked(case_id=case_id, customer_id=customer_id, order_id=order_id,
                                            preferences=preferences, max_steps=max_steps)
 
@@ -540,7 +554,9 @@ class ExchangeWorkflowRunner:
     ) -> dict[str, Any]:
         """Reconcile with durable store state and resume the paused workflow to completion."""
         self.store._require_writable()
-        with self._lifecycle_lock():
+        with self._lifecycle_lock(case_id) as claimed:
+            if not claimed:
+                return {"outcome": "in_progress"}
             return self._resume_case_locked(case_id=case_id, simulate_post_commit_crash=simulate_post_commit_crash)
 
     def _resume_case_locked(self, *, case_id: str, simulate_post_commit_crash: bool) -> dict[str, Any]:
