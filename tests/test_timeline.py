@@ -146,6 +146,9 @@ def test_queue_shows_a_stored_model_span_with_its_duration_and_slowest_flag(tmp_
     rows = build_timeline(app.state.store.get_trace_spans(CASE0_ID))
     model_rows = [r for r in rows if r["kind"] == "reasoning"]
     assert model_rows and all(r["duration_ms"] >= 140 for r in model_rows)
-    assert [r["label"] for r in rows if r["slowest"]][0].startswith("model step")
+    # Which leaf is slowest depends on real tool time, which varies with machine load; the flag must follow the longest leaf.
+    leaves = [r for r in rows if r["leaf"]]
+    flagged = [r for r in rows if r["slowest"]]
+    assert len(flagged) == 1 and flagged[0]["duration_ms"] == max(r["duration_ms"] for r in leaves)
     page = client.get(f"/?case_id={CASE0_ID}").text
     assert "Reasoning step" in page and "model step 1: find_customer" in page and "slowest step" in page
