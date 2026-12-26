@@ -205,6 +205,7 @@ def test_the_read_budget_stays_twelve(tmp_path: Path, monkeypatch: pytest.Monkey
     assert events[-1][0] == "finished" and finished["outcome"] == "manual_handoff"
     assert finished["model_calls"] == 13  # twelve reads, then the call whose read the budget refuses
     assert finished["plays_in_replay"] is False and not (tmp_path / "live" / "latest").exists()
+    assert finished["provider_calls"] <= 14
 
 
 def test_a_daily_limit_429_stops_the_day_and_saves_nothing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -433,7 +434,7 @@ def kept_workdirs(monkeypatch: pytest.MonkeyPatch) -> list[Path]:
 def test_a_model_written_argument_in_a_successful_run_never_reaches_the_stream_the_replay_or_the_spans(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """EXR-42 review: the stream and saved replay show only strings the shop returned."""
+    """The stream and saved replay show only strings the shop returned."""
     kept = kept_workdirs(monkeypatch)
     provider = Provider(tmp_path)
     injected = f"call-me-at-555-0100 {CANARY}"
@@ -454,7 +455,7 @@ def test_a_model_written_argument_in_a_successful_run_never_reaches_the_stream_t
 
 
 def test_every_http_dispatch_counts_against_the_fourteen_call_budget(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """EXR-42 review: retries count, so a run makes at most 14 provider requests."""
+    """Retries count, so a run makes at most 14 provider requests. The cap comes from the factory a real server uses."""
     provider = Provider(tmp_path)
     answered = provider.__call__
     attempts: dict[int, int] = {}
@@ -467,11 +468,9 @@ def test_every_http_dispatch_counts_against_the_fourteen_call_budget(tmp_path: P
             return httpx.Response(429, text="Too many requests, slow down")
         return answered(request)
 
-    live = manager(tmp_path, provider, access="public")
-    live._chat_factory = lambda pacer: NvidiaChat(
-        pacer=pacer, api_key=CANARY, transport=httpx.MockTransport(two_rejections_per_call),
-        retry_pauses=(0.0, 0.0), max_dispatches=14,
-    )
+    monkeypatch.setenv(NVIDIA_KEY_ENV, CANARY)
+    live = LiveRuns(tmp_path / "live", access="public", calls_per_minute=60000,
+                    transport=httpx.MockTransport(two_rejections_per_call), retry_pauses=(0.0, 0.0))
     client = local_app(tmp_path, live, monkeypatch)
 
     events = run_to_end(client)
@@ -481,7 +480,7 @@ def test_every_http_dispatch_counts_against_the_fourteen_call_budget(tmp_path: P
 
 
 def test_a_run_that_cannot_set_up_frees_the_slot_and_says_so(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """EXR-42 review: a failure before the worker's cleanup must not leave the one run slot taken."""
+    """A failure before the worker's cleanup must not leave the one run slot taken."""
     live = manager(tmp_path, Provider(tmp_path), access="public")
     client = local_app(tmp_path, live, monkeypatch)
 
@@ -532,7 +531,7 @@ def test_dispatches_stay_at_thirty_in_any_sixty_seconds_including_retries() -> N
 
 
 def test_a_long_recorded_run_still_leaves_the_story_its_recovery_reads(tmp_path: Path) -> None:
-    """EXR-42 review: eleven recorded reads must not starve the scripted recovery of the shared 12-read budget."""
+    """Eleven recorded reads must not starve the scripted recovery of the shared 12-read budget."""
     provider = Provider(tmp_path)
     s = provider.script
     provider.script = s[:5] + [("search_catalog", {"category": KBD_NO_BACKLIGHT}),
@@ -554,8 +553,27 @@ def test_a_long_recorded_run_still_leaves_the_story_its_recovery_reads(tmp_path:
     host.pool.close_all()
 
 
+def test_a_run_that_corrects_its_order_lookup_still_reaches_the_receipt(tmp_path: Path) -> None:
+    """The story plays the read of this case's order, not the first get_order the model happened to make."""
+    provider = Provider(tmp_path)
+    s = provider.script
+    provider.script = [s[0], ("get_order", {"customer_id": CASE0_CUSTOMER_ID, "order_id": "#W0000000"}), *s[1:]]
+    host = create_public_app(tmp_path / "host", live=manager(tmp_path, provider))
+    presenter = TestClient(host, base_url="http://testserver")
+    sign_in(presenter)
+    assert run_to_end(presenter)[-1][1]["plays_in_replay"] is True
+
+    visitor = TestClient(host, follow_redirects=False)
+    for _ in range(8):
+        _press(visitor)
+
+    assert _current(visitor) == "Committed once"
+    assert visitor.get(f"/api/cases/{CASE0_ID}").json()["receipt"] is not None
+    host.pool.close_all()
+
+
 def test_a_catalog_lookup_before_the_order_read_still_replays_to_the_same_proposal(tmp_path: Path) -> None:
-    """EXR-42 review: the read order is the model's; masking a valid early lookup must not break the saved run."""
+    """The read order is the model's; masking a valid early lookup must not break the saved run."""
     provider = Provider(tmp_path)
     s = provider.script
     provider.script = [s[3], s[4], s[0], s[1], s[2], s[5]]
@@ -575,8 +593,25 @@ def test_a_catalog_lookup_before_the_order_read_still_replays_to_the_same_propos
     host.pool.close_all()
 
 
+def test_a_generic_recorder_keeps_a_valid_category_the_request_supplied(tmp_path: Path) -> None:
+    """Only the public demo's recorder restricts operands; the default one scrubs card and email text and keeps the rest."""
+    from exchange_replay.agent.live import ReplayRecorder
+
+    context = {"case_id": CASE0_ID, "customer_id": CASE0_CUSTOMER_ID, "order_id": CASE0_ORDER_ID}
+    action = {"type": "tool", "name": "search_catalog", "arguments": {"category": "1656367028"}}
+    generic = ReplayRecorder(tmp_path / "generic", provider="p", model="m")
+    public = ReplayRecorder(tmp_path / "public", provider="p", model="m", permitted_operands=frozenset())
+
+    for recorder in (generic, public):
+        recorder.record(context, action, step=1, outcome="ok", usage={}, observations=[])
+
+    saved = lambda name: json.loads((tmp_path / name / f"{CASE0_ID}.replay.json").read_text(encoding="utf-8"))["actions"][0]  # noqa: E731
+    assert saved("generic")["arguments"] == {"category": "1656367028"}
+    assert saved("public")["arguments"] == {"category": "<other>"}
+
+
 def test_a_story_pins_the_saved_run_when_it_starts_and_a_sandbox_opened_earlier_still_plays_it(tmp_path: Path) -> None:
-    """EXR-42 review: pick one source per story, name it in the pill, and keep it after a newer run."""
+    """Pick one source per story, name it in the pill, and keep it after a newer run."""
     host = create_public_app(tmp_path / "host", live=manager(tmp_path, Provider(tmp_path)))
     early = TestClient(host, follow_redirects=False)
     assert "Scripted no-key replay" in early.get(f"/?case_id={CASE0_ID}").text
@@ -605,17 +640,34 @@ def test_the_latest_run_view_shows_a_run_the_story_cannot_play(tmp_path: Path, m
     latest = client.get("/live/latest").json()
 
     assert latest["outcome"] == "proposal_ready" and latest["fits_story"] is False
-    assert len(latest["pairs"]) == 2
+    assert len(latest["pairs"]) == 2 and "white" in latest["pairs"][0]["new"]
     assert latest["refund_cents"] == 4088
     assert [a["type"] for a in latest["actions"]] == ["tool"] * 5 + ["propose"]
     assert latest["actions"][5]["pairs"][0]["new_item_id"] == KBD_WHITE_BACKLIGHT
     assert 'data-mode="latest"' in client.get("/").text
 
 
+def test_the_latest_run_is_always_the_newest_saved_one(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    provider = Provider(tmp_path)
+    client = local_app(tmp_path, manager(tmp_path, provider, access="public"), monkeypatch)
+    run_to_end(client)
+    first = client.get("/live/latest").json()
+    provider.script[-1] = ("propose_exchange", {"pairs": [
+        {"old_item_id": KBD_ORIGINAL, "new_item_id": KBD_WHITE_BACKLIGHT},
+        {"old_item_id": THERM_ORIGINAL, "new_item_id": THERM_GOOGLE},
+    ]})
+    run_to_end(client)
+
+    second = client.get("/live/latest").json()
+
+    assert first["fits_story"] is True and second["fits_story"] is False
+    assert second["saved_at"] >= first["saved_at"] and "white" in second["pairs"][0]["new"]
+
+
 def test_the_latest_run_shows_the_outcome_the_server_reached_not_the_last_thing_the_model_tried(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """EXR-42 review: a proposal the server refuses must not read as a success in the Latest run view."""
+    """A proposal the server refuses must not read as a success in the Latest run view."""
     provider = Provider(tmp_path, propose=(THERM_GOOGLE, KBD_NO_BACKLIGHT))
     client = local_app(tmp_path, manager(tmp_path, provider, access="public"), monkeypatch)
 
@@ -628,7 +680,7 @@ def test_the_latest_run_shows_the_outcome_the_server_reached_not_the_last_thing_
 
 
 def test_page_state_reads_the_run_slot_once_while_a_worker_clears_it(tmp_path: Path) -> None:
-    """EXR-42 review: the slot is emptied by the worker thread, so the page must not read it twice."""
+    """The slot is emptied by the worker thread, so the page must not read it twice."""
     class ClearsAfterFirstRead(LiveRuns):
         reads = 0
 
@@ -647,7 +699,7 @@ def test_page_state_reads_the_run_slot_once_while_a_worker_clears_it(tmp_path: P
 
 
 def test_dispatches_in_the_last_minute_count_retries_and_forget_old_ones() -> None:
-    """EXR-42 review: the Live meter shows real provider dispatches in the current minute."""
+    """The Live meter shows real provider dispatches in the current minute."""
     now = [0.0]
     pacer = live_runs.RatePacer(30, clock=lambda: now[0], sleep=lambda s: now.__setitem__(0, now[0] + s))
     for _ in range(5):
@@ -672,17 +724,33 @@ def test_the_pacer_follows_a_clock_and_sleep_replaced_after_it_was_built(monkeyp
     assert slept == [30.0, 30.0], "two calls a minute are spaced 30 s apart on the replaced clock, not the real one"
 
 
-def test_a_run_reports_real_dispatches_in_the_current_minute(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    client = local_app(tmp_path, manager(tmp_path, Provider(tmp_path), access="public"), monkeypatch)
+def test_status_counts_provider_dispatches_in_the_last_minute_retries_included_and_lets_them_age_out(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    provider = Provider(tmp_path)
+    answered = provider.__call__
+    limited = {"done": False}
 
-    events = run_to_end(client)
-    counts = [data["calls_this_minute"] for name, data in events if name in ("step", "read")]
+    def one_rejection(request: httpx.Request) -> httpx.Response:
+        if not limited["done"]:
+            limited["done"] = True
+            return httpx.Response(429, text="Too many requests, slow down")
+        return answered(request)
 
-    assert counts == sorted(counts) and counts[-1] == 6
+    now = [0.0]
+    live = manager(tmp_path, provider, access="public")
+    live._pacer = live_runs.RatePacer(60000, clock=lambda: now[0], sleep=lambda seconds: now.__setitem__(0, now[0] + seconds))
+    live._chat_factory = lambda pacer: NvidiaChat(pacer=pacer, api_key=CANARY, transport=httpx.MockTransport(one_rejection),
+                                                  retry_pauses=(0.0,))
+    client = local_app(tmp_path, live, monkeypatch)
+
+    run_to_end(client)
+    assert client.get("/live/status").json()["calls_this_minute"] == 7, "six model calls and the one retry"
+    now[0] += 61
+    assert client.get("/live/status").json()["calls_this_minute"] == 0
 
 
-def test_the_scripted_fallback_switches_only_a_story_that_has_not_pinned_a_live_run(tmp_path: Path) -> None:
-    """EXR-42 review: a real scripted fallback that keeps the visitor's progress."""
+def test_the_scripted_fallback_keeps_progress_unless_the_visitor_resets_and_the_choice_survives_a_reset(tmp_path: Path) -> None:
     host = create_public_app(tmp_path / "host", live=manager(tmp_path, Provider(tmp_path)))
     presenter = TestClient(host, base_url="http://testserver")
     sign_in(presenter)
@@ -699,13 +767,35 @@ def test_the_scripted_fallback_switches_only_a_story_that_has_not_pinned_a_live_
     pinned = TestClient(host, follow_redirects=False, base_url="http://testserver")
     pinned.get(f"/?case_id={CASE0_ID}")
     _press(pinned)
-    assert pinned.post("/demo/scripted", headers=ORIGIN).json() == {"scripted": False}
-    assert pinned.get(f"/api/cases/{CASE0_ID}").json()["case"]["status"] != "open"
+    status_before = pinned.get(f"/api/cases/{CASE0_ID}").json()["case"]["status"]
+    assert pinned.post("/demo/scripted", headers=ORIGIN).json() == {"scripted": False, "needs_reset": True}
+    assert pinned.get(f"/api/cases/{CASE0_ID}").json()["case"]["status"] == status_before, "progress is kept without a reset"
+
+    assert pinned.post("/demo/scripted", data={"reset": "1"}, headers=ORIGIN).json() == {"scripted": True}
+    pinned.get(f"/?case_id={CASE0_ID}")
+    _press(pinned)
+    again = host.pool.get(pinned.cookies[SANDBOX_COOKIE]).app.state.runner.driver
+    assert again.name == "scripted-no-key", "the new sandbox honors the choice instead of pinning the saved run"
+
+    evicted = TestClient(host, follow_redirects=False, base_url="http://testserver")
+    evicted.get(f"/?case_id={CASE0_ID}")
+    host.pool.discard(evicted.cookies[SANDBOX_COOKIE])
+    assert evicted.post("/demo/scripted", headers=ORIGIN).json() == {"scripted": True}
+    evicted.get(f"/?case_id={CASE0_ID}")
+    assert "Scripted no-key replay" in evicted.get(f"/?case_id={CASE0_ID}").text
     host.pool.close_all()
 
 
+def test_a_local_app_offers_no_scripted_switch_it_cannot_perform(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    client = local_app(tmp_path, manager(tmp_path, Provider(tmp_path)), monkeypatch)
+    sign_in(client)
+
+    assert 'data-can-fallback="0"' in client.get("/").text
+    assert client.post("/demo/scripted", headers=ORIGIN).status_code == 404
+
+
 def test_local_api_docs_keep_their_own_assets_while_the_page_gets_the_policy(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """EXR-42 review: the page's policy must not break /docs, which loads assets from a CDN."""
+    """The page's policy must not break /docs, which loads assets from a CDN."""
     client = local_app(tmp_path, manager(tmp_path, Provider(tmp_path)), monkeypatch)
 
     assert "content-security-policy" not in client.get("/docs").headers
@@ -719,7 +809,7 @@ def _address_seen_through_the_image_proxy_setting(peer: str, forwarded: str) -> 
 
     from uvicorn.middleware.proxy_headers import ProxyHeadersMiddleware
 
-    allowed = re.search(r"--forwarded-allow-ips='([^']*)'", (Path(__file__).parent.parent / "Dockerfile.demo").read_text())
+    allowed = re.search(r"FORWARDED_ALLOW_IPS=([^\s\\]+)", (Path(__file__).parent.parent / "Dockerfile.demo").read_text())
     assert allowed
     seen: list[str] = []
 
@@ -732,14 +822,14 @@ def _address_seen_through_the_image_proxy_setting(peer: str, forwarded: str) -> 
 
 
 def test_a_direct_caller_cannot_choose_its_address_but_the_host_proxy_is_believed() -> None:
-    """EXR-42 review: forwarded data counts only from the private-network peer the host's proxy connects from."""
+    """Forwarded data counts only from the private-network peer the host's proxy connects from."""
     spoof = "6.6.6.6, 203.0.113.9"
     assert _address_seen_through_the_image_proxy_setting("192.0.2.1", spoof) == "192.0.2.1"
     assert _address_seen_through_the_image_proxy_setting("10.16.3.4", spoof) == "203.0.113.9"
 
 
 def test_the_nvidia_model_comes_from_the_shared_factory(monkeypatch: pytest.MonkeyPatch) -> None:
-    """EXR-42 review: build_chat_model is the one model-selection path, and keeps the one-model allow-list."""
+    """The shared build_chat_model is the one model-selection path, and keeps the one-model allow-list."""
     from exchange_replay.agent.live import LiveConfigurationError, build_chat_model
 
     pacer = live_runs.RatePacer(30)
@@ -755,7 +845,7 @@ def test_the_nvidia_model_comes_from_the_shared_factory(monkeypatch: pytest.Monk
 
 
 def test_a_local_app_does_not_promise_the_story_plays_the_latest_run(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """EXR-42 review: the panel promises latest playback only where the story can pin a saved run."""
+    """The panel promises latest playback only where the story can pin a saved run."""
     client = local_app(tmp_path, manager(tmp_path, Provider(tmp_path)), monkeypatch)
     sign_in(client)
 

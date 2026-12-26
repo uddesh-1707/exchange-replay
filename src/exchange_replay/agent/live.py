@@ -23,7 +23,7 @@ from exchange_replay.agent.graph import (
     is_valid_read_request,
     ScriptedNoKeyDriver,
 )
-from exchange_replay.fixtures.case0 import CASE0_CATEGORIES, CASE0_ID
+from exchange_replay.fixtures.case0 import CASE0_CATEGORIES
 from exchange_replay.tracing import TraceManager, scrub_text
 
 PROPOSE_TOOL = "propose_exchange"
@@ -190,8 +190,7 @@ class LiveToolCallingDriver:
             if span is not None:
                 self._annotate_span(span, case_id, step, action, outcome, latency_ms, usage)
         if self.recorder is not None:
-            self.recorder.record(context, action, step=step, outcome=outcome, usage=usage,
-                                 observed=observed_strings(observations, context))
+            self.recorder.record(context, action, step=step, outcome=outcome, usage=usage, observations=observations)
         return action
 
     def _annotate_span(self, span: Any, case_id: str, step: int, action: dict[str, Any], outcome: str,
@@ -212,14 +211,14 @@ class LiveToolCallingDriver:
 OTHER_VALUE = "<other>"
 
 
-def observed_strings(observations: list[dict[str, Any]], context: dict[str, Any] | None = None) -> set[str]:
-    """Every string the shop returned so far, plus case 0's own catalog categories.
+def observed_strings(observations: list[dict[str, Any]], permitted: frozenset[str] = frozenset()) -> set[str]:
+    """Every string the shop returned so far, plus operands permitted before any read.
 
-    A model's argument is shown only when it repeats one of them. The categories are listed up front because a
-    valid catalog lookup may come before the order read that would reveal them, and masking it would make the
-    saved run unable to reproduce its own proposal.
+    A model's argument is shown only when it repeats one of them. Case 0's catalog categories are permitted up
+    front because a valid lookup may come before the order read that would reveal them, and masking it would make
+    the saved run unable to reproduce its own proposal.
     """
-    found: set[str] = set(CASE0_CATEGORIES) if context and context.get("case_id") == CASE0_ID else set()
+    found: set[str] = set(permitted)
 
     def walk(value: Any) -> None:
         if isinstance(value, str):
@@ -272,14 +271,19 @@ def _redact_action(context: dict[str, Any], action: dict[str, Any], outcome: str
 class ReplayRecorder:
     """Writes each live run's chosen actions to ``<dir>/<case_id>.replay.json`` (no reasoning, no raw ids)."""
 
-    def __init__(self, directory: str | Path, *, provider: str, model: str) -> None:
+    def __init__(self, directory: str | Path, *, provider: str, model: str,
+                 permitted_operands: frozenset[str] | None = None) -> None:
+        """With ``permitted_operands`` (the public demo's choice), a model-written string is saved only when the shop
+        returned it or it is listed; without it, strings are scrubbed of card and email text and otherwise kept."""
         self.directory = Path(directory)
         self.provider = provider
         self.model = model
+        self.permitted_operands = permitted_operands
         self._runs: dict[str, dict[str, Any]] = {}
 
     def record(self, context: dict[str, Any], action: dict[str, Any], *, step: int, outcome: str,
-               usage: dict[str, Any], observed: set[str] | None = None) -> None:
+               usage: dict[str, Any], observations: list[dict[str, Any]] | None = None) -> None:
+        observed = None if self.permitted_operands is None else observed_strings(observations or [], self.permitted_operands)
         case_id = context["case_id"]
         run = self._runs.setdefault(case_id, {
             "schema": REPLAY_SCHEMA, "case_id": case_id, "provider": self.provider, "model": self.model,
@@ -328,10 +332,6 @@ class RecordedReplayDriver:
         return raw
 
 
-# The reads a proposal depends on; a recorded run's other reads, and repeats, are not played back.
-STORY_READS = frozenset({"find_customer", "get_order", "get_policy_rules", "search_catalog"})
-
-
 class PinnedLiveReplayDriver:
     """Plays one saved live run for a case's first read pass, then answers like the scripted driver.
 
@@ -378,11 +378,21 @@ class PinnedLiveReplayDriver:
             actions = []
             for action in data["actions"]:
                 if action.get("type") == "tool":
-                    # The five reads case 0's proposal rests on, each once; anything else a run read is left out.
+                    # The five reads case 0's proposal rests on, each once and about this case; a read that named
+                    # another order or customer, or anything else the run looked at, is left out.
                     arguments = action.get("arguments") if isinstance(action.get("arguments"), dict) else {}
-                    key = action.get("name") if action.get("name") != "search_catalog" else f"search_catalog:{arguments.get('category')}"
-                    if key in seen or not (action.get("name") in STORY_READS - {"search_catalog"}
-                                           or arguments.get("category") in CASE0_CATEGORIES):
+                    name = action.get("name")
+                    if name == "find_customer":
+                        key, wanted = name, arguments.get("customer_id") == CUSTOMER_PLACEHOLDER
+                    elif name == "get_order":
+                        key, wanted = name, arguments.get("order_id") == ORDER_PLACEHOLDER
+                    elif name == "get_policy_rules":
+                        key, wanted = name, True
+                    elif name == "search_catalog":
+                        key, wanted = f"search_catalog:{arguments.get('category')}", arguments.get("category") in CASE0_CATEGORIES
+                    else:
+                        continue
+                    if key in seen or not wanted:
                         continue
                     seen.add(key)
                 actions.append(action)
@@ -427,7 +437,8 @@ class LiveConfigurationError(RuntimeError):
 
 
 def build_chat_model(provider: str, model_name: str, *, pacer: Any = None, max_dispatches: int | None = None,
-                     transport: Any = None, api_key: str | None = None) -> Any:
+                     transport: Any = None, api_key: str | None = None,
+                     retry_pauses: tuple[float, ...] | None = None) -> Any:
     """Create the chat model for one provider; the SDK reads the key from the environment.
 
     NVIDIA's free endpoint goes through our own paced client: pass the pacer shared by every run on the server and
@@ -444,7 +455,8 @@ def build_chat_model(provider: str, model_name: str, *, pacer: Any = None, max_d
 
         try:
             return NvidiaChat(pacer=pacer or RatePacer(MAX_CALLS_PER_MINUTE), model=model_name, api_key=api_key,
-                              transport=transport, max_dispatches=max_dispatches)
+                              transport=transport, max_dispatches=max_dispatches,
+                              **({} if retry_pauses is None else {"retry_pauses": retry_pauses}))
         except ValueError as exc:
             raise LiveConfigurationError(f"Live model execution is NOT RUN ({exc})") from None
     try:

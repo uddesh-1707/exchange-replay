@@ -194,7 +194,7 @@ Press **Start the agent**, then follow the steps in [the reviewer walkthrough](d
 | `EXCHANGE_REPLAY_LIVE_PASSCODE` | The presenter passcode; sign-in is limited to 5 tries a minute per address and lasts two hours | unset |
 | `EXCHANGE_REPLAY_OTLP_ENDPOINT` | Forward redacted spans to a local Phoenix | unset (SQLite only) |
 
-The live driver reads the provider's own key (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GOOGLE_API_KEY` or `NVIDIA_NIM_API_KEY`) from the environment and needs the `live` extra: `pip install -e ".[live]"`. Without a key it reports NOT RUN.
+The live driver reads the provider's own key (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GOOGLE_API_KEY` or `NVIDIA_NIM_API_KEY`) from the environment and needs the `live` extra for Anthropic, OpenAI and Google: `pip install -e ".[live]"`. NVIDIA goes through the app's own HTTP client and needs no extra. Without a key it reports NOT RUN.
 
 The page's **Live** button is separate from that driver. It runs one case-`0` run at a time on NVIDIA's free API, paced at 30 model calls a minute, with at most 25 runs a day, 3 per visitor, the same 12-read budget, and a stop when NVIDIA reports its daily limit. Each finished run is saved as a replay in `<data dir>/live`; the story plays the latest one whose proposal fits the nine steps (pinned when a visitor's story starts), and the **Latest run** button shows the newest saved run whatever it chose.
 

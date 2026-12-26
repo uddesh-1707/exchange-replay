@@ -70,6 +70,7 @@ if (livePanel && latestPanel && story) {
   const replayInstead = livePanel.querySelector("[data-use-replay]");
   const startButton = livePanel.querySelector("[data-live-start]");
   const minuteUsed = livePanel.querySelector("[data-minute]");
+  const replayReset = livePanel.querySelector("[data-use-replay-reset]");
   const replayNote = livePanel.querySelector("[data-use-replay-note]");
   const storyPill = pill.textContent;
   const PILLS = { replay: storyPill, latest: "Latest live run · read only", live: "Live · NVIDIA free API" };
@@ -82,7 +83,23 @@ if (livePanel && latestPanel && story) {
   };
   let watching = false;
 
+  // The count is the server's own rolling figure, so it falls back to zero as dispatches age out of the minute.
+  let minuteTimer = null;
+  const refreshMinute = async () => {
+    try {
+      const status = await (await fetch("/live/status")).json();
+      minuteUsed.textContent = String(status.calls_this_minute);
+    } catch {
+      // The next tick tries again.
+    }
+  };
+
   const showMode = (mode) => {
+    clearInterval(minuteTimer);
+    if (mode === "live") {
+      refreshMinute();
+      minuteTimer = setInterval(refreshMinute, 3000);
+    }
     story.hidden = mode !== "replay";
     livePanel.hidden = mode !== "live";
     latestPanel.hidden = mode !== "latest";
@@ -99,29 +116,37 @@ if (livePanel && latestPanel && story) {
 
   const fail = (message, offerReplay = false) => {
     errorText.textContent = message;
-    replayInstead.hidden = !offerReplay;
+    replayInstead.hidden = !(offerReplay && livePanel.dataset.canFallback === "1");
+    replayReset.hidden = true;
+    replayNote.hidden = true;
     errorBox.hidden = false;
     if (startButton) {
       startButton.disabled = false;
       startButton.removeAttribute("aria-busy");
     }
   };
-  // The server switches this visitor's own story to the scripted replay; a story already playing a live run keeps it.
-  replayInstead.addEventListener("click", async () => {
+  // The server remembers the choice for this visitor. A story that already pinned a saved live run keeps it, with its
+  // progress, unless the visitor agrees to a reset.
+  const chooseScripted = async (reset) => {
     replayNote.hidden = true;
     try {
-      const response = await fetch("/demo/scripted", { method: "POST" });
-      if (response.ok && !(await response.json()).scripted) {
-        replayNote.textContent = "Your story already started on a saved live run. Use Reset demo to play the scripted replay.";
+      const response = await fetch("/demo/scripted", { method: "POST", body: new URLSearchParams({ reset: reset ? "1" : "" }) });
+      const body = response.ok ? await response.json() : {};
+      if (body.scripted) return location.reload();
+      if (body.needs_reset) {
+        replayNote.textContent = "Your story already started on a saved live run. Resetting it clears your progress.";
         replayNote.hidden = false;
+        replayReset.hidden = false;
         return;
       }
-      if (response.ok) return location.reload();
     } catch {
-      // Falls through to the story as it stands.
+      // Reported below.
     }
-    showMode("replay");
-  });
+    replayNote.textContent = "Could not switch to the scripted replay. Try again.";
+    replayNote.hidden = false;
+  };
+  replayInstead.addEventListener("click", () => chooseScripted(false));
+  replayReset.addEventListener("click", () => chooseScripted(true));
 
   const addStep = (list, text, kind = "") => {
     const li = document.createElement("li");
@@ -150,13 +175,11 @@ if (livePanel && latestPanel && story) {
     };
     source.addEventListener("step", (event) => {
       const step = data(event);
-      minuteUsed.textContent = String(step.calls_this_minute);
       addStep(steps, describe(step), step.outcome === "ok" ? "" : "bad");
     });
     source.addEventListener("read", (event) => {
       const read = data(event);
       readsUsed.textContent = String(read.reads_used);
-      minuteUsed.textContent = String(read.calls_this_minute);
       addStep(steps, `Read ${read.reads_used} of 12: ${READ_LABELS[read.tool] || read.tool} ${read.ok ? "returned" : "failed"}`, read.ok ? "" : "bad");
     });
     source.addEventListener("finished", (event) => {
@@ -177,24 +200,35 @@ if (livePanel && latestPanel && story) {
     };
   };
 
+  // Only the newest selection may draw: two overlapping requests could otherwise mix one run's terms with another's steps.
+  let latestRequest = 0;
   async function loadLatest() {
+    const mine = ++latestRequest;
     const summary = latestPanel.querySelector("[data-latest-summary]");
     const list = latestPanel.querySelector("[data-latest-steps]");
     const terms = latestPanel.querySelector("[data-latest-terms]");
-    list.replaceChildren();
-    terms.replaceChildren();
-    terms.hidden = true;
+    const storyLive = latestPanel.dataset.storyLive === "1";
     try {
       const response = await fetch("/live/latest");
-      if (response.status === 404) {
+      const run = response.status === 404 ? null : await response.json();
+      if (mine !== latestRequest) return;
+      list.replaceChildren();
+      terms.replaceChildren();
+      terms.hidden = true;
+      if (run === null) {
         summary.textContent = "No live run has been saved yet.";
         return;
       }
-      const run = await response.json();
       const when = new Date(run.saved_at * 1000).toLocaleString([], { dateStyle: "medium", timeStyle: "short" });
-      const outcome = run.outcome === "proposal_ready" ? "proposed an exchange the server accepted" : "ended with a handoff to a person";
-      summary.textContent = `${run.model} ${outcome}, saved ${when}. ${
-        run.fits_story ? "Its proposal matches the story's, so a new story plays it." : "Its proposal differs from the story's, so the story does not play it."}`;
+      const handoff = run.outcome !== "proposal_ready";
+      const outcome = handoff ? "ended with a handoff to a person, so no exchange was proposed" : "proposed an exchange the server accepted";
+      let fit = "";
+      if (!handoff) {
+        fit = run.fits_story
+          ? (storyLive ? "Its proposal matches the story's, so a new story can play it." : "Its proposal matches the story's, but this app's story always plays the scripted replay.")
+          : "Its proposal differs from the story's, so the story does not play it.";
+      }
+      summary.textContent = `${run.model} ${outcome}, saved ${when}. ${fit}`.trim();
       for (const pair of run.pairs) addStep(terms, `${pair.old} replaced by ${pair.new}`);
       if (run.refund_cents != null) addStep(terms, `Simulated refund $${(run.refund_cents / 100).toFixed(2)}`);
       terms.hidden = !terms.childElementCount;
@@ -203,7 +237,7 @@ if (livePanel && latestPanel && story) {
         addStep(list, describe({ n: index + 1, kind, tool: action.name }));
       });
     } catch {
-      summary.textContent = "Could not load the latest run. Check your connection and try again.";
+      if (mine === latestRequest) summary.textContent = "Could not load the latest run. Check your connection and try again.";
     }
   }
 

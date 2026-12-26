@@ -33,6 +33,8 @@ from exchange_replay.ui import SECURITY_HEADERS, install_security_headers, mount
 
 SANDBOX_COOKIE = "exr_demo_sandbox"
 ROLE_COOKIE = "exr_cap_token"
+# Remembers a visitor's choice of the scripted replay across sandboxes, which a reset or an eviction discards.
+SOURCE_COOKIE = "exr_replay_source"
 DEMO_ROLES = {"customer": Role.CUSTOMER, "supervisor": Role.SUPERVISOR, "fault": Role.DEMO_FAULT}
 
 Clock = Callable[[], float]
@@ -81,7 +83,7 @@ class SandboxPool:
             self._sandboxes.move_to_end(sandbox_id)
         return sandbox
 
-    def create(self) -> tuple[str, Sandbox]:
+    def create(self, scripted: bool = False) -> tuple[str, Sandbox]:
         self._evict_idle()
         while len(self._sandboxes) >= self.limits.max_sandboxes:
             oldest = next(iter(self._sandboxes))
@@ -92,7 +94,7 @@ class SandboxPool:
         app = create_app(
             db_path=path / "exchange.db",
             checkpoint_db_path=path / "checkpoints.db",
-            driver=self._driver(),
+            driver=self._driver(scripted),
             principal_tokens=self.tokens,
             public_demo=True,
             live=self.live,
@@ -102,9 +104,12 @@ class SandboxPool:
         self._sandboxes[sandbox_id] = sandbox
         return sandbox_id, sandbox
 
-    def _driver(self) -> Any:
-        # Every sandbox can play the saved live run; it pins one only when its story starts reading.
-        return PinnedLiveReplayDriver(self.live.latest_dir) if self.live is not None else ScriptedNoKeyDriver()
+    def _driver(self, scripted: bool = False) -> Any:
+        # Every sandbox can play the saved live run unless its visitor chose the scripted replay; it pins one only
+        # when its story starts reading.
+        if self.live is None or scripted:
+            return ScriptedNoKeyDriver()
+        return PinnedLiveReplayDriver(self.live.latest_dir)
 
     def discard(self, sandbox_id: str) -> None:
         sandbox = self._sandboxes.pop(sandbox_id, None)
@@ -202,13 +207,26 @@ class PublicDemoApp:
             return resp
 
         @control.post("/demo/scripted")
-        def use_scripted(request: Request) -> Any:
+        def use_scripted(request: Request, reset: str = Form(default="")) -> Any:
             """The visitor's own story plays the scripted replay from its next start; progress already made is kept."""
             if not _same_origin(request):
                 return JSONResponse(status_code=403, content={"detail": "Same-origin form submission required"})
-            sandbox = self.pool.get(request.cookies.get(SANDBOX_COOKIE, ""))
+            sandbox_id = request.cookies.get(SANDBOX_COOKIE, "")
+            sandbox = self.pool.get(sandbox_id)
             use = getattr(sandbox.app.state.runner.driver, "use_scripted", None) if sandbox is not None else None
-            return {"scripted": use(CASE0_ID) if use is not None else True}
+            discarded = False
+            if use is not None and not use(CASE0_ID):
+                # The story already pinned a saved live run. Only an explicit reset can replace it.
+                if reset != "1":
+                    return {"scripted": False, "needs_reset": True}
+                self.pool.discard(sandbox_id)
+                discarded = True
+            resp = JSONResponse({"scripted": True})
+            resp.set_cookie(SOURCE_COOKIE, "scripted", httponly=True, samesite="lax", max_age=24 * 3600,
+                            secure=request.url.scheme == "https")
+            if discarded:
+                resp.delete_cookie(SANDBOX_COOKIE)
+            return resp
 
         @control.post("/demo/reset")
         def reset(request: Request) -> Any:
@@ -247,7 +265,7 @@ class PublicDemoApp:
         if not (self.new_per_ip.allow(ip) and self.new_global.allow("all")):
             await _send_text(send, 429, too_many, retry)
             return
-        sandbox_id, sandbox = self.pool.create()
+        sandbox_id, sandbox = self.pool.create(_cookies(scope).get(SOURCE_COOKIE) == "scripted")
         cookie = f"{SANDBOX_COOKIE}={sandbox_id}; Path=/; HttpOnly; SameSite=Lax"
         if _is_https(scope):
             cookie += "; Secure"

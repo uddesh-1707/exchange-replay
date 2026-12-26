@@ -548,7 +548,7 @@ def _live_panel(live: dict[str, Any]) -> str:
         else "Each finished run is saved on this server, and the Latest run button shows it."
     )
     active = f' data-active-run="{_esc(live["active_run_id"])}"' if live.get("active_run_id") else ""
-    return f"""<section class="card live" id="live" aria-labelledby="live-h" hidden data-live{active}>
+    return f"""<section class="card live" id="live" aria-labelledby="live-h" hidden data-live{active} data-can-fallback="{1 if live['story_plays_live'] else 0}">
       <h3 id="live-h">Live run · case 0</h3>
       <p class="muted">A real model, <code>{_esc(live['model'])}</code> on NVIDIA's free API, reads the shop and proposes the exchange.
       It has the same five read-only tools as the story and cannot approve or commit anything. {saved}</p>
@@ -557,8 +557,9 @@ def _live_panel(live: dict[str, Any]) -> str:
       <ol class="live-steps" aria-live="polite" aria-label="Live steps"></ol>
       <div class="error" role="alert" data-live-error hidden><span data-live-error-text></span>
         <button type="button" class="ghost" data-use-replay hidden>Use the scripted replay</button>
+        <button type="button" class="ghost" data-use-replay-reset hidden>Reset my story and play the scripted replay</button>
         <p class="hint" data-use-replay-note hidden></p></div></section>
-    <section class="card live" id="latest" aria-labelledby="latest-h" hidden data-latest>
+    <section class="card live" id="latest" aria-labelledby="latest-h" hidden data-latest data-story-live="{1 if live['story_plays_live'] else 0}">
       <h3 id="latest-h">Latest live run · read only</h3>
       <p class="muted" data-latest-summary>Loading the latest saved run.</p>
       <ul class="live-steps" aria-label="What the latest live run proposed" data-latest-terms hidden></ul>

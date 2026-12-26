@@ -11,9 +11,11 @@ RUN pip install --no-cache-dir .
 
 ENV EXCHANGE_REPLAY_DATA_DIR=/tmp/exchange-replay-demo \
     EXCHANGE_REPLAY_DRIVER=scripted \
+    FORWARDED_ALLOW_IPS=127.0.0.1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,fc00::/7 \
     PORT=8000
 EXPOSE 8000
 
-# The host terminates TLS and supplies PORT; Uvicorn trusts forwarded headers only from private-network peers, so the form check sees https and every rate limit sees the
-# address the proxy appended, while a caller reaching the container directly cannot choose its own.
-CMD ["sh", "-c", "exec uvicorn exchange_replay.public_demo:create_public_app --factory --host 0.0.0.0 --port \"$PORT\" --proxy-headers --forwarded-allow-ips='127.0.0.1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,fc00::/7'"]
+# The host terminates TLS and supplies PORT. Uvicorn reads FORWARDED_ALLOW_IPS and trusts forwarded headers only from
+# those peers, so a caller from any other address cannot choose the address every limit keys on. The default assumes the
+# host's proxy connects from a private network; set the variable to the proxy's real range if it does not.
+CMD ["sh", "-c", "exec uvicorn exchange_replay.public_demo:create_public_app --factory --host 0.0.0.0 --port \"$PORT\" --proxy-headers"]

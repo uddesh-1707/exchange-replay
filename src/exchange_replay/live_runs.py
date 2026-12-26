@@ -34,7 +34,7 @@ from exchange_replay.agent.live import (
 )
 from exchange_replay.domain.db import ExchangeStore
 from exchange_replay.fixtures.case0 import (
-    CASE0_ID, CASE0_PREFERENCES, KBD_NO_BACKLIGHT, KBD_ORIGINAL, THERM_GOOGLE, THERM_ORIGINAL, seed_case0,
+    CASE0_CATEGORIES, CASE0_ID, CASE0_PREFERENCES, KBD_NO_BACKLIGHT, KBD_ORIGINAL, THERM_GOOGLE, THERM_ORIGINAL, seed_case0,
 )
 from exchange_replay.nvidia import MAX_CALLS_PER_MINUTE, MAX_RUN_DISPATCHES, NVIDIA_KEY_ENV, NVIDIA_MODEL, NvidiaChat
 from exchange_replay.pacer import RatePacer, SlidingWindowLimiter
@@ -104,8 +104,7 @@ class _StreamingDriver:
     def next_action(self, context: dict[str, Any], observations: list[dict[str, Any]]) -> dict[str, Any]:
         for obs in observations[self._read_seen:]:
             ok = not (isinstance(obs["result"], dict) and "error" in obs["result"])
-            self.run.push("read", {"tool": obs["name"], "ok": ok, "reads_used": self._read_seen + 1,
-                                   "calls_this_minute": self.chat.pacer.dispatched_in_last_minute()})
+            self.run.push("read", {"tool": obs["name"], "ok": ok, "reads_used": self._read_seen + 1})
             self._read_seen += 1
         started = time.perf_counter()
         action = self.inner.next_action(context, observations)
@@ -114,11 +113,10 @@ class _StreamingDriver:
             self.stop_reason = "daily_limit"
         elif outcome == "model_error":
             self.stop_reason = "model_error"
-        shown = _redact_action(context, action, outcome, observed_strings(observations, context))
+        shown = _redact_action(context, action, outcome, observed_strings(observations, CASE0_CATEGORIES))
         step: dict[str, Any] = {
             "n": self.inner.model_calls, "kind": "read" if shown["type"] == "tool" else shown["type"],
             "outcome": outcome, "latency_ms": round((time.perf_counter() - started) * 1000),
-            "calls_this_minute": self.chat.pacer.dispatched_in_last_minute(),
         }
         if shown["type"] == "tool":
             step.update(tool=shown["name"], arguments=shown["arguments"])
@@ -144,6 +142,8 @@ class LiveRuns:
         runs_per_day: int = RUNS_PER_DAY,
         runs_per_visitor: int = RUNS_PER_VISITOR,
         calls_per_minute: float = MAX_CALLS_PER_MINUTE,
+        transport: Any = None,
+        retry_pauses: tuple[float, ...] | None = None,
     ) -> None:
         if access not in ("presenter", "public", "local"):
             raise ValueError("Live access must be presenter, public or local")
@@ -153,7 +153,8 @@ class LiveRuns:
         self.access = access
         self._passcode_digest = hashlib.sha256((passcode or "").encode()).digest()
         self._chat_factory = chat_factory or (
-            lambda pacer: build_chat_model("nvidia", NVIDIA_MODEL, pacer=pacer, max_dispatches=MAX_RUN_DISPATCHES)
+            lambda pacer: build_chat_model("nvidia", NVIDIA_MODEL, pacer=pacer, max_dispatches=MAX_RUN_DISPATCHES,
+                                           transport=transport, retry_pauses=retry_pauses)
         )
         self._clock = clock
         self._runs_per_day, self._runs_per_visitor = runs_per_day, runs_per_visitor
@@ -241,6 +242,7 @@ class LiveRuns:
             "enabled": True, "access": self.access, "presenter": presenter,
             "can_start": self.may_start(token), "paused": paused, "busy": active is not None,
             "active_run_id": active.run_id if active is not None and not active.done else None,
+            "calls_this_minute": self._pacer.dispatched_in_last_minute(),
             "model": NVIDIA_MODEL, "runs_left_today": left, "latest_saved_at": self.latest_saved_at(),
         }
 
@@ -295,7 +297,8 @@ class LiveRuns:
             seed_case0(store)
             tracer = TraceManager(store=store, otlp_endpoint="")
             closers.append(tracer.close)
-            recorder = ReplayRecorder(workdir / "replay", provider="nvidia", model=NVIDIA_MODEL)
+            recorder = ReplayRecorder(workdir / "replay", provider="nvidia", model=NVIDIA_MODEL,
+                                      permitted_operands=CASE0_CATEGORIES)
             inner = LiveToolCallingDriver(chat, model_label=f"nvidia/{NVIDIA_MODEL}", tracer=tracer, recorder=recorder)
             driver = _StreamingDriver(inner, chat, run)
             runner = ExchangeWorkflowRunner(store, str(workdir / "checkpoints.db"), tracer=tracer, driver=driver)
