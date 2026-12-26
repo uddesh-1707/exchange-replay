@@ -278,7 +278,7 @@ class PublicDemoApp:
         if not (self.new_per_ip.allow(ip) and self.new_global.allow("all")):
             await _send_text(send, 429, too_many, retry)
             return
-        sandbox_id, sandbox = await run_in_threadpool(self.pool.create, _cookies(scope).get(SOURCE_COOKIE) == "scripted")
+        sandbox_id, created = await run_in_threadpool(self.pool.create, _cookies(scope).get(SOURCE_COOKIE) == "scripted")
         cookie = f"{SANDBOX_COOKIE}={sandbox_id}; Path=/; HttpOnly; SameSite=Lax"
         if _is_https(scope):
             cookie += "; Secure"
@@ -288,7 +288,7 @@ class PublicDemoApp:
                 message = {**message, "headers": [*message.get("headers", []), (b"set-cookie", cookie.encode("latin-1"))]}
             await send(message)
 
-        await sandbox.app(scope, receive, send_with_cookie)
+        await created.app(scope, receive, send_with_cookie)
 
     async def _lifespan(self, receive: Callable[..., Any], send: Callable[..., Any]) -> None:
         while True:

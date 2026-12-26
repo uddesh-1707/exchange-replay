@@ -42,6 +42,7 @@ dev = [
     "pytest>=8.0.0",
     "ruff>=0.6.0",
     "mypy>=1.10.0",
+    "types-requests>=2.31",
     "coverage>=7.5.0",
     "hypothesis>=6.100.0",
     # The Postgres tests run wherever Docker does, so the dev install carries the driver and Alembic.

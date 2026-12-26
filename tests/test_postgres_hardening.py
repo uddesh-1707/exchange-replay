@@ -223,13 +223,17 @@ def test_a_quote_that_expires_while_approval_waits_for_stock_is_recorded_as_expi
     customer_confirm(store, CASE0_ID, _customer_of(store, CASE0_ID), prop)
     with psycopg.connect(url) as holder:
         holder.execute("SELECT * FROM catalog_variants WHERE variant_id = %s FOR UPDATE", (KBD_NO_BACKLIGHT,))
-        with ThreadPoolExecutor(max_workers=1) as pool:
+        pool = ThreadPoolExecutor(max_workers=1)
+        try:
             approving = pool.submit(lambda: _refusal_code(store, prop))
             _wait_until_blocked(url)
             while utc_now() < datetime.fromisoformat(prop["expires_at"]):
                 time.sleep(0.1)  # the quote's life ends while the approval is blocked on the variant row
             holder.rollback()
             code = approving.result(timeout=30)
+        finally:
+            holder.rollback()  # a failed wait must free the blocked worker before the pool joins it
+            pool.shutdown(wait=True)
 
     assert code == "proposal_expired"
     assert scalar(store, "SELECT status FROM proposals WHERE proposal_id = ?", prop["proposal_id"]) == "expired"
@@ -254,7 +258,8 @@ def test_a_stock_fault_takes_the_case_lock_before_the_variant_lock(pg_server: An
     seed_case0(store)
     with psycopg.connect(url) as holder:
         holder.execute("SELECT 1 FROM cases WHERE case_id = %s FOR UPDATE", (CASE0_ID,))
-        with ThreadPoolExecutor(max_workers=1) as pool:
+        pool = ThreadPoolExecutor(max_workers=1)
+        try:
             fault = pool.submit(lambda: DemoFaultAdapter(store).set_variant_availability(
                 variant_id=KBD_NO_BACKLIGHT, available=True, actor_role=Role.DEMO_FAULT, case_id=CASE0_ID))
             _wait_until_blocked(url)  # the fault is queued behind the case lock
@@ -264,9 +269,11 @@ def test_a_stock_fault_takes_the_case_lock_before_the_variant_lock(pg_server: An
                                          (KBD_NO_BACKLIGHT,)).fetchone()
             except psycopg.errors.LockNotAvailable:
                 free = None
-            finally:
-                holder.rollback()  # before the pool joins the fault, or a fault stuck behind this lock would hang the test
+            holder.rollback()
             fault.result(timeout=30)
+        finally:
+            holder.rollback()  # a failed wait or probe must free the queued fault before the pool joins it
+            pool.shutdown(wait=True)
 
     assert free is not None, "the queued fault already held the variant row"
 
