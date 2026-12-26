@@ -170,6 +170,8 @@ def test_writes_and_new_sandboxes_are_rate_limited_per_address(tmp_path: Path) -
 
     assert TestClient(app).get("/").status_code == 200
     assert TestClient(app).get("/").status_code == 429
+    # A caller choosing its own forwarded address does not escape the limit on the address it connects from.
+    assert TestClient(app, headers={"X-Forwarded-For": "203.0.113.50"}).get("/").status_code == 429
     assert TestClient(app, client=("198.51.100.5", 50000)).get("/").status_code == 200
 
     clock.now += 60

@@ -669,7 +669,7 @@ def test_the_pacer_follows_a_clock_and_sleep_replaced_after_it_was_built(monkeyp
     for _ in range(3):
         pacer.wait()
 
-    assert slept and sum(slept) >= 60 - 30, "the third call inside one window waits on the fake clock, not the real one"
+    assert slept == [30.0, 30.0], "two calls a minute are spaced 30 s apart on the replaced clock, not the real one"
 
 
 def test_a_run_reports_real_dispatches_in_the_current_minute(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
