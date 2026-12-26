@@ -83,22 +83,44 @@ if (livePanel && latestPanel && story) {
   };
   let watching = false;
 
-  // The count is the server's own rolling figure, so it falls back to zero as dispatches age out of the minute.
+  // While Live is visible one status poll, never two at once, both refreshes the count (the server's rolling figure,
+  // which falls back as dispatches age out of the minute) and joins a run someone else started.
   let minuteTimer = null;
-  const refreshMinute = async () => {
+  let polling = false;
+  const pollStatus = async () => {
+    if (polling) return;
+    polling = true;
     try {
-      const status = await (await fetch("/live/status")).json();
+      const response = await fetch("/live/status");
+      if (!response.ok) throw new Error(`status ${response.status}`);
+      const status = await response.json();
       minuteUsed.textContent = String(status.calls_this_minute);
+      if (status.active_run_id && !watching) {
+        steps.replaceChildren();
+        addStep(steps, "A live run is in progress. Watching it.");
+        watch(`/live/runs/${status.active_run_id}/events`);
+      }
     } catch {
-      // The next tick tries again.
+      minuteUsed.textContent = "?";
+    } finally {
+      polling = false;
     }
+  };
+
+  // What the server accepted decides the wording; a proposal the model tried and the server refused is not an exchange.
+  const outcomeText = (run, storyLive) => {
+    if (run.outcome !== "proposal_ready") return "The server did not accept an exchange, so the case went to a person.";
+    if (!run.fits_story) return "The server accepted its exchange. It differs from the story's, so the story does not play it.";
+    return storyLive
+      ? "The server accepted its exchange, which matches the story's, so new stories can play it."
+      : "The server accepted its exchange, which matches the story's, but this app's story does not play saved live runs.";
   };
 
   const showMode = (mode) => {
     clearInterval(minuteTimer);
     if (mode === "live") {
-      refreshMinute();
-      minuteTimer = setInterval(refreshMinute, 3000);
+      pollStatus();
+      minuteTimer = setInterval(pollStatus, 3000);
     }
     story.hidden = mode !== "replay";
     livePanel.hidden = mode !== "live";
@@ -107,7 +129,6 @@ if (livePanel && latestPanel && story) {
     for (const button of modeButtons) button.setAttribute("aria-pressed", String(button.dataset.mode === mode));
     // Fetched on every selection: a cached answer would hide a run finished from another tab or by the presenter.
     if (mode === "latest") loadLatest();
-    if (mode === "live") joinActiveRun();
   };
   for (const button of modeButtons) {
     button.disabled = false;
@@ -132,7 +153,11 @@ if (livePanel && latestPanel && story) {
     try {
       const response = await fetch("/demo/scripted", { method: "POST", body: new URLSearchParams({ reset: reset ? "1" : "" }) });
       const body = response.ok ? await response.json() : {};
-      if (body.scripted) return location.reload();
+      if (body.scripted) {
+        // Land on the story itself, whatever the panel the visitor was in or a run that is still going.
+        location.hash = "replay";
+        return location.reload();
+      }
       if (body.needs_reset) {
         replayNote.textContent = "Your story already started on a saved live run. Resetting it clears your progress.";
         replayNote.hidden = false;
@@ -157,7 +182,7 @@ if (livePanel && latestPanel && story) {
   const describe = (step) => {
     const n = step.n ? `Model call ${step.n}: ` : "";
     if (step.kind === "read") return `${n}${READ_LABELS[step.tool] || "Read the shop"}`;
-    if (step.kind === "propose") return `${n}proposed an exchange for a person to confirm`;
+    if (step.kind === "propose") return `${n}${step.rejected ? "tried a proposal the server did not accept" : "proposed an exchange for a person to confirm"}`;
     return `${n}handed the case to a person`;
   };
 
@@ -185,8 +210,8 @@ if (livePanel && latestPanel && story) {
     source.addEventListener("finished", (event) => {
       const done = data(event);
       const refund = done.refund_cents == null ? "" : ` Simulated refund $${(done.refund_cents / 100).toFixed(2)}.`;
-      const plays = done.plays_in_replay ? " The story now plays this run." : "";
-      addStep(steps, `Finished after ${done.model_calls} model calls.${refund}${plays}`, "ok");
+      addStep(steps, `Finished after ${done.model_calls} model calls.${refund} ${outcomeText(done, livePanel.dataset.canFallback === "1")}`,
+        done.outcome === "proposal_ready" ? "ok" : "bad");
       end();
     });
     source.addEventListener("stopped", (event) => {
@@ -208,36 +233,32 @@ if (livePanel && latestPanel && story) {
     const list = latestPanel.querySelector("[data-latest-steps]");
     const terms = latestPanel.querySelector("[data-latest-terms]");
     const storyLive = latestPanel.dataset.storyLive === "1";
+    // Nothing from an earlier selection stays on screen while this one loads or if it fails.
+    list.replaceChildren();
+    terms.replaceChildren();
+    terms.hidden = true;
+    summary.textContent = "Loading the latest saved run.";
     try {
       const response = await fetch("/live/latest");
+      if (!response.ok && response.status !== 404) throw new Error(`latest ${response.status}`);
       const run = response.status === 404 ? null : await response.json();
       if (mine !== latestRequest) return;
-      list.replaceChildren();
-      terms.replaceChildren();
-      terms.hidden = true;
       if (run === null) {
         summary.textContent = "No live run has been saved yet.";
         return;
       }
       const when = new Date(run.saved_at * 1000).toLocaleString([], { dateStyle: "medium", timeStyle: "short" });
       const handoff = run.outcome !== "proposal_ready";
-      const outcome = handoff ? "ended with a handoff to a person, so no exchange was proposed" : "proposed an exchange the server accepted";
-      let fit = "";
-      if (!handoff) {
-        fit = run.fits_story
-          ? (storyLive ? "Its proposal matches the story's, so a new story can play it." : "Its proposal matches the story's, but this app's story always plays the scripted replay.")
-          : "Its proposal differs from the story's, so the story does not play it.";
-      }
-      summary.textContent = `${run.model} ${outcome}, saved ${when}. ${fit}`.trim();
+      summary.textContent = `${run.model}, saved ${when}. ${outcomeText(run, storyLive)}`;
       for (const pair of run.pairs) addStep(terms, `${pair.old} replaced by ${pair.new}`);
       if (run.refund_cents != null) addStep(terms, `Simulated refund $${(run.refund_cents / 100).toFixed(2)}`);
       terms.hidden = !terms.childElementCount;
       run.actions.forEach((action, index) => {
         const kind = action.type === "tool" ? "read" : action.type;
-        addStep(list, describe({ n: index + 1, kind, tool: action.name }));
+        addStep(list, describe({ n: index + 1, kind, tool: action.name, rejected: handoff }));
       });
     } catch {
-      if (mine === latestRequest) summary.textContent = "Could not load the latest run. Check your connection and try again.";
+      if (mine === latestRequest) summary.textContent = "Could not load the latest run. Select Latest run again to retry.";
     }
   }
 
@@ -275,22 +296,8 @@ if (livePanel && latestPanel && story) {
     }
   });
 
-  // A run begun after this page loaded is found through the status route when the visitor opens Live.
-  async function joinActiveRun() {
-    if (watching) return;
-    try {
-      const status = await (await fetch("/live/status")).json();
-      if (status.active_run_id && !watching) {
-        steps.replaceChildren();
-        addStep(steps, "A live run is in progress. Watching it.");
-        watch(`/live/runs/${status.active_run_id}/events`);
-      }
-    } catch {
-      // The visitor can still reload the page to look again.
-    }
-  }
-
-  if (livePanel.dataset.activeRun) showMode("live");
+  if (location.hash === "#replay") showMode("replay");
+  else if (livePanel.dataset.activeRun) showMode("live");
   else if (location.hash === "#live") showMode("live");
   else if (location.hash === "#latest") showMode("latest");
 }

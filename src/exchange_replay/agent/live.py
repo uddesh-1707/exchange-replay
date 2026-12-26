@@ -297,6 +297,20 @@ class ReplayRecorder:
         (self.directory / f"{case_id}.replay.json").write_text(json.dumps(run, indent=2, sort_keys=True), encoding="utf-8")
 
 
+def decode_recorded_action(recorded: dict[str, Any], context: dict[str, Any]) -> dict[str, Any]:
+    """A saved action with its customer and order placeholders replaced by this case's ids; both replay drivers use it."""
+    raw = json.loads(json.dumps(recorded))
+
+    def unmask(value: Any) -> Any:
+        return {CUSTOMER_PLACEHOLDER: context["customer_id"], ORDER_PLACEHOLDER: context["order_id"]}.get(value, value)
+
+    if raw["type"] == "tool":
+        raw["arguments"] = {k: unmask(v) for k, v in raw["arguments"].items()}
+    elif raw["type"] == "propose":
+        raw["pairs"] = [{k: unmask(v) for k, v in pair.items()} for pair in raw["pairs"]]
+    return raw
+
+
 class RecordedReplayDriver:
     """Replays recorded actions with no model and no key; used by tests, the no-key path and hosted demos."""
 
@@ -320,16 +334,7 @@ class RecordedReplayDriver:
         if index >= len(actions):
             return {"type": "handoff", "reason": "Policy requires manual review"}
         self._cursor[context["case_id"]] = index + 1
-        raw = json.loads(json.dumps(actions[index]))
-
-        def unmask(value: Any) -> Any:
-            return {CUSTOMER_PLACEHOLDER: context["customer_id"], ORDER_PLACEHOLDER: context["order_id"]}.get(value, value)
-
-        if raw["type"] == "tool":
-            raw["arguments"] = {k: unmask(v) for k, v in raw["arguments"].items()}
-        elif raw["type"] == "propose":
-            raw["pairs"] = [{k: unmask(v) for k, v in pair.items()} for pair in raw["pairs"]]
-        return raw
+        return decode_recorded_action(actions[index], context)
 
 
 class PinnedLiveReplayDriver:
@@ -413,16 +418,7 @@ class PinnedLiveReplayDriver:
         if index >= len(actions):
             return {"type": "handoff", "reason": "Policy requires manual review"}
         self._cursor[case_id] = index + 1
-        raw = json.loads(json.dumps(actions[index]))
-
-        def unmask(value: Any) -> Any:
-            return {CUSTOMER_PLACEHOLDER: context["customer_id"], ORDER_PLACEHOLDER: context["order_id"]}.get(value, value)
-
-        if raw["type"] == "tool":
-            raw["arguments"] = {k: unmask(v) for k, v in raw["arguments"].items()}
-        elif raw["type"] == "propose":
-            raw["pairs"] = [{k: unmask(v) for k, v in pair.items()} for pair in raw["pairs"]]
-        return raw
+        return decode_recorded_action(actions[index], context)
 
     def source(self, case_id: str) -> tuple[str, float | None]:
         """``("live", saved_at)`` when this story plays a saved live run, else ``("scripted", None)``."""
