@@ -431,9 +431,9 @@ class ExchangeStore:
         """Hold the proposal's units until it commits or expires; refuse when the unreserved stock cannot cover them.
 
         Every variant is locked before the clock is read, so a wait on another approval cannot leave a hold that is
-        already past its expiry; ``explicit_now`` is a test's fixed clock. The whole quote is judged before any row is
-        written, and a unit that is gone for good (``StockLostError``) outranks one that is only held. Returns the
-        time the hold was taken, which the approval records as its own, and refusals carry it as ``at``.
+        already past its expiry; ``explicit_now`` is a test's fixed clock. The whole quote is judged before any new hold
+        is inserted (older holds that no longer count may be closed while checking), and a unit that is gone for
+        good (``StockLostError``) outranks one that is only held. Returns the time the hold was taken, which the approval records as its own, and refusals carry it as ``at``.
         """
         pairs = [ItemPair(**p) for p in json.loads(prop["item_pairs_json"])]
         needed: dict[str, int] = {}
