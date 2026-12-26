@@ -476,10 +476,25 @@ class ExchangeWorkflowRunner:
     def _lifecycle_lock(self, case_id: str):
         """Claim one case's workflow run, or yield False when another run already holds it.
 
-        The claim is a per-case SQLite lock file that never waits: a second caller returns at once instead of
+        The claim is a per-case SQLite lock file (a Postgres advisory lock on Postgres) that never waits: a second caller returns at once instead of
         queueing behind a run that is inside a model call, and runs on other cases are never affected.
         """
         safe = hashlib.sha256(case_id.encode()).hexdigest()[:16]
+        if self.store.postgres:
+            # A session advisory lock on its own connection; a crashed process drops its session and with it the lock.
+            key = int(safe, 16) & 0x7FFFFFFFFFFFFFFF
+            lock_conn = self.store._connect()
+            try:
+                claimed = lock_conn.execute("SELECT pg_try_advisory_lock(?) AS ok", (key,)).fetchone()["ok"]
+                try:
+                    yield bool(claimed)
+                finally:
+                    # The connection returns to the store's pool, so the lock must not outlive this run with it.
+                    if claimed:
+                        lock_conn.execute("SELECT pg_advisory_unlock(?)", (key,))
+            finally:
+                lock_conn.close()
+            return
         path = str(Path(self.store.db_path).resolve()) + f".lifecycle-{safe}.lock"
         conn = sqlite3.connect(path, timeout=0, isolation_level=None)
         try:

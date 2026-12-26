@@ -91,7 +91,11 @@ def create_app(
     """
     data_dir = Path(os.environ.get("EXCHANGE_REPLAY_DATA_DIR", ".local_data"))
     data_dir.mkdir(parents=True, exist_ok=True)
-    resolved_db = Path(db_path) if db_path else data_dir / "exchange.db"
+    # A database URL moves the store to Postgres; the hosted sandboxes and an explicit db_path always stay on SQLite.
+    database_url = os.environ.get("EXCHANGE_REPLAY_DATABASE_URL", "").strip()
+    resolved_db: Path | str = Path(db_path) if db_path else data_dir / "exchange.db"
+    if database_url and not db_path and not public_demo:
+        resolved_db = database_url
     resolved_ckpt = Path(checkpoint_db_path) if checkpoint_db_path else data_dir / "checkpoints.db"
     resolved_read_only = (
         read_only if read_only is not None else os.environ.get("EXCHANGE_REPLAY_READ_ONLY", "0") == "1"

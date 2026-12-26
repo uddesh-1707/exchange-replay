@@ -33,13 +33,13 @@ def seed_pinned_case(store: ExchangeStore, source: dict[str, Any], *, case_id: s
         for order in source["orders"]:
             for item in order["items"]:
                 conn.execute(
-                    "INSERT OR IGNORE INTO catalog_variants (variant_id, product_id, category, title, attributes_json, price_cents, available, stock_qty) VALUES (?, ?, ?, ?, ?, ?, ?, 0)",
+                    "INSERT INTO catalog_variants (variant_id, product_id, category, title, attributes_json, price_cents, available, stock_qty) VALUES (?, ?, ?, ?, ?, ?, ?, 0) ON CONFLICT (variant_id) DO NOTHING",
                     (item["item_id"], item["product_id"], item["product_id"], _titled(item["name"], item["options"]), json.dumps(item["options"]), item["price_cents"], 0),
                 )
         for product in source["products"]:
             for variant in product["variants"]:
                 conn.execute(
-                    "INSERT OR REPLACE INTO catalog_variants (variant_id, product_id, category, title, attributes_json, price_cents, available, stock_qty) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    "INSERT INTO catalog_variants (variant_id, product_id, category, title, attributes_json, price_cents, available, stock_qty) VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (variant_id) DO UPDATE SET product_id = excluded.product_id, category = excluded.category, title = excluded.title, attributes_json = excluded.attributes_json, price_cents = excluded.price_cents, available = excluded.available, stock_qty = excluded.stock_qty",
                     (variant["item_id"], product["product_id"], product["product_id"], _titled(product["name"], variant["options"]), json.dumps(variant["options"]), variant["price_cents"], int(variant["available"]), DEFAULT_STOCK_QTY if variant["available"] else 0),
                 )
         for order in source["orders"]:

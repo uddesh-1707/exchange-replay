@@ -32,3 +32,24 @@ def _register_hypothesis_profiles() -> None:
 
 
 _register_hypothesis_profiles()
+
+
+@pytest.fixture(scope="session")
+def pg_server():
+    """A Postgres container shared by the session; skipped, with the reason, when Docker is absent."""
+    from tests.pg_support import PgServer, docker_unavailable_reason
+
+    reason = docker_unavailable_reason()
+    if reason:
+        pytest.skip(reason)
+    server = PgServer()
+    yield server
+    server.stop()
+
+
+@pytest.fixture(params=["sqlite", "postgres"])
+def store_target(request: pytest.FixtureRequest, tmp_path):
+    """Where a fresh ExchangeStore lives: a SQLite file, or a new database on the Postgres container."""
+    if request.param == "sqlite":
+        return tmp_path / "test.db"
+    return request.getfixturevalue("pg_server").new_database()

@@ -9,6 +9,8 @@ services:
       - EXCHANGE_REPLAY_OTLP_ENDPOINT=${EXCHANGE_REPLAY_OTLP_ENDPOINT:-}
       # Opts in to the Phoenix service below, the one named host the exporter accepts besides numeric loopback.
       - EXCHANGE_REPLAY_OTLP_COMPOSE=1
+      # Empty keeps SQLite in /data. With the postgres profile, set it to the URL printed in the comment below.
+      - EXCHANGE_REPLAY_DATABASE_URL=${EXCHANGE_REPLAY_DATABASE_URL:-}
     volumes:
       - exchange_replay_data:/data
 
@@ -24,6 +26,27 @@ services:
     volumes:
       - phoenix_data:/data
 
+  # Optional Postgres store: `docker compose --profile postgres up`, then run the app with
+  # EXCHANGE_REPLAY_DATABASE_URL=postgresql://exchange:<password>@postgres:5432/exchange. Bound to loopback only;
+  # the password comes from EXCHANGE_REPLAY_PG_PASSWORD with no default; the image refuses to start without one.
+  postgres:
+    image: postgres:17-alpine@sha256:84962f84a57fd2e6333de040999ad81cb6497e10bbf428579955fec06c5db325
+    profiles: ["postgres"]
+    ports:
+      - "127.0.0.1:5432:5432"
+    environment:
+      - POSTGRES_USER=exchange
+      - POSTGRES_DB=exchange
+      - POSTGRES_PASSWORD=${EXCHANGE_REPLAY_PG_PASSWORD:-}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U exchange -d exchange"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
 volumes:
   exchange_replay_data:
+  postgres_data:
   phoenix_data:
