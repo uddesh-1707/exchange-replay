@@ -15,6 +15,7 @@ from exchange_replay.mcp_server import build_read_only_mcp_server
 CUST_TOK = "cap_customer_local"
 SUP_TOK = "cap_supervisor_local"
 FAULT_TOK = "cap_demo_fault_local"
+READ = {"X-Capability-Token": SUP_TOK}
 
 
 def test_read_only_mcp_server_has_no_write_or_approve_tools(tmp_path: Path) -> None:
@@ -51,7 +52,7 @@ def test_http_capability_boundary_v2_decline_and_read_only_mode(tmp_path: Path) 
     assert (
         client.post(f"/api/cases/{CASE0_ID}/start", headers={"X-Capability-Token": SUP_TOK}).status_code == 200
     )
-    v1 = client.get(f"/api/cases/{CASE0_ID}").json()["proposals"][0]
+    v1 = client.get(f"/api/cases/{CASE0_ID}", headers=READ).json()["proposals"][0]
 
     # Wrong role / actor_id mismatch / fault token on ordinary resume -> 403
     assert (
@@ -88,7 +89,7 @@ def test_http_capability_boundary_v2_decline_and_read_only_mode(tmp_path: Path) 
     assert client.post(f"/api/cases/{CASE0_ID}/supervisor-approve", headers={"X-Capability-Token": SUP_TOK}, json=v1_terms).status_code == 200
     assert client.post("/api/demo/stock-fault", headers={"X-Capability-Token": FAULT_TOK}, json={"case_id": CASE0_ID}).status_code == 200
     assert client.post(f"/api/cases/{CASE0_ID}/resume", headers={"X-Capability-Token": SUP_TOK}).status_code == 200
-    v2 = client.get(f"/api/cases/{CASE0_ID}").json()["proposals"][1]
+    v2 = client.get(f"/api/cases/{CASE0_ID}", headers=READ).json()["proposals"][1]
     dec_resp = client.post(
         f"/api/cases/{CASE0_ID}/customer-decline",
         headers={"X-Capability-Token": CUST_TOK},
@@ -100,7 +101,7 @@ def test_http_capability_boundary_v2_decline_and_read_only_mode(tmp_path: Path) 
         },
     )
     assert dec_resp.status_code == 200
-    bundle = client.get(f"/api/cases/{CASE0_ID}").json()
+    bundle = client.get(f"/api/cases/{CASE0_ID}", headers=READ).json()
     assert bundle["case"]["status"] == "manual_handoff"
     assert bundle["order"]["status"] == "delivered"
     assert bundle["order"]["version"] == 1
@@ -110,19 +111,19 @@ def test_http_capability_boundary_v2_decline_and_read_only_mode(tmp_path: Path) 
     db_before, checkpoint_before = db_path.read_bytes(), ckpt_path.read_bytes()
     ro_app = create_app(db_path=db_path, checkpoint_db_path=ckpt_path, seed_demo=False, read_only=True)
     ro_client = TestClient(ro_app)
-    assert ro_client.get(f"/api/cases/{CASE0_ID}").status_code == 200
-    assert ro_client.get("/api/cases/nonexistent_case/trace").status_code == 404
+    assert ro_client.get(f"/api/cases/{CASE0_ID}", headers=READ).status_code == 200
+    assert ro_client.get("/api/cases/nonexistent_case/trace", headers=READ).status_code == 404
     assert "READ-ONLY ROLLBACK ACTIVE" in ro_client.get(f"/?case_id={CASE0_ID}").text
-    ro_before = ro_client.get(f"/api/cases/{CASE0_ID}").json()
-    trace_before = ro_client.get(f"/api/cases/{CASE0_ID}/trace").json()["spans"]
+    ro_before = ro_client.get(f"/api/cases/{CASE0_ID}", headers=READ).json()
+    trace_before = ro_client.get(f"/api/cases/{CASE0_ID}/trace", headers=READ).json()["spans"]
     assert ro_client.post(f"/api/cases/{CASE0_ID}/start", headers={"X-Capability-Token": SUP_TOK}).status_code == 503
     ro_terms = {"proposal_id": v2["proposal_id"], "proposal_version": 2, "terms_hash": v2["terms_hash"]}
     assert ro_client.post(f"/api/cases/{CASE0_ID}/customer-confirm", headers={"X-Capability-Token": CUST_TOK}, json=ro_terms).status_code == 503
     assert ro_client.post(f"/api/cases/{CASE0_ID}/commit", headers={"X-Capability-Token": SUP_TOK}, json={**ro_terms, "idempotency_key": "read-only-check"}).status_code == 503
     assert ro_client.post("/ui/session", data={"cap_token": SUP_TOK}, headers={"Origin": "http://testserver"}).status_code == 200
     assert ro_client.post(f"/ui/cases/{CASE0_ID}/commit", headers={"Origin": "http://testserver"}).status_code == 503
-    assert ro_client.get(f"/api/cases/{CASE0_ID}").json() == ro_before
-    assert ro_client.get(f"/api/cases/{CASE0_ID}/trace").json()["spans"] == trace_before
+    assert ro_client.get(f"/api/cases/{CASE0_ID}", headers=READ).json() == ro_before
+    assert ro_client.get(f"/api/cases/{CASE0_ID}/trace", headers=READ).json()["spans"] == trace_before
     ro_app.state.runner.close()
     assert db_path.read_bytes() == db_before
     assert ckpt_path.read_bytes() == checkpoint_before
@@ -138,7 +139,7 @@ def test_full_case0_no_key_replay_restart_awaiting_and_post_commit_recovery(tmp_
     assert (
         client.post(f"/api/cases/{CASE0_ID}/start", headers={"X-Capability-Token": SUP_TOK}).status_code == 200
     )
-    v1 = client.get(f"/api/cases/{CASE0_ID}").json()["proposals"][0]
+    v1 = client.get(f"/api/cases/{CASE0_ID}", headers=READ).json()["proposals"][0]
     assert v1["version"] == 1
     assert v1["refund_cents"] == 1663
 
@@ -176,7 +177,7 @@ def test_full_case0_no_key_replay_restart_awaiting_and_post_commit_recovery(tmp_
     app_mid = create_app(db_path=db_path, checkpoint_db_path=ckpt_path, seed_demo=False)
     client_mid = TestClient(app_mid)
 
-    case_v2 = client_mid.get(f"/api/cases/{CASE0_ID}").json()
+    case_v2 = client_mid.get(f"/api/cases/{CASE0_ID}", headers=READ).json()
     assert case_v2["order"]["status"] == "delivered"
     assert len(case_v2["proposals"]) == 2
     v2 = case_v2["proposals"][1]
@@ -216,11 +217,11 @@ def test_full_case0_no_key_replay_restart_awaiting_and_post_commit_recovery(tmp_
             headers={"X-Capability-Token": FAULT_TOK},
         )
 
-    pre_restart_bundle = client_mid.get(f"/api/cases/{CASE0_ID}").json()
+    pre_restart_bundle = client_mid.get(f"/api/cases/{CASE0_ID}", headers=READ).json()
     assert pre_restart_bundle["order"]["status"] == "exchange requested"
     pre_receipt_id = pre_restart_bundle["receipt"]["receipt_id"]
     assert len([e for e in pre_restart_bundle["audit_events"] if e["event_type"] == "committed"]) == 1
-    original_trace = client_mid.get(f"/api/cases/{CASE0_ID}/trace").json()
+    original_trace = client_mid.get(f"/api/cases/{CASE0_ID}/trace", headers=READ).json()
     assert any(s["name"] == "server.commit_exchange" and s["attributes"].get("commit.committed") is True
                and s["attributes"].get("commit.idempotent_replay") is False
                and s["attributes"].get("receipt_id") == pre_receipt_id for s in original_trace["spans"])
@@ -250,7 +251,7 @@ def test_full_case0_no_key_replay_restart_awaiting_and_post_commit_recovery(tmp_
     assert dup_commit.json()["idempotent_replay"] is True
     assert dup_commit.json()["receipt"]["receipt_id"] == pre_receipt_id
 
-    final_bundle = client2.get(f"/api/cases/{CASE0_ID}").json()
+    final_bundle = client2.get(f"/api/cases/{CASE0_ID}", headers=READ).json()
     assert final_bundle["order"]["version"] == 2
     assert len([e for e in final_bundle["audit_events"] if e["event_type"] == "committed"]) == 1
 
@@ -267,7 +268,7 @@ def test_full_case0_no_key_replay_restart_awaiting_and_post_commit_recovery(tmp_
     assert "Approve V1" not in html_page
 
     # Trace continuity across restarts: both blocked and committed outcomes persisted and redacted.
-    trace_data = json.loads(client2.get(f"/api/cases/{CASE0_ID}/trace").text)
+    trace_data = json.loads(client2.get(f"/api/cases/{CASE0_ID}/trace", headers=READ).text)
     commit_spans = [s for s in trace_data["spans"] if s["name"] in ("server.commit_exchange", "api.commit_exchange")]
     assert any(s["attributes"].get("commit.committed") is False for s in commit_spans)
     assert any(

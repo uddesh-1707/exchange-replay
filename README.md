@@ -170,13 +170,16 @@ The app is bound to `127.0.0.1:8000` and keeps its data in a Compose volume.
 
 ### Run the replay in the supervisor queue
 
-Open `http://127.0.0.1:8000/?case_id=case_0` and enter a local capability token under **Set role** in the top bar. In local sandbox mode the defaults are:
+Open `http://127.0.0.1:8000/?case_id=case_0` and enter a local capability token under **Set role** in the top bar. There are no default tokens: a role whose variable is unset has no principal, so its requests get 401. Set one per role before starting, for example `export EXCHANGE_REPLAY_SUPERVISOR_TOKEN=$(python -c "import secrets; print(secrets.token_urlsafe(24))")`.
 
-| Role | Token |
+| Role | Variable |
 | --- | --- |
-| Supervisor | `cap_supervisor_local` |
-| Customer | `cap_customer_local` |
-| Demo fault | `cap_demo_fault_local` |
+| Supervisor | `EXCHANGE_REPLAY_SUPERVISOR_TOKEN` |
+| Customer | `EXCHANGE_REPLAY_CUSTOMER_TOKEN` |
+| Demo fault | `EXCHANGE_REPLAY_FAULT_TOKEN` (also set `EXCHANGE_REPLAY_DEMO_ROUTES=1`; without it the stock-fault routes and `simulate_post_commit_crash` do not exist) |
+| Agent | `EXCHANGE_REPLAY_AGENT_TOKEN` |
+
+Every `/api` read (case list, case bundle, trace) needs a token in the `X-Capability-Token` header or the browser session cookie; a customer sees only their own cases, and the JSON bundle omits the customer's name, masked email and zip code.
 
 Press **Start the agent**, then follow the steps in [the reviewer walkthrough](docs/walkthrough.md). To keep data across restarts, start the server again with the same `EXCHANGE_REPLAY_DATA_DIR`. For a fresh replay, point it at a new directory.
 

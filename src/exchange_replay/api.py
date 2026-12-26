@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hmac
 import json
 import logging
 import os
@@ -78,12 +79,16 @@ def create_app(
     public_demo: bool = False,
     live: LiveRuns | None = None,
     mount_live_routes: bool = True,
+    demo_routes: bool | None = None,
 ) -> FastAPI:
     """Create a FastAPI app backed by SQLite store, LangGraph checkpoint runner, and OTEL tracing.
 
     ``principal_tokens`` replaces the environment's capability tokens; ``public_demo`` draws the
     hosted replay's banner and role buttons in place of the token field. ``live`` is the shared live-run
     manager the page offers; without one, a local app builds its own when the server has an NVIDIA key.
+    A role with no configured token has no principal, so its requests fail closed. ``demo_routes`` (default:
+    ``EXCHANGE_REPLAY_DEMO_ROUTES=1``, always on for ``public_demo``) mounts the stock-fault routes and allows the
+    simulated post-commit crash; a non-demo app has neither.
     """
     data_dir = Path(os.environ.get("EXCHANGE_REPLAY_DATA_DIR", ".local_data"))
     data_dir.mkdir(parents=True, exist_ok=True)
@@ -93,22 +98,40 @@ def create_app(
         read_only if read_only is not None else os.environ.get("EXCHANGE_REPLAY_READ_ONLY", "0") == "1"
     )
 
-    tokens = principal_tokens or {
-        Role.CUSTOMER: os.environ.get("EXCHANGE_REPLAY_CUSTOMER_TOKEN", "cap_customer_local"),
-        Role.SUPERVISOR: os.environ.get("EXCHANGE_REPLAY_SUPERVISOR_TOKEN", "cap_supervisor_local"),
-        Role.DEMO_FAULT: os.environ.get("EXCHANGE_REPLAY_FAULT_TOKEN", "cap_demo_fault_local"),
-        Role.AGENT: os.environ.get("EXCHANGE_REPLAY_AGENT_TOKEN", "cap_agent_local"),
+    env_tokens = {
+        Role.CUSTOMER: os.environ.get("EXCHANGE_REPLAY_CUSTOMER_TOKEN"),
+        Role.SUPERVISOR: os.environ.get("EXCHANGE_REPLAY_SUPERVISOR_TOKEN"),
+        Role.DEMO_FAULT: os.environ.get("EXCHANGE_REPLAY_FAULT_TOKEN"),
+        Role.AGENT: os.environ.get("EXCHANGE_REPLAY_AGENT_TOKEN"),
     }
-    principals: dict[str, CapabilityPrincipal] = {
-        tokens[Role.CUSTOMER]: CapabilityPrincipal(
-            role=Role.CUSTOMER,
-            actor_id=CASE0_CUSTOMER_ID,
-            allowed_customer_id=CASE0_CUSTOMER_ID,
+    tokens = principal_tokens if principal_tokens is not None else env_tokens
+    actors = {
+        Role.CUSTOMER: CapabilityPrincipal(
+            role=Role.CUSTOMER, actor_id=CASE0_CUSTOMER_ID, allowed_customer_id=CASE0_CUSTOMER_ID
         ),
-        tokens[Role.SUPERVISOR]: CapabilityPrincipal(role=Role.SUPERVISOR, actor_id="sup_local"),
-        tokens[Role.DEMO_FAULT]: CapabilityPrincipal(role=Role.DEMO_FAULT, actor_id="demo_fault_local"),
-        tokens[Role.AGENT]: CapabilityPrincipal(role=Role.AGENT, actor_id="agent_local"),
+        Role.SUPERVISOR: CapabilityPrincipal(role=Role.SUPERVISOR, actor_id="sup_local"),
+        Role.DEMO_FAULT: CapabilityPrincipal(role=Role.DEMO_FAULT, actor_id="demo_fault_local"),
+        Role.AGENT: CapabilityPrincipal(role=Role.AGENT, actor_id="agent_local"),
     }
+    enable_demo_routes = (
+        demo_routes
+        if demo_routes is not None
+        else public_demo or os.environ.get("EXCHANGE_REPLAY_DEMO_ROUTES", "0") == "1"
+    )
+    # No fallback token: an unset or blank token leaves its role without a principal rather than a guessable one.
+    principals: dict[str, CapabilityPrincipal] = {
+        token: actors[role] for role, token in tokens.items() if token and role in actors
+    }
+
+    def _lookup_principal(token: str | None) -> CapabilityPrincipal | None:
+        if not token:
+            return None
+        found: CapabilityPrincipal | None = None
+        # Compares against every token so response time does not reveal which one matched.
+        for known, principal in principals.items():
+            if hmac.compare_digest(known.encode(), token.encode()):
+                found = principal
+        return found
 
     store = ExchangeStore(resolved_db, read_only=resolved_read_only)
     if seed_demo and not resolved_read_only:
@@ -154,12 +177,12 @@ def create_app(
         token: str | None,
         allowed_roles: set[Role] | None = None,
     ) -> CapabilityPrincipal:
-        if not token or token not in principals:
+        principal = _lookup_principal(token)
+        if principal is None:
             raise HTTPException(
                 status_code=401,
                 detail={"code": "missing_or_invalid_capability", "message": "Valid capability token is required"},
             )
-        principal = principals[token]
         if allowed_roles is not None and principal.role not in allowed_roles:
             raise HTTPException(
                 status_code=403,
@@ -211,7 +234,7 @@ def create_app(
                 selected = store.get_case_bundle(case_id)
             except DomainGuardError:
                 selected = None
-        principal = principals.get(exr_cap_token or "")
+        principal = _lookup_principal(exr_cap_token)
         return render_queue_page(
             cases,
             selected,
@@ -230,16 +253,44 @@ def create_app(
         resp.set_cookie(key="exr_cap_token", value=cap_token, httponly=True, samesite="lax")
         return resp
 
-    @app.get("/api/cases")
-    def list_cases() -> list[dict[str, Any]]:
-        return store.list_cases()
+    # Customer name, masked email and zip code never leave through the JSON API; the queue page reads the store.
+    pii_customer_fields = ("name", "email_masked", "zip_code")
 
-    @app.get("/api/cases/{case_id}")
-    def get_case(case_id: str) -> dict[str, Any]:
+    def _read_principal(header_token: str | None, cookie_token: str | None) -> CapabilityPrincipal:
+        return _require_principal(header_token or cookie_token)
+
+    def _readable_bundle(case_id: str, principal: CapabilityPrincipal) -> dict[str, Any]:
         try:
-            return store.get_case_bundle(case_id)
+            bundle = store.get_case_bundle(case_id)
         except DomainGuardError as exc:
             raise _handle_domain_error(exc)
+        if principal.role == Role.CUSTOMER and bundle["case"]["customer_id"] != principal.allowed_customer_id:
+            raise HTTPException(
+                status_code=403,
+                detail={"code": "customer_ownership_mismatch", "message": "Customer does not own this case"},
+            )
+        return bundle
+
+    @app.get("/api/cases")
+    def list_cases(
+        x_capability_token: str | None = Header(default=None),
+        exr_cap_token: str | None = Cookie(default=None),
+    ) -> list[dict[str, Any]]:
+        principal = _read_principal(x_capability_token, exr_cap_token)
+        cases = store.list_cases()
+        if principal.role == Role.CUSTOMER:
+            return [c for c in cases if c["customer_id"] == principal.allowed_customer_id]
+        return cases
+
+    @app.get("/api/cases/{case_id}")
+    def get_case(
+        case_id: str,
+        x_capability_token: str | None = Header(default=None),
+        exr_cap_token: str | None = Cookie(default=None),
+    ) -> dict[str, Any]:
+        bundle = _readable_bundle(case_id, _read_principal(x_capability_token, exr_cap_token))
+        bundle["customer"] = {k: v for k, v in bundle["customer"].items() if k not in pii_customer_fields}
+        return bundle
 
     @app.post("/api/cases/{case_id}/start")
     def start_case(
@@ -373,6 +424,11 @@ def create_app(
         simulate_post_commit_crash: bool = False,
         x_capability_token: str | None = Header(default=None),
     ) -> dict[str, Any]:
+        if simulate_post_commit_crash and not enable_demo_routes:
+            raise HTTPException(
+                status_code=404,
+                detail={"code": "demo_disabled", "message": "Crash simulation is available only in the demo app"},
+            )
         allowed = {Role.DEMO_FAULT} if simulate_post_commit_crash else {Role.SUPERVISOR}
         _require_principal(x_capability_token, allowed)
         try:
@@ -438,28 +494,31 @@ def create_app(
             },
         )
 
-    @app.post("/api/demo/stock-fault")
-    def trigger_stock_fault(
-        body: StockFaultRequest,
-        x_capability_token: str | None = Header(default=None),
-    ) -> dict[str, Any]:
-        principal = _require_principal(x_capability_token, {Role.DEMO_FAULT})
-        try:
-            return faults.set_variant_availability(
-                variant_id=body.variant_id,
-                available=body.available,
-                actor_role=principal.role,
-                case_id=body.case_id,
-            )
-        except DomainGuardError as exc:
-            raise _handle_domain_error(exc)
+    if enable_demo_routes:
+
+        @app.post("/api/demo/stock-fault")
+        def trigger_stock_fault(
+            body: StockFaultRequest,
+            x_capability_token: str | None = Header(default=None),
+        ) -> dict[str, Any]:
+            principal = _require_principal(x_capability_token, {Role.DEMO_FAULT})
+            try:
+                return faults.set_variant_availability(
+                    variant_id=body.variant_id,
+                    available=body.available,
+                    actor_role=principal.role,
+                    case_id=body.case_id,
+                )
+            except DomainGuardError as exc:
+                raise _handle_domain_error(exc)
 
     @app.get("/api/cases/{case_id}/trace")
-    def get_trace(case_id: str) -> JSONResponse:
-        try:
-            bundle = store.get_case_bundle(case_id)
-        except DomainGuardError as exc:
-            raise _handle_domain_error(exc)
+    def get_trace(
+        case_id: str,
+        x_capability_token: str | None = Header(default=None),
+        exr_cap_token: str | None = Cookie(default=None),
+    ) -> JSONResponse:
+        bundle = _readable_bundle(case_id, _read_principal(x_capability_token, exr_cap_token))
         return JSONResponse(content=json.loads(tracer.export_case_json(bundle["case"]["case_id"])))
 
     # Scoped HTML form handlers (verify capability token from HttpOnly cookie or form, never from public HTML)
@@ -599,23 +658,25 @@ def create_app(
             raise _handle_domain_error(exc)
         return RedirectResponse(url=f"/?case_id={case_id}", status_code=303)
 
-    @app.post("/ui/demo/stock-fault")
-    def ui_stock_fault(
-        case_id: str = Form(default=CASE0_ID),
-        exr_cap_token: str | None = Cookie(default=None),
-        cap_token: str | None = Form(default=None),
-    ) -> RedirectResponse:
-        principal = _require_principal(cap_token or exr_cap_token, {Role.DEMO_FAULT})
-        try:
-            faults.set_variant_availability(
-                variant_id=KBD_NO_BACKLIGHT,
-                available=False,
-                actor_role=principal.role,
-                case_id=case_id,
-            )
-        except DomainGuardError as exc:
-            raise _handle_domain_error(exc)
-        return RedirectResponse(url=f"/?case_id={case_id}", status_code=303)
+    if enable_demo_routes:
+
+        @app.post("/ui/demo/stock-fault")
+        def ui_stock_fault(
+            case_id: str = Form(default=CASE0_ID),
+            exr_cap_token: str | None = Cookie(default=None),
+            cap_token: str | None = Form(default=None),
+        ) -> RedirectResponse:
+            principal = _require_principal(cap_token or exr_cap_token, {Role.DEMO_FAULT})
+            try:
+                faults.set_variant_availability(
+                    variant_id=KBD_NO_BACKLIGHT,
+                    available=False,
+                    actor_role=principal.role,
+                    case_id=case_id,
+                )
+            except DomainGuardError as exc:
+                raise _handle_domain_error(exc)
+            return RedirectResponse(url=f"/?case_id={case_id}", status_code=303)
 
     return app
 

@@ -99,6 +99,7 @@ def test_each_visitor_has_a_sandbox_and_reset_returns_it_to_the_start(tmp_path: 
     _act(first, "supervisor", CASE + "/start")
     _act(first, "fault", "/ui/demo/stock-fault", {"case_id": CASE0_ID})
     assert _case(first)["case"]["status"] == "awaiting_review"
+    assert second.post("/demo/role", data={"role": "supervisor"}, headers=ORIGIN).status_code == 303
     assert _case(second)["case"]["status"] == "open"
     assert _case(second)["proposals"] == []
 
