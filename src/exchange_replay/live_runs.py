@@ -67,21 +67,12 @@ class LiveRefused(Exception):
         self.status, self.code, self.message = status, code, message
 
 
-PROXY_ENV = "EXCHANGE_REPLAY_BEHIND_PROXY"
-
-
 def client_ip(scope: dict[str, Any]) -> str:
-    """The visitor's address: the socket peer, or, behind the host's one proxy, the entry that proxy appended.
+    """The visitor's address as the ASGI server reports it.
 
-    Entries to the left of the last one are written by the caller, so they are never used; without the proxy
-    setting the header is ignored altogether.
+    Forwarding headers are never read here. The hosted image runs Uvicorn trusting them only from private-network
+    peers (the host's proxy), so a direct caller cannot choose its own address and every limit sees one value.
     """
-    if os.environ.get(PROXY_ENV) == "1":
-        for name, value in scope.get("headers", []):
-            if name == b"x-forwarded-for":
-                last = value.decode("latin-1").split(",")[-1].strip()
-                if last:
-                    return last
     client = scope.get("client")
     return client[0] if client else "unknown"
 
@@ -113,7 +104,8 @@ class _StreamingDriver:
     def next_action(self, context: dict[str, Any], observations: list[dict[str, Any]]) -> dict[str, Any]:
         for obs in observations[self._read_seen:]:
             ok = not (isinstance(obs["result"], dict) and "error" in obs["result"])
-            self.run.push("read", {"tool": obs["name"], "ok": ok, "reads_used": self._read_seen + 1})
+            self.run.push("read", {"tool": obs["name"], "ok": ok, "reads_used": self._read_seen + 1,
+                                   "calls_this_minute": self.chat.pacer.dispatched_in_last_minute()})
             self._read_seen += 1
         started = time.perf_counter()
         action = self.inner.next_action(context, observations)
@@ -122,10 +114,11 @@ class _StreamingDriver:
             self.stop_reason = "daily_limit"
         elif outcome == "model_error":
             self.stop_reason = "model_error"
-        shown = _redact_action(context, action, outcome, observed_strings(observations))
+        shown = _redact_action(context, action, outcome, observed_strings(observations, context))
         step: dict[str, Any] = {
             "n": self.inner.model_calls, "kind": "read" if shown["type"] == "tool" else shown["type"],
             "outcome": outcome, "latency_ms": round((time.perf_counter() - started) * 1000),
+            "calls_this_minute": self.chat.pacer.dispatched_in_last_minute(),
         }
         if shown["type"] == "tool":
             step.update(tool=shown["name"], arguments=shown["arguments"])
@@ -194,12 +187,12 @@ class LiveRuns:
             except (OSError, ValueError):
                 continue
             actions = data.get("actions")
-            if isinstance(actions, list) and actions:
-                last = actions[-1].get("type")
+            result = data.get("result")
+            if isinstance(actions, list) and actions and isinstance(result, dict):
                 return {
                     "saved_at": path.stat().st_mtime, "model": data.get("model"), "actions": actions,
-                    "outcome": "proposal_ready" if last == "propose" else "manual_handoff",
-                    "plays_in_story": self.latest_saved_at() is not None and self.latest_saved_at() >= path.stat().st_mtime,
+                    "outcome": result.get("outcome"), "pairs": result.get("pairs", []), "refund_cents": result.get("refund_cents"),
+                    "fits_story": bool(result.get("fits_story")),
                 }
         return None
 
@@ -237,14 +230,17 @@ class LiveRuns:
         return self.access != "presenter" or self.is_presenter(token)
 
     def page_state(self, token: str | None) -> dict[str, Any]:
+        presenter = self.is_presenter(token)
+        # One read of the slot under the lock: the worker clears it from another thread when a run ends.
         with self._lock:
             self._roll_day()
             left = max(0, self._runs_per_day - self._day_count)
             paused = self._paused_day == self._day
+            active = self._active
         return {
-            "enabled": True, "access": self.access, "presenter": self.is_presenter(token),
-            "can_start": self.may_start(token), "paused": paused, "busy": self._active is not None,
-            "active_run_id": self._active.run_id if self._active is not None and not self._active.done else None,
+            "enabled": True, "access": self.access, "presenter": presenter,
+            "can_start": self.may_start(token), "paused": paused, "busy": active is not None,
+            "active_run_id": active.run_id if active is not None and not active.done else None,
             "model": NVIDIA_MODEL, "runs_left_today": left, "latest_saved_at": self.latest_saved_at(),
         }
 
@@ -318,12 +314,16 @@ class LiveRuns:
             proposals = store.get_case_bundle(CASE0_ID)["proposals"]
             proposal = proposals[0] if proposals else None
             fits_story = proposal is not None and {(p["old_item_id"], p["new_item_id"]) for p in proposal["item_pairs"]} == STORY_V1_PAIRS
-            run.saved = self._save_replay(workdir / "replay" / f"{CASE0_ID}.replay.json", run.run_id, promote=fits_story)
-            run.push("finished", {
+            # What the server's own check accepted, not what the model last tried: a rejected proposal ends as a handoff.
+            result = {
                 "outcome": "proposal_ready" if proposal else "manual_handoff",
-                "model_calls": inner.model_calls, "provider_calls": chat.dispatches, "replay_saved": run.saved, "plays_in_replay": run.saved and fits_story,
-                "refund_cents": proposal["refund_cents"] if proposal else None,
+                "fits_story": fits_story, "refund_cents": proposal["refund_cents"] if proposal else None,
                 "pairs": [{"old": p["old_title"], "new": p["new_title"]} for p in proposal["item_pairs"]] if proposal else [],
+            }
+            run.saved = self._save_replay(workdir / "replay" / f"{CASE0_ID}.replay.json", run.run_id, promote=fits_story, result=result)
+            run.push("finished", {
+                **result, "model_calls": inner.model_calls, "provider_calls": chat.dispatches,
+                "replay_saved": run.saved, "plays_in_replay": run.saved and fits_story,
             })
         except Exception:  # noqa: BLE001 - the class is enough; exception text can carry provider or request data
             run.push("stopped", {"reason": "failed", "message": STOP_MESSAGES["failed"]})
@@ -339,12 +339,13 @@ class LiveRuns:
             with self._lock:
                 self._active = None
 
-    def _save_replay(self, source: Path, run_id: str, *, promote: bool) -> bool:
+    def _save_replay(self, source: Path, run_id: str, *, promote: bool, result: dict[str, Any]) -> bool:
         if not source.exists():
             return False
         history = self.root / "history"
         history.mkdir(exist_ok=True)
-        shutil.copyfile(source, history / f"{run_id}.replay.json")
+        recorded = json.loads(source.read_text(encoding="utf-8"))
+        (history / f"{run_id}.replay.json").write_text(json.dumps({**recorded, "result": result}), encoding="utf-8")
         if not promote:
             return True
         self.latest_dir.mkdir(exist_ok=True)

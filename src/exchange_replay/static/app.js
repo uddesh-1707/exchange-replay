@@ -69,6 +69,8 @@ if (livePanel && latestPanel && story) {
   const errorText = livePanel.querySelector("[data-live-error-text]");
   const replayInstead = livePanel.querySelector("[data-use-replay]");
   const startButton = livePanel.querySelector("[data-live-start]");
+  const minuteUsed = livePanel.querySelector("[data-minute]");
+  const replayNote = livePanel.querySelector("[data-use-replay-note]");
   const storyPill = pill.textContent;
   const PILLS = { replay: storyPill, latest: "Latest live run · read only", live: "Live · NVIDIA free API" };
   const READ_LABELS = {
@@ -79,7 +81,6 @@ if (livePanel && latestPanel && story) {
     get_variant_availability: "Checked a variant's stock",
   };
   let watching = false;
-  let latestLoaded = false;
 
   const showMode = (mode) => {
     story.hidden = mode !== "replay";
@@ -87,7 +88,9 @@ if (livePanel && latestPanel && story) {
     latestPanel.hidden = mode !== "latest";
     pill.textContent = PILLS[mode];
     for (const button of modeButtons) button.setAttribute("aria-pressed", String(button.dataset.mode === mode));
-    if (mode === "latest" && !latestLoaded) loadLatest();
+    // Fetched on every selection: a cached answer would hide a run finished from another tab or by the presenter.
+    if (mode === "latest") loadLatest();
+    if (mode === "live") joinActiveRun();
   };
   for (const button of modeButtons) {
     button.disabled = false;
@@ -103,7 +106,22 @@ if (livePanel && latestPanel && story) {
       startButton.removeAttribute("aria-busy");
     }
   };
-  replayInstead.addEventListener("click", () => showMode("replay"));
+  // The server switches this visitor's own story to the scripted replay; a story already playing a live run keeps it.
+  replayInstead.addEventListener("click", async () => {
+    replayNote.hidden = true;
+    try {
+      const response = await fetch("/demo/scripted", { method: "POST" });
+      if (response.ok && !(await response.json()).scripted) {
+        replayNote.textContent = "Your story already started on a saved live run. Use Reset demo to play the scripted replay.";
+        replayNote.hidden = false;
+        return;
+      }
+      if (response.ok) return location.reload();
+    } catch {
+      // Falls through to the story as it stands.
+    }
+    showMode("replay");
+  });
 
   const addStep = (list, text, kind = "") => {
     const li = document.createElement("li");
@@ -122,21 +140,23 @@ if (livePanel && latestPanel && story) {
     if (watching) return;
     watching = true;
     meter.hidden = false;
+    if (startButton) startButton.disabled = true;
     const source = new EventSource(url);
     const data = (event) => JSON.parse(event.data);
     const end = () => {
       watching = false;
       source.close();
-      latestLoaded = false;
       if (startButton) startButton.disabled = false;
     };
     source.addEventListener("step", (event) => {
       const step = data(event);
+      minuteUsed.textContent = String(step.calls_this_minute);
       addStep(steps, describe(step), step.outcome === "ok" ? "" : "bad");
     });
     source.addEventListener("read", (event) => {
       const read = data(event);
       readsUsed.textContent = String(read.reads_used);
+      minuteUsed.textContent = String(read.calls_this_minute);
       addStep(steps, `Read ${read.reads_used} of 12: ${READ_LABELS[read.tool] || read.tool} ${read.ok ? "returned" : "failed"}`, read.ok ? "" : "bad");
     });
     source.addEventListener("finished", (event) => {
@@ -160,24 +180,28 @@ if (livePanel && latestPanel && story) {
   async function loadLatest() {
     const summary = latestPanel.querySelector("[data-latest-summary]");
     const list = latestPanel.querySelector("[data-latest-steps]");
+    const terms = latestPanel.querySelector("[data-latest-terms]");
     list.replaceChildren();
+    terms.replaceChildren();
+    terms.hidden = true;
     try {
       const response = await fetch("/live/latest");
       if (response.status === 404) {
         summary.textContent = "No live run has been saved yet.";
-        latestLoaded = true;
         return;
       }
       const run = await response.json();
       const when = new Date(run.saved_at * 1000).toLocaleString([], { dateStyle: "medium", timeStyle: "short" });
-      const outcome = run.outcome === "proposal_ready" ? "proposed an exchange" : "handed the case to a person";
+      const outcome = run.outcome === "proposal_ready" ? "proposed an exchange the server accepted" : "ended with a handoff to a person";
       summary.textContent = `${run.model} ${outcome}, saved ${when}. ${
-        run.plays_in_story ? "The guided story plays this run." : "The guided story does not play it, because its proposal differs from the story's."}`;
+        run.fits_story ? "Its proposal matches the story's, so a new story plays it." : "Its proposal differs from the story's, so the story does not play it."}`;
+      for (const pair of run.pairs) addStep(terms, `${pair.old} replaced by ${pair.new}`);
+      if (run.refund_cents != null) addStep(terms, `Simulated refund $${(run.refund_cents / 100).toFixed(2)}`);
+      terms.hidden = !terms.childElementCount;
       run.actions.forEach((action, index) => {
         const kind = action.type === "tool" ? "read" : action.type;
         addStep(list, describe({ n: index + 1, kind, tool: action.name }));
       });
-      latestLoaded = true;
     } catch {
       summary.textContent = "Could not load the latest run. Check your connection and try again.";
     }
@@ -217,12 +241,22 @@ if (livePanel && latestPanel && story) {
     }
   });
 
-  // A page opened during a run joins it read-only.
-  const activeRun = livePanel.dataset.activeRun;
-  if (activeRun) {
-    showMode("live");
-    addStep(steps, "A live run is in progress. Watching it.");
-    watch(`/live/runs/${activeRun}/events`);
-  } else if (location.hash === "#live") showMode("live");
+  // A run begun after this page loaded is found through the status route when the visitor opens Live.
+  async function joinActiveRun() {
+    if (watching) return;
+    try {
+      const status = await (await fetch("/live/status")).json();
+      if (status.active_run_id && !watching) {
+        steps.replaceChildren();
+        addStep(steps, "A live run is in progress. Watching it.");
+        watch(`/live/runs/${status.active_run_id}/events`);
+      }
+    } catch {
+      // The visitor can still reload the page to look again.
+    }
+  }
+
+  if (livePanel.dataset.activeRun) showMode("live");
+  else if (location.hash === "#live") showMode("live");
   else if (location.hash === "#latest") showMode("latest");
 }

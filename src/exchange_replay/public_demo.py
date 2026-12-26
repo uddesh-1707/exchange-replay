@@ -201,6 +201,15 @@ class PublicDemoApp:
             )
             return resp
 
+        @control.post("/demo/scripted")
+        def use_scripted(request: Request) -> Any:
+            """The visitor's own story plays the scripted replay from its next start; progress already made is kept."""
+            if not _same_origin(request):
+                return JSONResponse(status_code=403, content={"detail": "Same-origin form submission required"})
+            sandbox = self.pool.get(request.cookies.get(SANDBOX_COOKIE, ""))
+            use = getattr(sandbox.app.state.runner.driver, "use_scripted", None) if sandbox is not None else None
+            return {"scripted": use(CASE0_ID) if use is not None else True}
+
         @control.post("/demo/reset")
         def reset(request: Request) -> Any:
             if not _same_origin(request):

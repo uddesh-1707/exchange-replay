@@ -50,12 +50,12 @@ The same gate was then put in front of all seven write tools of τ²-bench retai
 - **Supervisor queue.** A FastAPI and HTML queue shows proposal versions side by side, disables obsolete approvals and enforces separate customer, supervisor and demo-fault roles on the server.
 - **Server-enforced read-only rollback.** `EXCHANGE_REPLAY_READ_ONLY=1` turns every write, approval and fault endpoint into `503 read_only_mode` while reads and audits keep working.
 - **Redacted tracing.** OpenTelemetry spans are kept in SQLite with allowlisted attributes and masked payment details, drawn as a trace timeline in the queue, and can be forwarded to a local [Arize Phoenix](https://github.com/Arize-ai/phoenix).
-- **Scripted, live and replay drivers.** The default scripted driver needs no API key. An optional live driver uses a tool-calling model (Anthropic, OpenAI or Google), and its redacted recordings replay with no key.
+- **Scripted, live and replay drivers.** The default scripted driver needs no API key. An optional live driver uses a tool-calling model (Anthropic, OpenAI, Google or NVIDIA's free API), and its redacted recordings replay with no key.
 - **τ²-bench integration.** A gated agent registered with τ²-bench, a no-key reference replay of all 114 retail tasks, and a scored runner with rate pacing, spend ceilings, resumable state and saved transcripts.
 
 ## Live demo
 
-**[exchange-replay.onrender.com](https://exchange-replay.onrender.com/)** replays case `0` in your browser. Visitors never reach a model. When the presenter has run case `0` live, Replay plays that latest live run.
+**[exchange-replay.onrender.com](https://exchange-replay.onrender.com/)** replays case `0` in your browser. Visitors never reach a model. When the presenter has run case `0` live, a new story plays that run if it proposes the same exchange as the story; the **Latest run** button always shows the newest saved run, whatever it chose, beside the guided story.
 
 1. Press the one primary button on each of the nine steps. It picks the acting role (customer, supervisor or demo fault) for you and runs the step.
 2. Start the agent, then confirm V1 as the customer and approve it as the supervisor.

@@ -23,6 +23,7 @@ from exchange_replay.agent.graph import (
     is_valid_read_request,
     ScriptedNoKeyDriver,
 )
+from exchange_replay.fixtures.case0 import CASE0_CATEGORIES, CASE0_ID
 from exchange_replay.tracing import TraceManager, scrub_text
 
 PROPOSE_TOOL = "propose_exchange"
@@ -190,7 +191,7 @@ class LiveToolCallingDriver:
                 self._annotate_span(span, case_id, step, action, outcome, latency_ms, usage)
         if self.recorder is not None:
             self.recorder.record(context, action, step=step, outcome=outcome, usage=usage,
-                                 observed=observed_strings(observations))
+                                 observed=observed_strings(observations, context))
         return action
 
     def _annotate_span(self, span: Any, case_id: str, step: int, action: dict[str, Any], outcome: str,
@@ -211,9 +212,14 @@ class LiveToolCallingDriver:
 OTHER_VALUE = "<other>"
 
 
-def observed_strings(observations: list[dict[str, Any]]) -> set[str]:
-    """Every string the shop returned so far; a model's argument is shown only when it repeats one of them."""
-    found: set[str] = set()
+def observed_strings(observations: list[dict[str, Any]], context: dict[str, Any] | None = None) -> set[str]:
+    """Every string the shop returned so far, plus case 0's own catalog categories.
+
+    A model's argument is shown only when it repeats one of them. The categories are listed up front because a
+    valid catalog lookup may come before the order read that would reveal them, and masking it would make the
+    saved run unable to reproduce its own proposal.
+    """
+    found: set[str] = set(CASE0_CATEGORIES) if context and context.get("case_id") == CASE0_ID else set()
 
     def walk(value: Any) -> None:
         if isinstance(value, str):
@@ -344,6 +350,14 @@ class PinnedLiveReplayDriver:
         self._actions: dict[str, list[dict[str, Any]] | None] = {}
         self._cursor: dict[str, int] = {}
         self._pinned_at: dict[str, float | None] = {}
+        self._scripted_only = False
+
+    def use_scripted(self, case_id: str) -> bool:
+        """Play the scripted replay from now on; False when this story already pinned a saved live run and keeps it."""
+        if self._actions.get(case_id) is not None:
+            return False
+        self._scripted_only = True
+        return True
 
     def _path(self, case_id: str) -> Path:
         return self.directory / f"{case_id}.replay.json"
@@ -356,7 +370,7 @@ class PinnedLiveReplayDriver:
     def _pin(self, case_id: str) -> None:
         actions: list[dict[str, Any]] | None = None
         try:
-            data = json.loads(self._path(case_id).read_text(encoding="utf-8"))
+            data = {} if self._scripted_only else json.loads(self._path(case_id).read_text(encoding="utf-8"))
         except (OSError, ValueError):
             data = {}
         if isinstance(data, dict) and data.get("schema") == REPLAY_SCHEMA and isinstance(data.get("actions"), list):
@@ -364,14 +378,17 @@ class PinnedLiveReplayDriver:
             actions = []
             for action in data["actions"]:
                 if action.get("type") == "tool":
-                    key = json.dumps([action.get("name"), action.get("arguments")], sort_keys=True)
-                    if action.get("name") not in STORY_READS or key in seen:
+                    # The five reads case 0's proposal rests on, each once; anything else a run read is left out.
+                    arguments = action.get("arguments") if isinstance(action.get("arguments"), dict) else {}
+                    key = action.get("name") if action.get("name") != "search_catalog" else f"search_catalog:{arguments.get('category')}"
+                    if key in seen or not (action.get("name") in STORY_READS - {"search_catalog"}
+                                           or arguments.get("category") in CASE0_CATEGORIES):
                         continue
                     seen.add(key)
                 actions.append(action)
         self._actions[case_id] = actions
         self._cursor[case_id] = 0
-        self._pinned_at[case_id] = self.saved_at(case_id)
+        self._pinned_at[case_id] = self.saved_at(case_id) if actions is not None else None
 
     def next_action(self, context: dict[str, Any], observations: list[dict[str, Any]]) -> dict[str, Any]:
         case_id = context["case_id"]
@@ -401,7 +418,7 @@ class PinnedLiveReplayDriver:
         """``("live", saved_at)`` when this story plays a saved live run, else ``("scripted", None)``."""
         if case_id in self._actions:
             return ("live", self._pinned_at[case_id]) if self._actions[case_id] is not None else ("scripted", None)
-        saved = self.saved_at(case_id)
+        saved = None if self._scripted_only else self.saved_at(case_id)
         return ("live", saved) if saved is not None else ("scripted", None)
 
 

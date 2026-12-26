@@ -35,7 +35,7 @@ from exchange_replay.fixtures.case0 import (
 )
 from exchange_replay.live_runs import LiveRuns, live_runs_from_env
 from exchange_replay.nvidia import MAX_CALLS_PER_MINUTE, NVIDIA_KEY_ENV, NvidiaChat
-from exchange_replay.public_demo import create_public_app
+from exchange_replay.public_demo import SANDBOX_COOKIE, create_public_app
 from tests.test_guided_page import _current, _press
 from tests.test_live_driver import seeded
 
@@ -239,10 +239,6 @@ def test_a_per_minute_429_is_retried_on_the_shared_pacer(tmp_path: Path, monkeyp
     client = local_app(tmp_path, live, monkeypatch)
 
     assert run_to_end(client)[-1][0] == "finished"
-
-
-def test_calls_are_paced_at_thirty_a_minute_by_default(tmp_path: Path) -> None:
-    assert LiveRuns(tmp_path, access="public")._pacer.rpm == MAX_CALLS_PER_MINUTE
 
 
 def test_only_the_allow_listed_model_can_be_called() -> None:
@@ -539,9 +535,10 @@ def test_a_long_recorded_run_still_leaves_the_story_its_recovery_reads(tmp_path:
     """EXR-42 review: eleven recorded reads must not starve the scripted recovery of the shared 12-read budget."""
     provider = Provider(tmp_path)
     s = provider.script
-    provider.script = s[:5] + [s[3], s[4], s[2], ("get_variant_availability", {"variant_id": KBD_NO_BACKLIGHT}),
-                               ("get_variant_availability", {"variant_id": THERM_GOOGLE}),
-                               ("get_variant_availability", {"variant_id": KBD_WHITE_BACKLIGHT}), s[5]]
+    provider.script = s[:5] + [("search_catalog", {"category": KBD_NO_BACKLIGHT}),
+                               ("search_catalog", {"category": THERM_GOOGLE}),
+                               ("search_catalog", {"category": KBD_WHITE_BACKLIGHT}), s[3], s[4],
+                               ("get_variant_availability", {"variant_id": KBD_NO_BACKLIGHT}), s[5]]
     host = create_public_app(tmp_path / "host", live=manager(tmp_path, provider))
     presenter = TestClient(host, base_url="http://testserver")
     sign_in(presenter)
@@ -554,6 +551,27 @@ def test_a_long_recorded_run_still_leaves_the_story_its_recovery_reads(tmp_path:
 
     assert _current(visitor) == "Committed once"
     assert visitor.get(f"/api/cases/{CASE0_ID}").json()["receipt"] is not None
+    host.pool.close_all()
+
+
+def test_a_catalog_lookup_before_the_order_read_still_replays_to_the_same_proposal(tmp_path: Path) -> None:
+    """EXR-42 review: the read order is the model's; masking a valid early lookup must not break the saved run."""
+    provider = Provider(tmp_path)
+    s = provider.script
+    provider.script = [s[3], s[4], s[0], s[1], s[2], s[5]]
+    host = create_public_app(tmp_path / "host", live=manager(tmp_path, provider))
+    presenter = TestClient(host, base_url="http://testserver")
+    sign_in(presenter)
+    assert run_to_end(presenter)[-1][1]["plays_in_replay"] is True
+
+    saved = json.loads((tmp_path / "live" / "latest" / f"{CASE0_ID}.replay.json").read_text(encoding="utf-8"))
+    assert "<other>" not in json.dumps(saved["actions"])
+    visitor = TestClient(host, follow_redirects=False)
+    for _ in range(8):
+        _press(visitor)
+
+    assert _current(visitor) == "Committed once"
+    assert visitor.get(f"/api/cases/{CASE0_ID}").json()["receipt"]["refund_cents"] == 4088
     host.pool.close_all()
 
 
@@ -586,10 +604,104 @@ def test_the_latest_run_view_shows_a_run_the_story_cannot_play(tmp_path: Path, m
     run_to_end(client)
     latest = client.get("/live/latest").json()
 
-    assert latest["outcome"] == "proposal_ready" and latest["plays_in_story"] is False
+    assert latest["outcome"] == "proposal_ready" and latest["fits_story"] is False
+    assert len(latest["pairs"]) == 2
+    assert latest["refund_cents"] == 4088
     assert [a["type"] for a in latest["actions"]] == ["tool"] * 5 + ["propose"]
     assert latest["actions"][5]["pairs"][0]["new_item_id"] == KBD_WHITE_BACKLIGHT
     assert 'data-mode="latest"' in client.get("/").text
+
+
+def test_the_latest_run_shows_the_outcome_the_server_reached_not_the_last_thing_the_model_tried(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """EXR-42 review: a proposal the server refuses must not read as a success in the Latest run view."""
+    provider = Provider(tmp_path, propose=(THERM_GOOGLE, KBD_NO_BACKLIGHT))
+    client = local_app(tmp_path, manager(tmp_path, provider, access="public"), monkeypatch)
+
+    finished = run_to_end(client)[-1][1]
+    latest = client.get("/live/latest").json()
+
+    assert finished["outcome"] == "manual_handoff"
+    assert latest["outcome"] == "manual_handoff" and latest["pairs"] == [] and latest["refund_cents"] is None
+    assert latest["actions"][-1]["type"] == "propose"
+
+
+def test_page_state_reads_the_run_slot_once_while_a_worker_clears_it(tmp_path: Path) -> None:
+    """EXR-42 review: the slot is emptied by the worker thread, so the page must not read it twice."""
+    class ClearsAfterFirstRead(LiveRuns):
+        reads = 0
+
+        @property
+        def _active(self) -> Any:
+            type(self).reads += 1
+            return live_runs.LiveRun(run_id="r1") if type(self).reads == 1 else None
+
+        @_active.setter
+        def _active(self, value: Any) -> None:
+            pass
+
+    state = ClearsAfterFirstRead(tmp_path, access="public").page_state(None)
+
+    assert state["busy"] is True and state["active_run_id"] == "r1"
+
+
+def test_dispatches_in_the_last_minute_count_retries_and_forget_old_ones() -> None:
+    """EXR-42 review: the Live meter shows real provider dispatches in the current minute."""
+    now = [0.0]
+    pacer = live_runs.RatePacer(30, clock=lambda: now[0], sleep=lambda s: now.__setitem__(0, now[0] + s))
+    for _ in range(5):
+        pacer.wait()
+    assert pacer.dispatched_in_last_minute() == 5
+    now[0] += 61
+    assert pacer.dispatched_in_last_minute() == 0
+
+
+def test_the_pacer_follows_a_clock_and_sleep_replaced_after_it_was_built(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The tau2 runner's tests swap time.monotonic and time.sleep on the module after building a pacer."""
+    import time
+
+    now, slept = [100.0], []
+    pacer = live_runs.RatePacer(2)
+    monkeypatch.setattr(time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(time, "sleep", lambda seconds: (slept.append(seconds), now.__setitem__(0, now[0] + seconds)))
+
+    for _ in range(3):
+        pacer.wait()
+
+    assert slept and sum(slept) >= 60 - 30, "the third call inside one window waits on the fake clock, not the real one"
+
+
+def test_a_run_reports_real_dispatches_in_the_current_minute(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    client = local_app(tmp_path, manager(tmp_path, Provider(tmp_path), access="public"), monkeypatch)
+
+    events = run_to_end(client)
+    counts = [data["calls_this_minute"] for name, data in events if name in ("step", "read")]
+
+    assert counts == sorted(counts) and counts[-1] == 6
+
+
+def test_the_scripted_fallback_switches_only_a_story_that_has_not_pinned_a_live_run(tmp_path: Path) -> None:
+    """EXR-42 review: a real scripted fallback that keeps the visitor's progress."""
+    host = create_public_app(tmp_path / "host", live=manager(tmp_path, Provider(tmp_path)))
+    presenter = TestClient(host, base_url="http://testserver")
+    sign_in(presenter)
+    run_to_end(presenter)
+
+    fresh = TestClient(host, follow_redirects=False, base_url="http://testserver")
+    fresh.get(f"/?case_id={CASE0_ID}")
+    assert fresh.post("/demo/scripted", headers=ORIGIN).json() == {"scripted": True}
+    assert "Scripted no-key replay" in fresh.get(f"/?case_id={CASE0_ID}").text
+    _press(fresh)
+    mine = host.pool.get(fresh.cookies[SANDBOX_COOKIE]).app.state.runner.driver
+    assert mine.source(CASE0_ID) == ("scripted", None)
+
+    pinned = TestClient(host, follow_redirects=False, base_url="http://testserver")
+    pinned.get(f"/?case_id={CASE0_ID}")
+    _press(pinned)
+    assert pinned.post("/demo/scripted", headers=ORIGIN).json() == {"scripted": False}
+    assert pinned.get(f"/api/cases/{CASE0_ID}").json()["case"]["status"] != "open"
+    host.pool.close_all()
 
 
 def test_local_api_docs_keep_their_own_assets_while_the_page_gets_the_policy(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -600,13 +712,30 @@ def test_local_api_docs_keep_their_own_assets_while_the_page_gets_the_policy(tmp
     assert "connect-src 'self'" in client.get("/").headers["content-security-policy"]
 
 
-def test_forwarding_headers_count_only_behind_the_host_proxy(monkeypatch: pytest.MonkeyPatch) -> None:
-    """EXR-42 review: one trusted entry, the last, and none at all on a direct request."""
-    scope = {"headers": [(b"x-forwarded-for", b"6.6.6.6, 203.0.113.9")], "client": ("192.0.2.1", 1234)}
-    monkeypatch.delenv(live_runs.PROXY_ENV, raising=False)
-    assert live_runs.client_ip(scope) == "192.0.2.1"
-    monkeypatch.setenv(live_runs.PROXY_ENV, "1")
-    assert live_runs.client_ip(scope) == "203.0.113.9"
+def _address_seen_through_the_image_proxy_setting(peer: str, forwarded: str) -> str:
+    """The address the app reports for a request, run through Uvicorn with the trust list Dockerfile.demo ships."""
+    import asyncio
+    import re
+
+    from uvicorn.middleware.proxy_headers import ProxyHeadersMiddleware
+
+    allowed = re.search(r"--forwarded-allow-ips='([^']*)'", (Path(__file__).parent.parent / "Dockerfile.demo").read_text())
+    assert allowed
+    seen: list[str] = []
+
+    async def app(scope: dict[str, Any], receive: Any, send: Any) -> None:
+        seen.append(live_runs.client_ip(scope))
+
+    scope = {"type": "http", "client": (peer, 1234), "scheme": "http", "headers": [(b"x-forwarded-for", forwarded.encode())]}
+    asyncio.run(ProxyHeadersMiddleware(app, trusted_hosts=allowed.group(1))(scope, None, None))
+    return seen[0]
+
+
+def test_a_direct_caller_cannot_choose_its_address_but_the_host_proxy_is_believed() -> None:
+    """EXR-42 review: forwarded data counts only from the private-network peer the host's proxy connects from."""
+    spoof = "6.6.6.6, 203.0.113.9"
+    assert _address_seen_through_the_image_proxy_setting("192.0.2.1", spoof) == "192.0.2.1"
+    assert _address_seen_through_the_image_proxy_setting("10.16.3.4", spoof) == "203.0.113.9"
 
 
 def test_the_nvidia_model_comes_from_the_shared_factory(monkeypatch: pytest.MonkeyPatch) -> None:

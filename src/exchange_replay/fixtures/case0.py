@@ -26,6 +26,8 @@ _SOURCE = load_case0()
 TAU2_BENCH_REVISION = _SOURCE["source"]["revision"]
 CASE0_CUSTOMER_ID = _SOURCE["customer"]["user_id"]
 CASE0_ORDER_ID = _SOURCE["expected_exchange"]["order_id"]
+# The catalog categories case 0 can look up: the two exchanged products, whichever read comes first.
+CASE0_CATEGORIES = frozenset(product["product_id"] for product in _SOURCE["products"])
 
 # Line IDs equal upstream item IDs. Originals: keyboard 1151293680 ($272.33), thermostat 4983901480 ($262.47).
 KBD_ORIGINAL, THERM_ORIGINAL = _SOURCE["expected_exchange"]["item_ids"]

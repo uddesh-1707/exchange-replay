@@ -7,7 +7,7 @@ services:
     branch: demo
     dockerfilePath: ./Dockerfile.demo
     healthCheckPath: /health
-    # Live runs stay off until both secrets are added in the Render dashboard; visitors then replay the latest live run.
+    # Live runs stay off until both secrets are added in the Render dashboard; visitors then replay the latest live run that fits the story and can open the newest run on its own.
     envVars:
       - key: EXCHANGE_REPLAY_LIVE_ACCESS
         value: presenter

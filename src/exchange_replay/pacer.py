@@ -21,10 +21,13 @@ class RatePacer:
     other. `penalize` pushes every later dispatch back after a 429, which is how all workers back off together."""
 
     def __init__(
-        self, rpm: float = 0.0, *, clock: Callable[[], float] = time.monotonic, sleep: Callable[[float], None] = time.sleep,
+        self, rpm: float = 0.0, *, clock: Callable[[], float] | None = None, sleep: Callable[[float], None] | None = None,
     ) -> None:
         self.rpm = float(rpm)
-        self._clock, self._sleep = clock, sleep
+        # Looked up on each call, not bound here: tests of the tau2 runner replace time.monotonic and time.sleep on the
+        # shared module after the pacer exists, and a default bound at import would keep the real clock.
+        self._clock = clock or (lambda: time.monotonic())
+        self._sleep = sleep or (lambda seconds: time.sleep(seconds))
         self._times: deque[float] = deque()
         self._lock = threading.Lock()
         self._not_before = 0.0
@@ -52,6 +55,12 @@ class RatePacer:
         with self._lock:
             self._not_before = max(self._not_before, self._clock() + seconds)
 
+    def dispatched_in_last_minute(self) -> int:
+        """Dispatches sent, retries included, in the 60 seconds up to now; reserved future slots are not counted."""
+        with self._lock:
+            now = self._clock()
+            return sum(1 for t in self.schedule if now - 60.0 < t <= now)
+
     def peak_per_minute(self) -> int:
         """The most dispatches that fell inside any 60-second window: the figure to hold against the account's limit."""
         with self._lock:
@@ -69,10 +78,10 @@ class SlidingWindowLimiter:
     # Bounds memory when many addresses pass through; keys idle for a whole window carry no state.
     _PRUNE_AT = 5000
 
-    def __init__(self, limit: int, window: float = 60.0, clock: Callable[[], float] = time.monotonic) -> None:
+    def __init__(self, limit: int, window: float = 60.0, clock: Callable[[], float] | None = None) -> None:
         self.limit = limit
         self.window = window
-        self.clock = clock
+        self.clock = clock or (lambda: time.monotonic())
         self._hits: dict[str, deque[float]] = {}
         # Sign-in and request checks arrive on worker threads.
         self._lock = threading.Lock()

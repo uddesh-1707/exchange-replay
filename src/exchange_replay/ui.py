@@ -542,8 +542,8 @@ def _live_panel(live: dict[str, Any]) -> str:
     else:
         gate = '<p class="lede">Live runs are not open on this server.</p>'
     saved = (
-        "Each finished run is saved. The story plays the latest one that proposes the same exchange, "
-        "and the Latest run button shows it whatever it chose."
+        "Each finished run is saved. A new story plays the latest one that proposes the same exchange as the story, "
+        "and the Latest run button shows the newest run whatever it chose."
         if live["story_plays_live"]
         else "Each finished run is saved on this server, and the Latest run button shows it."
     )
@@ -553,13 +553,15 @@ def _live_panel(live: dict[str, Any]) -> str:
       <p class="muted">A real model, <code>{_esc(live['model'])}</code> on NVIDIA's free API, reads the shop and proposes the exchange.
       It has the same five read-only tools as the story and cannot approve or commit anything. {saved}</p>
       {gate}
-      <p class="meter" data-live-meter hidden>Reads used <b data-reads>0</b> of 12 · model calls paced at 30 a minute</p>
+      <p class="meter" data-live-meter hidden>Reads used <b data-reads>0</b> of 12 · model calls in the last minute <b data-minute>0</b> of 30</p>
       <ol class="live-steps" aria-live="polite" aria-label="Live steps"></ol>
       <div class="error" role="alert" data-live-error hidden><span data-live-error-text></span>
-        <button type="button" class="ghost" data-use-replay hidden>Use the scripted replay</button></div></section>
+        <button type="button" class="ghost" data-use-replay hidden>Use the scripted replay</button>
+        <p class="hint" data-use-replay-note hidden></p></div></section>
     <section class="card live" id="latest" aria-labelledby="latest-h" hidden data-latest>
       <h3 id="latest-h">Latest live run · read only</h3>
       <p class="muted" data-latest-summary>Loading the latest saved run.</p>
+      <ul class="live-steps" aria-label="What the latest live run proposed" data-latest-terms hidden></ul>
       <ol class="live-steps" aria-label="Steps of the latest live run" data-latest-steps></ol></section>"""
 
 
