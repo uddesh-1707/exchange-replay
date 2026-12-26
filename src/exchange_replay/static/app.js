@@ -82,6 +82,9 @@ if (livePanel && latestPanel && story) {
     get_variant_availability: "Checked a variant's stock",
   };
   let watching = false;
+  // A status response can name a run whose stream this page already saw end, or failed to open; rejoining it would
+  // erase the finished result or loop on a refused stream. A reload is the way back in.
+  const endedRuns = new Set();
 
   // While Live is visible one status poll, never two at once, both refreshes the count (the server's rolling figure,
   // which falls back as dispatches age out of the minute) and joins a run someone else started.
@@ -95,7 +98,7 @@ if (livePanel && latestPanel && story) {
       if (!response.ok) throw new Error(`status ${response.status}`);
       const status = await response.json();
       minuteUsed.textContent = String(status.calls_this_minute);
-      if (status.active_run_id && !watching) {
+      if (status.active_run_id && !watching && !endedRuns.has(status.active_run_id)) {
         steps.replaceChildren();
         addStep(steps, "A live run is in progress. Watching it.");
         watch(`/live/runs/${status.active_run_id}/events`);
@@ -189,11 +192,13 @@ if (livePanel && latestPanel && story) {
   const watch = (url) => {
     if (watching) return;
     watching = true;
+    const runId = url.split("/")[3];
     meter.hidden = false;
     if (startButton) startButton.disabled = true;
     const source = new EventSource(url);
     const data = (event) => JSON.parse(event.data);
     const end = () => {
+      endedRuns.add(runId);
       watching = false;
       source.close();
       if (startButton) startButton.disabled = false;
@@ -219,7 +224,6 @@ if (livePanel && latestPanel && story) {
       end();
     });
     source.onerror = () => {
-      if (source.readyState === EventSource.CLOSED) return;
       fail("The live stream was interrupted. Reload the page to rejoin the run.", true);
       end();
     };
