@@ -207,8 +207,13 @@ def create_app(
         return HTTPException(status_code=exc.status_code, detail={"code": exc.code, "message": exc.message})
 
     @app.get("/health")
-    def health() -> dict[str, Any]:
-        return {"status": "ok", "read_only": store.read_only}
+    def health() -> JSONResponse:
+        # A 503 here is what lets an orchestrator stop routing to a replica whose database is gone or unreadable.
+        try:
+            store.ping()
+        except Exception:
+            return JSONResponse({"status": "unavailable", "read_only": store.read_only}, status_code=503)
+        return JSONResponse({"status": "ok", "read_only": store.read_only})
 
     def _live_view(presenter_cookie: str | None) -> dict[str, Any] | None:
         if live is None:

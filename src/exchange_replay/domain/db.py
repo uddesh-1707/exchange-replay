@@ -1219,6 +1219,14 @@ class ExchangeStore:
         finally:
             conn.close()
 
+    def ping(self) -> None:
+        """Raise when the database cannot be opened and read; readiness probes call this, not a case lookup."""
+        conn = self._connect()
+        try:
+            conn.execute("SELECT 1 FROM cases LIMIT 1").fetchall()
+        finally:
+            conn.close()
+
     def case_exists(self, case_id: str) -> bool:
         """Identifier-only lookup, so tracing a failed write never loads a case's history."""
         conn = self._connect()

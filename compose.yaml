@@ -15,7 +15,7 @@ services:
   # Local Arize Phoenix trace viewer: `docker compose --profile tracing up`. UI and OTLP/HTTP share port 6006,
   # bound to loopback only; traces are kept in the phoenix_data volume, not in Git.
   phoenix:
-    image: arizephoenix/phoenix:latest
+    image: arizephoenix/phoenix:23.3.0@sha256:73fa68ce4f8351c7dd51a94c0bae78ddad7ee9a8808c26041e7c6a8a3f489bfc
     profiles: ["tracing"]
     ports:
       - "127.0.0.1:6006:6006"
