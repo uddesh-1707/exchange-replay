@@ -1,0 +1,109 @@
+# Unit tests for alerts.yml, run with `promtool test rules`. Series are per minute.
+rule_files:
+  - alerts.yml
+evaluation_interval: 1m
+
+tests:
+  - name: one approved proposal in five blocked by drift fires the stale-block alert
+    interval: 1m
+    input_series:
+      - series: 'exchange_replay_proposals_approved_total'
+        values: '0+5x180'
+      - series: 'exchange_replay_stale_blocks_total'
+        values: '0+1x180'
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: ExchangeReplayStaleBlockRateHigh
+        exp_alerts: []
+      - eval_time: 120m
+        alertname: ExchangeReplayStaleBlockRateHigh
+        exp_alerts:
+          - exp_labels:
+              severity: ticket
+            exp_annotations:
+              summary: More than 10 percent of approved proposals were blocked at commit by stock or price drift.
+              runbook: docs/runbook.md#service-level-objectives
+
+  - name: two stale blocks in a hundred approvals stay under the threshold
+    interval: 1m
+    input_series:
+      - series: 'exchange_replay_proposals_approved_total'
+        values: '0+5x180'
+      - series: 'exchange_replay_stale_blocks_total'
+        values: '0+0.1x180'
+    alert_rule_test:
+      - eval_time: 120m
+        alertname: ExchangeReplayStaleBlockRateHigh
+        exp_alerts: []
+
+  - name: a few approvals are too few to judge the stale-block rate
+    interval: 1m
+    input_series:
+      - series: 'exchange_replay_proposals_approved_total'
+        values: '0+0.02x180'
+      - series: 'exchange_replay_stale_blocks_total'
+        values: '0+0.02x180'
+    alert_rule_test:
+      - eval_time: 120m
+        alertname: ExchangeReplayStaleBlockRateHigh
+        exp_alerts: []
+
+  - name: 90 percent of commits within 60 seconds breaches the latency SLO
+    interval: 1m
+    input_series:
+      - series: 'exchange_replay_approval_to_commit_seconds_count'
+        values: '0+10x180'
+      - series: 'exchange_replay_approval_to_commit_seconds_bucket{le="60.0"}'
+        values: '0+9x180'
+    alert_rule_test:
+      - eval_time: 120m
+        alertname: ExchangeReplayCommitLatencySLOBreach
+        exp_alerts:
+          - exp_labels:
+              severity: ticket
+            exp_annotations:
+              summary: Fewer than 99 percent of commits landed within 60 seconds of approval.
+              runbook: docs/runbook.md#service-level-objectives
+
+  - name: every commit within 60 seconds meets the latency SLO
+    interval: 1m
+    input_series:
+      - series: 'exchange_replay_approval_to_commit_seconds_count'
+        values: '0+10x180'
+      - series: 'exchange_replay_approval_to_commit_seconds_bucket{le="60.0"}'
+        values: '0+10x180'
+    alert_rule_test:
+      - eval_time: 120m
+        alertname: ExchangeReplayCommitLatencySLOBreach
+        exp_alerts: []
+
+  - name: one guard error pages
+    interval: 1m
+    input_series:
+      - series: 'exchange_replay_commit_outcomes_total{outcome="error",reason="forbidden_writer"}'
+        values: '0 0 0 1 1 1 1 1'
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: ExchangeReplayCommitErrors
+        exp_alerts:
+          - exp_labels:
+              severity: page
+            exp_annotations:
+              summary: A commit attempt failed with a guard error in the last 15 minutes.
+              runbook: docs/runbook.md#service-level-objectives
+
+  - name: a scrape target that stays down pages
+    interval: 1m
+    input_series:
+      - series: 'up{job="exchange-replay"}'
+        values: '1 1 0 0 0 0 0 0 0 0'
+    alert_rule_test:
+      - eval_time: 9m
+        alertname: ExchangeReplayMetricsDown
+        exp_alerts:
+          - exp_labels:
+              severity: page
+              job: exchange-replay
+            exp_annotations:
+              summary: Prometheus cannot scrape /metrics from Exchange Replay.
+              runbook: docs/runbook.md#service-level-objectives

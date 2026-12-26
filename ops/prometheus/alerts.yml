@@ -1,0 +1,67 @@
+# Alert rules for the SLOs in docs/runbook.md. Checked by `promtool check rules` and `promtool test rules`
+# (tests/test_prometheus_rules.py and the alerts job in CI). Thresholds here and in the runbook change together.
+groups:
+  - name: exchange-replay-slo
+    rules:
+      - record: exchange_replay:stale_block_ratio:1h
+        expr: |
+          sum(increase(exchange_replay_stale_blocks_total[1h]))
+            / sum(increase(exchange_replay_proposals_approved_total[1h]))
+      - record: exchange_replay:commit_within_60s_ratio:1h
+        expr: |
+          sum(increase(exchange_replay_approval_to_commit_seconds_bucket{le="60.0"}[1h]))
+            / sum(increase(exchange_replay_approval_to_commit_seconds_count[1h]))
+
+      - alert: ExchangeReplayStaleBlockRateHigh
+        # Under 10 percent of approved proposals may be blocked at commit by stock or price drift. Five approvals
+        # in the hour is the least that makes a ratio mean anything.
+        expr: |
+          exchange_replay:stale_block_ratio:1h > 0.10
+            and on() sum(increase(exchange_replay_proposals_approved_total[1h])) >= 5
+        for: 30m
+        labels:
+          severity: ticket
+        annotations:
+          summary: More than 10 percent of approved proposals were blocked at commit by stock or price drift.
+          runbook: docs/runbook.md#service-level-objectives
+
+      - alert: ExchangeReplayCommitLatencySLOBreach
+        # 99 percent of commits must land within 60 seconds of the supervisor's approval.
+        expr: |
+          exchange_replay:commit_within_60s_ratio:1h < 0.99
+            and on() sum(increase(exchange_replay_approval_to_commit_seconds_count[1h])) >= 5
+        for: 15m
+        labels:
+          severity: ticket
+        annotations:
+          summary: Fewer than 99 percent of commits landed within 60 seconds of approval.
+          runbook: docs/runbook.md#service-level-objectives
+
+      - alert: ExchangeReplayCommitErrors
+        # A commit that raises a guard error instead of returning a block means a caller or the store misbehaved.
+        expr: sum(increase(exchange_replay_commit_outcomes_total{outcome="error"}[15m])) > 0
+        labels:
+          severity: page
+        annotations:
+          summary: A commit attempt failed with a guard error in the last 15 minutes.
+          runbook: docs/runbook.md#service-level-objectives
+
+      - alert: ExchangeReplayToolLatencyHigh
+        # 95th percentile of an agent tool call over 1 second means the read path is slow, whatever the model does.
+        expr: |
+          histogram_quantile(0.95, sum by (le) (rate(exchange_replay_tool_call_seconds_bucket[10m]))) > 1
+        for: 10m
+        labels:
+          severity: ticket
+        annotations:
+          summary: The 95th percentile agent tool call took longer than 1 second.
+          runbook: docs/runbook.md#service-level-objectives
+
+      - alert: ExchangeReplayMetricsDown
+        expr: up{job="exchange-replay"} == 0
+        for: 5m
+        labels:
+          severity: page
+        annotations:
+          summary: Prometheus cannot scrape /metrics from Exchange Replay.
+          runbook: docs/runbook.md#service-level-objectives

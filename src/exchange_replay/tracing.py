@@ -17,6 +17,8 @@ from opentelemetry.sdk.trace.export import BatchSpanProcessor, SimpleSpanProcess
 from opentelemetry.sdk.util.instrumentation import InstrumentationScope
 from opentelemetry.trace import SpanContext, Status
 
+from exchange_replay.metrics import Metrics
+
 OTLP_ENDPOINT_ENV = "EXCHANGE_REPLAY_OTLP_ENDPOINT"
 PHOENIX_PROJECT = "exchange-replay"
 
@@ -71,6 +73,7 @@ class PersistentRedactedExporter(SpanExporter):
 
     def __init__(self, store: Any | None = None) -> None:
         self.store = store
+        self.metrics = getattr(store, "metrics", None) or Metrics()
         self._memory_spans: list[dict[str, Any]] = []
 
     def export(self, spans: Sequence[ReadableSpan]) -> SpanExportResult:
@@ -80,7 +83,7 @@ class PersistentRedactedExporter(SpanExporter):
             assert ctx is not None  # a finished span always has its own context
             parent = span.parent
             attrs = sanitize_attributes(dict(span.attributes or {}))
-            record = {
+            record: dict[str, Any] = {
                 "name": span.name,
                 "trace_id": format(ctx.trace_id, "032x"),
                 "span_id": format(ctx.span_id, "016x"),
@@ -89,6 +92,7 @@ class PersistentRedactedExporter(SpanExporter):
                 "attributes": attrs,
                 "status": span.status.status_code.name,
             }
+            self.metrics.span_finished(span.name, attrs, record["duration_ms"], record["status"])
             case_id = attrs.get("case_id")
             if self.store is not None:
                 if isinstance(case_id, str):

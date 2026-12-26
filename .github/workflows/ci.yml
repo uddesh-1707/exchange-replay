@@ -67,3 +67,18 @@ jobs:
         run: |
           coverage run -m pytest -q
           coverage report
+
+  alerts:
+    # promtool is a pinned release whose checksum is verified before it runs the rules and their unit tests.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install promtool
+        run: |
+          VERSION=3.5.0
+          curl -fsSLO "https://github.com/prometheus/prometheus/releases/download/v${VERSION}/prometheus-${VERSION}.linux-amd64.tar.gz"
+          echo "e811827af26d822afb09a4f28314f61b618b12cff5369835a67f674d8b46f39a  prometheus-${VERSION}.linux-amd64.tar.gz" | sha256sum -c -
+          tar -xzf "prometheus-${VERSION}.linux-amd64.tar.gz"
+          echo "$PWD/prometheus-${VERSION}.linux-amd64" >> "$GITHUB_PATH"
+      - run: promtool check rules ops/prometheus/alerts.yml
+      - run: cd ops/prometheus && promtool test rules alerts_test.yml

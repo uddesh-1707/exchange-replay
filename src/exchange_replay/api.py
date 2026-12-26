@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from fastapi import Cookie, FastAPI, Form, Header, HTTPException, Query, Request
-from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 from opentelemetry.trace import Status, StatusCode
 from pydantic import BaseModel
 
@@ -214,6 +214,17 @@ def create_app(
         except Exception:
             return JSONResponse({"status": "unavailable", "read_only": store.read_only}, status_code=503)
         return JSONResponse({"status": "ok", "read_only": store.read_only})
+
+    @app.get("/metrics")
+    def metrics(
+        x_capability_token: str | None = Header(default=None),
+        authorization: str | None = Header(default=None),
+    ) -> Response:
+        # A Prometheus scrape config can only send its credential as a bearer header, so accept that beside the
+        # capability header. Counts and tool names reveal case volume, so only the supervisor reads them.
+        bearer = authorization[7:] if authorization and authorization[:7].lower() == "bearer " else None
+        _require_principal(x_capability_token or bearer, {Role.SUPERVISOR})
+        return Response(store.metrics.render_prometheus(), media_type="text/plain; version=0.0.4; charset=utf-8")
 
     def _live_view(presenter_cookie: str | None) -> dict[str, Any] | None:
         if live is None:
