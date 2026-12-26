@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import re
-import sqlite3
 import threading
 import time
 from collections.abc import Sequence
@@ -13,14 +12,6 @@ POSTGRES_SCHEMES = ("postgresql://", "postgres://")
 
 # Both marker styles the store uses: positional ``?`` and the named ``:span_id`` of the trace batch insert.
 _NAMED = re.compile(r"(?<![:\w]):([A-Za-z_]\w*)")
-
-
-try:
-    from psycopg.errors import UniqueViolation
-
-    UNIQUE_VIOLATIONS: tuple[type[BaseException], ...] = (sqlite3.IntegrityError, UniqueViolation)
-except ImportError:  # SQLite-only installs have no driver
-    UNIQUE_VIOLATIONS = (sqlite3.IntegrityError,)
 
 
 def is_database_url(value: object) -> bool:

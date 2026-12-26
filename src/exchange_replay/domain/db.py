@@ -244,11 +244,19 @@ def iso_now(now: datetime | None = None) -> str:
     return (now or utc_now()).isoformat()
 
 
-class StockLostError(DomainGuardError):
+class _StockWaitRefusal(DomainGuardError):
+    """A refusal found after approval's stock locks were taken, stamped with the time it was found."""
+
+    def __init__(self, code: str, message: str, status_code: int, at: datetime) -> None:
+        super().__init__(code, message, status_code)
+        self.at = at
+
+
+class StockLostError(_StockWaitRefusal):
     """Approval found the replacement physically gone, as opposed to held by another approval."""
 
 
-class QuoteExpiredError(DomainGuardError):
+class QuoteExpiredError(_StockWaitRefusal):
     """The quote expired while approval waited for its stock locks."""
 
 
@@ -419,12 +427,13 @@ class ExchangeStore:
         ).fetchone()
         return int(row["held"])
 
-    def _reserve_stock(self, conn: Any, prop: Any, explicit_now: datetime | None) -> None:
+    def _reserve_stock(self, conn: Any, prop: Any, explicit_now: datetime | None) -> datetime:
         """Hold the proposal's units until it commits or expires; refuse when the unreserved stock cannot cover them.
 
         Every variant is locked before the clock is read, so a wait on another approval cannot leave a hold that is
         already past its expiry; ``explicit_now`` is a test's fixed clock. The whole quote is judged before any row is
-        written, and a unit that is gone for good (``StockLostError``) outranks one that is only held.
+        written, and a unit that is gone for good (``StockLostError``) outranks one that is only held. Returns the
+        time the hold was taken, which the approval records as its own, and refusals carry it as ``at``.
         """
         pairs = [ItemPair(**p) for p in json.loads(prop["item_pairs_json"])]
         needed: dict[str, int] = {}
@@ -438,7 +447,8 @@ class ExchangeStore:
         }
         now = explicit_now or utc_now()
         if datetime.fromisoformat(prop["expires_at"]) <= now:
-            raise QuoteExpiredError("proposal_expired", f"Proposal {prop['proposal_id']} expired while waiting for stock", 409)
+            raise QuoteExpiredError(
+                "proposal_expired", f"Proposal {prop['proposal_id']} expired while waiting for stock", 409, at=now)
         gone: str | None = None
         held_short: str | None = None
         for variant_id, variant in variants.items():
@@ -462,7 +472,7 @@ class ExchangeStore:
             elif int(variant["stock_qty"]) - self._held_by_others(conn, variant_id, prop["proposal_id"], now) < needed[variant_id]:
                 held_short = held_short or message
         if gone:
-            raise StockLostError("variant_unavailable", gone, 409)
+            raise StockLostError("variant_unavailable", gone, 409, at=now)
         if held_short:
             raise DomainGuardError("variant_unavailable", held_short, 409)
         for variant_id in variants:
@@ -474,6 +484,7 @@ class ExchangeStore:
                 (f"rsv_{uuid.uuid4().hex[:12]}", prop["proposal_id"], variant_id, needed[variant_id],
                  iso_now(now), prop["expires_at"]),
             )
+        return now
 
     def _close_quote(self, conn: Any, *, case_id: str, proposal_id: str, now: datetime, actor_role: Role,
                      event_type: str, reason: str) -> None:
@@ -543,6 +554,7 @@ class ExchangeStore:
                 raise DomainGuardError("empty_items", "At least one item pair is required", 400)
 
             seen_old_items: set[str] = set()
+            requested: dict[str, int] = {}
             authoritative_pairs: list[ItemPair] = []
             old_total = 0
             new_total = 0
@@ -575,7 +587,9 @@ class ExchangeStore:
                     raise DomainGuardError(
                         "variant_not_found", f"Variant {pair.new_item_id} not found", 404
                     )
-                if variant["available"] != 1:
+                requested[pair.new_item_id] = requested.get(pair.new_item_id, 0) + 1
+                # Physical stock only: units another approval holds can come back, so they are not counted here.
+                if variant["available"] != 1 or int(variant["stock_qty"]) < requested[pair.new_item_id]:
                     raise DomainGuardError(
                         "variant_unavailable",
                         f"Variant {pair.new_item_id} ({variant['title']}) is out of stock",
@@ -790,14 +804,17 @@ class ExchangeStore:
                 refusal: DomainGuardError | None = None
                 if decision == DecisionKind.SUPERVISOR_APPROVE:
                     try:
-                        self._reserve_stock(conn, prop, now)
+                        # Everything the approval writes carries the time the hold was taken, after the lock wait.
+                        current_time = self._reserve_stock(conn, prop, now)
                     except StockLostError as lost:
+                        current_time = lost.at
                         # A unit that is gone for good never returns to this quote, so the quote is closed for a new plan;
                         # a unit that another approval merely holds can free up, so that refusal leaves the quote retryable.
                         refusal = lost
                         self._close_quote(conn, case_id=case_id, proposal_id=proposal_id, now=current_time,
                                           actor_role=actor_role, event_type="proposal_stock_lost", reason=str(lost))
                     except QuoteExpiredError as late:
+                        current_time = late.at
                         refusal = late
                         self._close_quote(conn, case_id=case_id, proposal_id=proposal_id, now=current_time,
                                           actor_role=actor_role, event_type="proposal_expired",
