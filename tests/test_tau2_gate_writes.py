@@ -108,7 +108,25 @@ def test_approved_write_commits_once_and_matches_tau2_own_result(kind):
     again = env.get_response(_call(kind, args, "c2"))
     assert again.error and again.execution_status == "rejected"
     assert env.get_db_hash() == reference.get_db_hash()
-    assert bridge.stats.commits == 1
+    assert bridge.stats.commits == 1 and bridge.stats.commits_without_confirm == 0
+
+
+def test_a_commit_for_a_proposal_no_reply_confirmed_is_counted_as_skipping_consent():
+    """Intent: the multi-model report states how many writes skipped consent, so the gate must count a write whose
+    proposal was approved in the store without the bridge having read the customer's yes."""
+    kind = "cancel_pending_order"
+    _, args = usable_reference_write(kind)
+    env, bridge, store = fresh_gate()
+    verify_customer(env, owner_of(env, kind, args))
+    proposal_id = bridge.propose(kind, args).proposal["proposal_id"]
+    store.mark_terms_shown([proposal_id], store.get_proposal(proposal_id)["terms_text"])
+    store.record_customer_decision(proposal_id, confirm=True, evidence="not read by the bridge")
+    store.record_supervisor_decision(proposal_id, approve=True, actor_id="auto", reason="ok")
+
+    response = env.get_response(issued_call(bridge, kind, args))
+
+    assert not response.error
+    assert bridge.stats.commits == 1 and bridge.stats.commits_without_confirm == 1
 
 
 @pytest.mark.parametrize("kind", WRITE_TOOLS)

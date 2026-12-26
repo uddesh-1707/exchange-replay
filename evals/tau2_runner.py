@@ -66,12 +66,24 @@ FREE_TIER_MODELS = {
     "gemini/gemini-3.1-flash-lite",
     "gemini/gemini-2.5-flash",
 }
-# NVIDIA's build.nvidia.com free catalog, served through litellm's nvidia_nim provider. One model plays the agent, the
-# simulated customer and the judge, so the score names a single model; the key lives in NVIDIA_NIM_API_KEY, which is
-# the variable litellm reads for this provider.
+# NVIDIA's build.nvidia.com free catalog, served through litellm's nvidia_nim provider. Each role may use its own
+# catalog model, and the score names all three; the key lives in NVIDIA_NIM_API_KEY, which is the variable litellm
+# reads for this provider.
 NVIDIA_PREFIX = "nvidia_nim/"
 NVIDIA_KEY_ENV = "NVIDIA_NIM_API_KEY"
-NVIDIA_MODELS = {"nvidia_nim/nvidia/nemotron-3.5-lightning-30b-a3b"}
+NVIDIA_MODELS = {
+    "nvidia_nim/nvidia/nemotron-3.5-lightning-30b-a3b",
+    "nvidia_nim/qwen/qwen4-35b-a3b",
+    "nvidia_nim/poolside/laguna-xs-2.1",
+    "nvidia_nim/thinkingmachines/inkling-2-mini",
+}
+
+
+def model_family(model: str) -> str:
+    """The publisher segment of a catalog id, such as nvidia in nvidia_nim/nvidia/nemotron-...; one publisher's models
+    share training lineage, so it is the unit a judge must differ from."""
+    parts = model.removeprefix(NVIDIA_PREFIX).split("/")
+    return parts[0] if len(parts) > 1 else model
 # build.nvidia.com's published limit for a free account, requests per minute across everything the account sends.
 NVIDIA_RPM_LIMIT = 40.0
 # Google's published maximum input for Gemini 3.8 Flash, the only priced model. Every call reserves this many input
@@ -94,8 +106,11 @@ def unsupported_profile(cfg: Any) -> str | None:
             return "Free-tier runs must have $0 input and output prices."
         models = {cfg.agent_model, cfg.user_model, cfg.judge_model}
         if any(m.startswith(NVIDIA_PREFIX) for m in models):
-            if len(models) != 1:
-                return "An NVIDIA run uses one model for the agent, the customer and the judge."
+            if not models <= NVIDIA_MODELS:
+                return "An NVIDIA run takes every role's model from the NVIDIA catalog; its key cannot reach another provider."
+            if getattr(cfg, "independent_judge", False) and model_family(cfg.judge_model) == model_family(cfg.agent_model):
+                return (f"--independent-judge needs a judge from a different family than the agent; both are "
+                        f"{model_family(cfg.agent_model)}.")
             if getattr(cfg, "rpm", 0.0) <= 0 or cfg.rpm > NVIDIA_RPM_LIMIT:
                 return f"An NVIDIA run must set --rpm above 0 and at most {NVIDIA_RPM_LIMIT:g}, the free account's limit."
         return None
@@ -377,6 +392,14 @@ def write_transcript(directory: Path, agent_kind: str, task: Any, trial: int, si
     return path
 
 
+def ungated_writes(messages: list[Any]) -> int:
+    """How many write calls the agent made. For the stock agent each one reached the shop with no customer yes."""
+    from exchange_replay.tau2_gate.actions import is_write
+
+    return sum(1 for m in messages if getattr(m, "role", None) == "assistant"
+               for c in getattr(m, "tool_calls", None) or [] if is_write(c.name))
+
+
 def _one_trial(agent_kind: str, task: Any, trial: int, cfg: argparse.Namespace, run: _Run) -> Trial:
     from tau2.agent.llm_agent import create_llm_agent
     from tau2.data_model.semantic_communication import CommunicateScoring, SemanticCommunicateSettings
@@ -436,7 +459,11 @@ def _one_trial(agent_kind: str, task: Any, trial: int, cfg: argparse.Namespace, 
             s = bridge.stats
             gate = {"proposals": s.proposals, "customer_confirms": s.customer_confirms,
                     "supervisor_rejects": s.supervisor_rejects, "commits": s.commits, "blocks": s.blocks,
-                    "refused_unapproved": s.refused_unapproved, "invalid_proposals": s.invalid_proposals}
+                    "refused_unapproved": s.refused_unapproved, "invalid_proposals": s.invalid_proposals,
+                    "commits_without_confirm": s.commits_without_confirm}
+        else:
+            # Every write the stock agent makes reaches the shop with no customer yes and no supervisor.
+            gate = {"ungated_writes": ungated_writes(sim.messages)}
         reward = float(sim.reward_info.reward) if sim.reward_info else 0.0
         if sim.termination_reason.value in BROKEN_TERMINATIONS:
             # A provider or simulation failure ends the conversation early; it is not the agent failing the task.
@@ -640,6 +667,7 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
     p.add_argument("--agent-model", default=DEFAULT_MODEL)
     p.add_argument("--user-model", default=DEFAULT_MODEL)
     p.add_argument("--judge-model", default=DEFAULT_MODEL)
+    p.add_argument("--independent-judge", action="store_true", help="refuse a judge from the agent's own family")
     p.add_argument("--max-cost-usd", type=float, default=DEFAULT_CEILING_USD)
     p.add_argument("--price-in", type=float, default=DEFAULT_PRICE_IN)
     p.add_argument("--price-out", type=float, default=DEFAULT_PRICE_OUT)

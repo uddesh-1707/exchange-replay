@@ -249,6 +249,9 @@ python -m evals.tau2_runner --live --spend-approval REF --extra-trials-approval 
 - `--state-file` saves each finished conversation, so a stopped run resumes without repeating them.
 - `--transcripts-dir` writes one JSON per conversation. Keep it with the state file and out of git.
 - Without `--live` and `--spend-approval`, the runner prints NOT RUN and calls no model.
+- Each role may use its own NVIDIA catalog model (all three must come from the allowlist in `evals/tau2_runner.py`). `--independent-judge` refuses a judge from the agent's own family.
+
+To compare several agent models against one customer and one outside judge, put the models in `evals/tau2_benchmark_plan.json` and run `python -m evals.tau2_benchmark --plan evals/tau2_benchmark_plan.json --runs RUNS --spend-approval REF --extra-trials-approval REF --report evals/tau2_report.md`. It runs one model after another, saves after every conversation so the same command resumes, and rewrites only the multi-model section of the report: scores, the gate's cost with paired bootstrap intervals over tasks, and writes that skipped consent.
 
 NVIDIA's terms allow testing and evaluation, not production use, and NVIDIA may use the prompts.
 
