@@ -105,7 +105,7 @@ class PersistentRedactedExporter(SpanExporter):
                     ))
             else:
                 self._memory_spans.append(record)
-        if batch:
+        if batch and self.store is not None:
             self.store.record_trace_spans(batch)
         return SpanExportResult.SUCCESS
 
