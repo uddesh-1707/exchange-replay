@@ -29,6 +29,10 @@ class DemoFaultAdapter:
                 403,
             )
         with self.store._tx(immediate=True) as conn:
+            if case_id:
+                # Case first, like approval and commit: the audit row below takes a lock on the case, and taking it
+                # after the variant lock would deadlock with a commit that holds the case and waits for the variant.
+                self.store._lock_case(conn, case_id)
             row = conn.execute(
                 "SELECT * FROM catalog_variants WHERE variant_id = ?", (variant_id,)
             ).fetchone()

@@ -1,4 +1,4 @@
-"""Seed a pinned tau2-bench retail task into the SQLite store."""
+"""Seed a pinned tau2-bench retail task into the store (SQLite or Postgres)."""
 
 from __future__ import annotations
 
@@ -7,6 +7,8 @@ from typing import Any
 
 from exchange_replay.domain.db import DEFAULT_STOCK_QTY, ExchangeStore, iso_now
 from exchange_replay.domain.models import CaseStatus
+
+SEED_LOCK_KEY = 5_201_704_402
 
 
 def _titled(name: str, options: dict[str, Any]) -> str:
@@ -23,6 +25,9 @@ def seed_pinned_case(store: ExchangeStore, source: dict[str, Any], *, case_id: s
     customer = source["customer"]
     now = iso_now()
     with store._tx(immediate=True) as conn:
+        if store.postgres:
+            # Two apps booting together would both find no case and then collide on the customer row.
+            conn.execute("SELECT pg_advisory_xact_lock(?)", (SEED_LOCK_KEY,))
         if conn.execute("SELECT 1 FROM cases WHERE case_id = ?", (case_id,)).fetchone() is not None:
             return
         conn.execute(

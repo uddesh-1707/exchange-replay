@@ -49,5 +49,5 @@ CASE0_PREFERENCES: dict[str, Any] = {
 
 
 def seed_case0(store: ExchangeStore) -> None:
-    """Idempotently seed pinned retail train case 0 into the SQLite store."""
+    """Idempotently seed pinned retail train case 0 into the store (SQLite or Postgres)."""
     seed_pinned_case(store, _SOURCE, case_id=CASE0_ID, order_id=CASE0_ORDER_ID)

@@ -80,10 +80,13 @@ def _race(url_or_path: str | Path, stock: int) -> dict[str, Any]:
             conn = store._connect()
             try:
                 sold = conn.execute("SELECT COUNT(*) AS n FROM receipts WHERE case_id LIKE ?", (f"case_r{r}c%",)).fetchone()["n"]
-                # The unit is restocked for the next round only after this round's sales were counted.
-                oversells += max(0, sold - stock)
+                left = conn.execute("SELECT stock_qty FROM catalog_variants WHERE variant_id = ?", (NEW_VARIANT,)).fetchone()["stock_qty"]
             finally:
                 conn.close()
+            # Checked before the restock below, from what was persisted: every unit sold exactly once, none left over or below zero.
+            oversells += max(0, sold - stock)
+            assert sold == min(stock, CLIENTS), f"round {r}: {sold} receipts for {stock} units"
+            assert left == stock - sold, f"round {r}: {left} units left after {sold} sales of {stock}"
             with store._tx(immediate=True) as conn:
                 conn.execute("UPDATE catalog_variants SET stock_qty = ?, available = 1 WHERE variant_id = ?", (stock, NEW_VARIANT))
     elapsed = time.perf_counter() - started

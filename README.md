@@ -207,14 +207,14 @@ The page's **Live** button is separate from that driver. It runs one case-`0` ru
 
 ### Postgres backend
 
-SQLite stays the default and is what the public demo sandboxes use. Set `EXCHANGE_REPLAY_DATABASE_URL` to run the order store on Postgres (`pip install -e ".[postgres]"`); the app applies the Alembic migrations in `src/exchange_replay/pg_migrations` at start. The commit re-checks order version, terms hash, both approvals, stock and price in one transaction with `SELECT ... FOR UPDATE` row locks. A supervisor approval writes a `stock_reservations` row that holds the units until the proposal commits or expires, so the last unit is never promised twice; the same reservations run on SQLite. LangGraph checkpoints stay in a SQLite file under the data directory.
+SQLite stays the default and is what the public demo sandboxes use. Set `EXCHANGE_REPLAY_DATABASE_URL` to run the order store on Postgres (`pip install -e ".[postgres]"`); the app applies the Alembic migrations in `src/exchange_replay/pg_migrations` at start. The commit re-checks order version, terms hash, both approvals, stock and price in one transaction with `SELECT ... FOR UPDATE` row locks. A supervisor approval writes a `stock_reservations` row that holds the units until the proposal commits or expires, so the last unit is never promised twice; the same reservations run on SQLite. An approval that finds the replacement physically gone closes that quote so the case is replanned; one refused only because another approval holds the units can be retried. LangGraph checkpoints stay in a SQLite file under the data directory.
 
 ```bash
-EXCHANGE_REPLAY_PG_PASSWORD=choose-one docker compose --profile postgres up -d postgres
+EXCHANGE_REPLAY_PG_PASSWORD=choose-one docker compose --profile postgres up -d --wait postgres   # returns once Postgres accepts TCP
 EXCHANGE_REPLAY_DATABASE_URL=postgresql://exchange:choose-one@127.0.0.1:5432/exchange uvicorn exchange_replay.api:app
 ```
 
-The tests run the store tests and the approval state machine on both backends, starting a Postgres container from the digest in `compose.yaml`; without Docker the Postgres cases skip with the reason. `LOAD_CLIENTS=64 LOAD_ROUNDS=10 pytest tests/test_stock_load.py -s` races that many clients for the last unit and prints commits per second and oversells (always 0).
+Set `EXCHANGE_REPLAY_PG_PORT` when host port 5432 is taken, and use that port in the URL. The tests run the store tests and the approval state machine on both backends, starting a Postgres container from the digest in `compose.yaml`; without Docker the Postgres cases skip with the reason. `LOAD_CLIENTS=64 LOAD_ROUNDS=10 pytest tests/test_stock_load.py -s` races that many clients for the last unit and prints commits per second and oversells (always 0).
 
 ### Trace debugging
 

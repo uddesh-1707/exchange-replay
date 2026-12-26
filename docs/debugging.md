@@ -18,7 +18,7 @@ Open a case in the supervisor queue and look at the Trace Timeline above the aud
 
 Bars share one scale, so equal durations draw equal bars. The "slowest step" flag goes to the longest row that has no child rows, so a row that has child rows, such as `agent.gather_facts` once it has opened a tool call, is never eligible. A gather phase that stops at the tool budget before opening a child span has no children and can carry the flag. A failed or blocked step is shaded with its reason when one was recorded, for example a stale proposal version or a changed stock count; a span that ended in an error with no recorded reason shows only a generic "error" flag.
 
-To see the same spans in Phoenix, follow the Trace debugging steps in the README. Phoenix only receives spans created after the app starts with the endpoint set; spans already stored in SQLite are not sent to it later.
+To see the same spans in Phoenix, follow the Trace debugging steps in the README. Phoenix only receives spans created after the app starts with the endpoint set; spans already stored (in SQLite, or in Postgres when `EXCHANGE_REPLAY_DATABASE_URL` is set) are not sent to it later.
 
 ## Entries
 

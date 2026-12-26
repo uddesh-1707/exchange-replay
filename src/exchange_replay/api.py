@@ -80,7 +80,7 @@ def create_app(
     mount_live_routes: bool = True,
     demo_routes: bool | None = None,
 ) -> FastAPI:
-    """Create a FastAPI app backed by SQLite store, LangGraph checkpoint runner, and OTEL tracing.
+    """Create a FastAPI app backed by the SQLite store (or Postgres when EXCHANGE_REPLAY_DATABASE_URL is set), LangGraph checkpoint runner, and OTEL tracing.
 
     ``principal_tokens`` replaces the environment's capability tokens; ``public_demo`` draws the
     hosted replay's banner and role buttons in place of the token field. ``live`` is the shared live-run

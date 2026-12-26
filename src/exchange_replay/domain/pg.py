@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import sqlite3
 import threading
 import time
 from collections.abc import Sequence
@@ -12,6 +13,14 @@ POSTGRES_SCHEMES = ("postgresql://", "postgres://")
 
 # Both marker styles the store uses: positional ``?`` and the named ``:span_id`` of the trace batch insert.
 _NAMED = re.compile(r"(?<![:\w]):([A-Za-z_]\w*)")
+
+
+try:
+    from psycopg.errors import UniqueViolation
+
+    UNIQUE_VIOLATIONS: tuple[type[BaseException], ...] = (sqlite3.IntegrityError, UniqueViolation)
+except ImportError:  # SQLite-only installs have no driver
+    UNIQUE_VIOLATIONS = (sqlite3.IntegrityError,)
 
 
 def is_database_url(value: object) -> bool:
@@ -34,13 +43,13 @@ _pools: dict[tuple[str, bool], list[tuple[Any, float]]] = {}
 _pools_lock = threading.Lock()
 
 
-def _acquire(url: str, read_only: bool) -> Any:
+def _acquire(url: str, read_only: bool, fresh: bool = False) -> Any:
     import psycopg
     from psycopg.pq import TransactionStatus
     from psycopg.rows import dict_row
 
     key = (url, read_only)
-    while True:
+    while not fresh:
         with _pools_lock:
             idle = _pools.get(key)
             entry = idle.pop() if idle else None
@@ -53,7 +62,9 @@ def _acquire(url: str, read_only: bool) -> Any:
         _discard(conn)
     conn = psycopg.connect(url, autocommit=True, row_factory=dict_row)
     if read_only:
-        conn.read_only = True
+        # The server enforces it: psycopg's read_only flag only shapes transactions the driver starts, and this
+        # adapter starts its own with BEGIN.
+        conn.execute("SET default_transaction_read_only = on")
     return conn
 
 
@@ -94,9 +105,10 @@ class PgConnection:
     the connection back to a small idle pool.
     """
 
-    def __init__(self, url: str, *, read_only: bool = False) -> None:
-        self._url, self._read_only = url, read_only
-        self._conn: Any = _acquire(url, read_only)
+    def __init__(self, url: str, *, read_only: bool = False, dedicated: bool = False) -> None:
+        """``dedicated`` opens a connection outside the pool that ``close`` really closes, for session state."""
+        self._url, self._read_only, self._dedicated = url, read_only, dedicated
+        self._conn: Any = _acquire(url, read_only, fresh=dedicated)
 
     def execute(self, sql: str, params: Sequence[Any] | None = None) -> Any:
         return self._conn.execute(translate(sql), params)
@@ -108,4 +120,7 @@ class PgConnection:
     def close(self) -> None:
         if self._conn is not None:
             conn, self._conn = self._conn, None
-            _release(self._url, self._read_only, conn)
+            if self._dedicated:
+                _discard(conn)
+            else:
+                _release(self._url, self._read_only, conn)

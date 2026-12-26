@@ -17,6 +17,7 @@ from langgraph.types import Command, interrupt
 
 from exchange_replay.domain.db import ExchangeStore
 from exchange_replay.domain.models import CaseStatus, DomainGuardError, ItemPair, ProposalStatus, Role
+from exchange_replay.domain.pg import PgConnection
 from exchange_replay.mcp_server import ReadOnlyMCPClient
 from exchange_replay.tracing import TraceManager
 
@@ -481,17 +482,13 @@ class ExchangeWorkflowRunner:
         """
         safe = hashlib.sha256(case_id.encode()).hexdigest()[:16]
         if self.store.postgres:
-            # A session advisory lock on its own connection; a crashed process drops its session and with it the lock.
+            # A session advisory lock on a connection outside the pool: closing it ends the session and with it the
+            # lock, so a failed unlock can never leave a held lock on a connection another caller borrows.
             key = int(safe, 16) & 0x7FFFFFFFFFFFFFFF
-            lock_conn = self.store._connect()
+            lock_conn = PgConnection(self.store.db_path, dedicated=True)
             try:
                 claimed = lock_conn.execute("SELECT pg_try_advisory_lock(?) AS ok", (key,)).fetchone()["ok"]
-                try:
-                    yield bool(claimed)
-                finally:
-                    # The connection returns to the store's pool, so the lock must not outlive this run with it.
-                    if claimed:
-                        lock_conn.execute("SELECT pg_advisory_unlock(?)", (key,))
+                yield bool(claimed)
             finally:
                 lock_conn.close()
             return
