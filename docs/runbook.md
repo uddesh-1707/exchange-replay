@@ -28,10 +28,35 @@ In read-only mode:
 
 ## What to Measure in a Pilot
 
-- **Stale-block rate**: fraction of approved proposals blocked at commit due to inventory or price drift.
+- **Stale-block rate**: fraction of approved proposals blocked at commit due to inventory or price drift. Exported as a metric; see Service Level Objectives.
 - **Supervisor touches per completed exchange**: baseline 1 touch; 2 touches when a stale-approval recovery occurs.
 - **Appropriate escalation rate**: requests that need a human (returns, cancellation reversals, refund routing) sent to `manual_handoff`. The evaluation measures it on three tau2 transfer tasks.
 - **Unnecessary escalation rate**: cases sent to `manual_handoff` where valid in-stock alternatives existed.
+
+## Service Level Objectives
+
+`GET /metrics` serves Prometheus text and needs the supervisor token, in `X-Capability-Token` or as `Authorization: Bearer` (what a Prometheus `authorization` block sends). Counts live in the server's memory and restart at zero; Prometheus treats that as a counter reset. `ops/prometheus/prometheus.yml` is a scrape example and `ops/prometheus/alerts.yml` holds the alert rules.
+
+| Metric | Type | Meaning |
+| --- | --- | --- |
+| `exchange_replay_proposals_approved_total` | counter | Supervisor approvals recorded (the stale-block denominator) |
+| `exchange_replay_stale_blocks_total` | counter | Approved proposals blocked at commit with `variant_unavailable`, `variant_price_changed` or `quote_mismatch` |
+| `exchange_replay_commit_outcomes_total{outcome,reason}` | counter | Commit attempts: `committed`, `replayed` (idempotent retry), `blocked` or `error`, with the block or guard code |
+| `exchange_replay_approval_to_commit_seconds` | histogram | Supervisor approval to successful commit; a retry adds no sample |
+| `exchange_replay_model_step_tokens{direction}` | histogram | Input and output tokens of one `model.call`; empty under the no-key driver, which makes no model call |
+| `exchange_replay_tool_call_seconds{tool,outcome}` | histogram | Duration of one agent `mcp.*` tool call |
+
+Targets, each alerting from `ops/prometheus/alerts.yml`:
+
+- **Commit latency:** 99 percent of commits land within 60 seconds of the supervisor's approval, over a rolling hour with at least 5 commits (`ExchangeReplayCommitLatencySLOBreach`, ticket after 15 minutes).
+- **Stale-block rate:** under 10 percent of approved proposals blocked by drift, over a rolling hour with at least 5 approvals (`ExchangeReplayStaleBlockRateHigh`, ticket after 30 minutes).
+- **Commit errors:** none; a guard error means a caller or the store misbehaved (`ExchangeReplayCommitErrors`, page).
+- **Tool latency:** 95th percentile of an agent tool call under 1 second (`ExchangeReplayToolLatencyHigh`, ticket after 10 minutes).
+- **Scrape health:** `/metrics` answers (`ExchangeReplayMetricsDown`, page after 5 minutes).
+
+These targets are starting points chosen before any pilot data, not measurements. A no-key replay of case 0 (stale V1 blocked, then V2 committed) recorded 2 approvals, 1 stale block (a 50 percent rate on two proposals) and one commit 0.19 seconds after approval. With a person approving, that latency is the person's wait, so tune the 60 second bound from pilot data. Nothing here measures supervisor triage time saved, and no such saving is claimed.
+
+Check the rules with `promtool check rules alerts.yml` and `promtool test rules alerts_test.yml` from `ops/prometheus`. CI runs both; `tests/test_prometheus_rules.py` runs them when `promtool` is on the path or named in `PROMTOOL`.
 
 ## Public Demo Hosting
 

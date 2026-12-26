@@ -23,6 +23,7 @@ from exchange_replay.domain.models import (
     Role,
     compute_terms_hash,
 )
+from exchange_replay.metrics import Metrics
 
 POLICY_VERSION = "retail-v1"
 DEFAULT_PROPOSAL_TTL_SECONDS = 900
@@ -231,6 +232,7 @@ class ExchangeStore:
     def __init__(self, db_path: str | Path, read_only: bool = False) -> None:
         self.db_path = str(db_path)
         self.read_only = read_only
+        self.metrics = Metrics()
         if self.read_only:
             if not Path(self.db_path).exists():
                 raise ReadOnlyModeError(f"Read-only mode requires an existing database at {self.db_path}")
@@ -749,11 +751,41 @@ class ExchangeStore:
                 ).fetchone()
                 result = self._proposal_to_dict(updated)
 
+        if decision == DecisionKind.SUPERVISOR_APPROVE and result["status"] == ProposalStatus.APPROVED:
+            self.metrics.proposal_approved()
         if expired_error is not None:
             raise expired_error
         return result
 
-    def commit_exchange(
+    def commit_exchange(self, **kwargs: Any) -> CommitResult:
+        """Run the commit, then count it after its transaction ended, so a rolled-back attempt is no outcome."""
+        try:
+            result = self._commit_exchange(**kwargs)
+        except DomainGuardError as exc:
+            self.metrics.commit_attempt("error", exc.code)
+            raise
+        if result.committed and not result.idempotent_replay:
+            self.metrics.commit_attempt("committed", "", self._approval_age_seconds(result, kwargs.get("now")))
+        elif result.committed:
+            self.metrics.commit_attempt("replayed", "")
+        else:
+            self.metrics.commit_attempt("blocked", str(result.details.get("reason_code", "")))
+        return result
+
+    def _approval_age_seconds(self, result: CommitResult, now: datetime | None) -> float | None:
+        if result.receipt is None:
+            return None
+        with self._tx() as conn:
+            row = conn.execute(
+                "SELECT d.created_at FROM approval_decisions d JOIN receipts r ON r.proposal_id = d.proposal_id "
+                "WHERE r.receipt_id = ? AND d.decision = ?",
+                (result.receipt.receipt_id, DecisionKind.SUPERVISOR_APPROVE),
+            ).fetchone()
+        if row is None:
+            return None
+        return ((now or utc_now()) - datetime.fromisoformat(row["created_at"])).total_seconds()
+
+    def _commit_exchange(
         self,
         *,
         case_id: str,
