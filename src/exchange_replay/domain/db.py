@@ -23,7 +23,7 @@ from exchange_replay.domain.models import (
     Role,
     compute_terms_hash,
 )
-from exchange_replay.domain.pg import UNIQUE_VIOLATIONS, PgConnection, is_database_url
+from exchange_replay.domain.pg import PgConnection, is_database_url
 from exchange_replay.metrics import Metrics
 from exchange_replay.pg_migrations import upgrade_to_head
 
@@ -248,6 +248,10 @@ class StockLostError(DomainGuardError):
     """Approval found the replacement physically gone, as opposed to held by another approval."""
 
 
+class QuoteExpiredError(DomainGuardError):
+    """The quote expired while approval waited for its stock locks."""
+
+
 class ExchangeStore:
     """Authoritative store for orders, proposals, approvals, receipts, audits, and traces.
 
@@ -418,20 +422,26 @@ class ExchangeStore:
     def _reserve_stock(self, conn: Any, prop: Any, explicit_now: datetime | None) -> None:
         """Hold the proposal's units until it commits or expires; refuse when the unreserved stock cannot cover them.
 
-        The clock is read after each variant lock, so a wait on another approval cannot leave a hold that is already
-        past its expiry; ``explicit_now`` is a test's fixed clock.
+        Every variant is locked before the clock is read, so a wait on another approval cannot leave a hold that is
+        already past its expiry; ``explicit_now`` is a test's fixed clock. The whole quote is judged before any row is
+        written, and a unit that is gone for good (``StockLostError``) outranks one that is only held.
         """
         pairs = [ItemPair(**p) for p in json.loads(prop["item_pairs_json"])]
         needed: dict[str, int] = {}
         for pair in pairs:
             needed[pair.new_item_id] = needed.get(pair.new_item_id, 0) + 1
-        for variant_id in sorted(needed):
-            variant = conn.execute(
+        variants = {
+            variant_id: conn.execute(
                 "SELECT * FROM catalog_variants WHERE variant_id = ?" + self._fu, (variant_id,)
             ).fetchone()
-            now = explicit_now or utc_now()
-            if datetime.fromisoformat(prop["expires_at"]) <= now:
-                raise DomainGuardError("proposal_expired", f"Proposal {prop['proposal_id']} expired while waiting for stock", 409)
+            for variant_id in sorted(needed)
+        }
+        now = explicit_now or utc_now()
+        if datetime.fromisoformat(prop["expires_at"]) <= now:
+            raise QuoteExpiredError("proposal_expired", f"Proposal {prop['proposal_id']} expired while waiting for stock", 409)
+        gone: str | None = None
+        held_short: str | None = None
+        for variant_id, variant in variants.items():
             # Rows that no longer hold units are closed under the variant lock, so the sum below counts live holds only.
             conn.execute(
                 "UPDATE stock_reservations SET status = 'expired' WHERE variant_id = ? AND status = 'active' AND expires_at <= ?",
@@ -445,14 +455,17 @@ class ExchangeStore:
                 """,
                 (variant_id, ProposalStatus.APPROVED),
             )
-            held = self._held_by_others(conn, variant_id, prop["proposal_id"], now) if variant else 0
-            lost = variant is None or variant["available"] != 1 or int(variant["stock_qty"]) < needed[variant_id]
-            if lost or int(variant["stock_qty"]) - held < needed[variant_id]:
-                title = variant["title"] if variant else variant_id
-                message = f"Replacement variant {variant_id} ({title}) has no unreserved stock left to approve"
-                if lost:
-                    raise StockLostError("variant_unavailable", message, 409)
-                raise DomainGuardError("variant_unavailable", message, 409)
+            message = (f"Replacement variant {variant_id} ({variant['title'] if variant else variant_id}) "
+                       "has no unreserved stock left to approve")
+            if variant is None or variant["available"] != 1 or int(variant["stock_qty"]) < needed[variant_id]:
+                gone = gone or message
+            elif int(variant["stock_qty"]) - self._held_by_others(conn, variant_id, prop["proposal_id"], now) < needed[variant_id]:
+                held_short = held_short or message
+        if gone:
+            raise StockLostError("variant_unavailable", gone, 409)
+        if held_short:
+            raise DomainGuardError("variant_unavailable", held_short, 409)
+        for variant_id in variants:
             conn.execute(
                 """
                 INSERT INTO stock_reservations (reservation_id, proposal_id, variant_id, qty, status, created_at, expires_at)
@@ -461,6 +474,18 @@ class ExchangeStore:
                 (f"rsv_{uuid.uuid4().hex[:12]}", prop["proposal_id"], variant_id, needed[variant_id],
                  iso_now(now), prop["expires_at"]),
             )
+
+    def _close_quote(self, conn: Any, *, case_id: str, proposal_id: str, now: datetime, actor_role: Role,
+                     event_type: str, reason: str) -> None:
+        """Expire a quote that can no longer be decided: free its holds and send the case back for a new plan."""
+        conn.execute("UPDATE stock_reservations SET status = 'released' WHERE proposal_id = ? AND status = 'active'", (proposal_id,))
+        conn.execute("UPDATE proposals SET status = ? WHERE proposal_id = ?", (ProposalStatus.EXPIRED, proposal_id))
+        conn.execute(
+            "UPDATE cases SET status = ?, updated_at = ? WHERE case_id = ? AND status NOT IN (?, ?)",
+            (CaseStatus.NEEDS_NEW_CONFIRMATION, iso_now(now), case_id, CaseStatus.COMPLETED, CaseStatus.MANUAL_HANDOFF),
+        )
+        self._audit(conn, case_id=case_id, proposal_id=proposal_id, event_type=event_type,
+                    actor_role=actor_role, reason=reason, now=now)
 
     def create_proposal(
         self,
@@ -733,29 +758,8 @@ class ExchangeStore:
                 )
 
             if datetime.fromisoformat(prop["expires_at"]) <= current_time:
-                conn.execute(
-                    "UPDATE proposals SET status = ? WHERE proposal_id = ?",
-                    (ProposalStatus.EXPIRED, proposal_id),
-                )
-                conn.execute(
-                    "UPDATE cases SET status = ?, updated_at = ? WHERE case_id = ? AND status NOT IN (?, ?)",
-                    (
-                        CaseStatus.NEEDS_NEW_CONFIRMATION,
-                        iso_now(current_time),
-                        case_id,
-                        CaseStatus.COMPLETED,
-                        CaseStatus.MANUAL_HANDOFF,
-                    ),
-                )
-                self._audit(
-                    conn,
-                    case_id=case_id,
-                    proposal_id=proposal_id,
-                    event_type="proposal_expired",
-                    actor_role=actor_role,
-                    reason="Proposal expired before decision",
-                    now=current_time,
-                )
+                self._close_quote(conn, case_id=case_id, proposal_id=proposal_id, now=current_time, actor_role=actor_role,
+                                  event_type="proposal_expired", reason="Proposal expired before decision")
                 expired_error = DomainGuardError("proposal_expired", f"Proposal {proposal_id} has expired", 409)
             else:
                 if decision in (DecisionKind.SUPERVISOR_APPROVE, DecisionKind.SUPERVISOR_REJECT):
@@ -781,25 +785,46 @@ class ExchangeStore:
                         409,
                     )
 
-                conn.execute(
-                    """
-                    INSERT INTO approval_decisions (
-                        decision_id, proposal_id, proposal_version, terms_hash,
-                        case_id, actor_role, actor_id, decision, consumed, created_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
-                    """,
-                    (
-                        f"dec_{uuid.uuid4().hex[:12]}",
-                        proposal_id,
-                        proposal_version,
-                        terms_hash,
-                        case_id,
-                        actor_role,
-                        actor_id,
-                        decision,
-                        iso_now(current_time),
-                    ),
-                )
+                # Approval is the promise of the units: it is recorded only after every unit is held. A refused approval
+                # leaves no decision behind, so the ledger never shows an approval for a quote that was never promised.
+                refusal: DomainGuardError | None = None
+                if decision == DecisionKind.SUPERVISOR_APPROVE:
+                    try:
+                        self._reserve_stock(conn, prop, now)
+                    except StockLostError as lost:
+                        # A unit that is gone for good never returns to this quote, so the quote is closed for a new plan;
+                        # a unit that another approval merely holds can free up, so that refusal leaves the quote retryable.
+                        refusal = lost
+                        self._close_quote(conn, case_id=case_id, proposal_id=proposal_id, now=current_time,
+                                          actor_role=actor_role, event_type="proposal_stock_lost", reason=str(lost))
+                    except QuoteExpiredError as late:
+                        refusal = late
+                        self._close_quote(conn, case_id=case_id, proposal_id=proposal_id, now=current_time,
+                                          actor_role=actor_role, event_type="proposal_expired",
+                                          reason="Proposal expired while waiting for stock")
+                expired_error = refusal
+
+                if refusal is None:
+                    conn.execute(
+                        """
+                        INSERT INTO approval_decisions (
+                            decision_id, proposal_id, proposal_version, terms_hash,
+                            case_id, actor_role, actor_id, decision, consumed, created_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
+                        """,
+                        (
+                            f"dec_{uuid.uuid4().hex[:12]}",
+                            proposal_id,
+                            proposal_version,
+                            terms_hash,
+                            case_id,
+                            actor_role,
+                            actor_id,
+                            decision,
+                            iso_now(current_time),
+                        ),
+                    )
+
 
                 if decision in (DecisionKind.CUSTOMER_DECLINE, DecisionKind.SUPERVISOR_REJECT):
                     handoff_reason = reason or f"Declined by {actor_role}"
@@ -840,50 +865,20 @@ class ExchangeStore:
                         reason=reason or "Customer confirmed exact proposal terms",
                         now=current_time,
                     )
-                elif decision == DecisionKind.SUPERVISOR_APPROVE:
-                    # Approval is the promise of the units: it fails, and records nothing, when they are held elsewhere.
-                    try:
-                        self._reserve_stock(conn, prop, now)
-                    except StockLostError as lost:
-                        # Units that are gone, not merely held, never return to this quote: it is closed so the case
-                        # is replanned. A hold by another approval is temporary, so that refusal leaves the quote retryable.
-                        conn.execute(
-                            "UPDATE stock_reservations SET status = 'released' WHERE proposal_id = ? AND status = 'active'",
-                            (proposal_id,),
-                        )
-                        conn.execute(
-                            "UPDATE proposals SET status = ? WHERE proposal_id = ?",
-                            (ProposalStatus.EXPIRED, proposal_id),
-                        )
-                        conn.execute(
-                            "UPDATE cases SET status = ?, updated_at = ? WHERE case_id = ? AND status NOT IN (?, ?)",
-                            (CaseStatus.NEEDS_NEW_CONFIRMATION, iso_now(current_time), case_id,
-                             CaseStatus.COMPLETED, CaseStatus.MANUAL_HANDOFF),
-                        )
-                        self._audit(
-                            conn,
-                            case_id=case_id,
-                            proposal_id=proposal_id,
-                            event_type="proposal_stock_lost",
-                            actor_role=actor_role,
-                            reason=str(lost),
-                            now=current_time,
-                        )
-                        expired_error = lost
-                    else:
-                        conn.execute(
-                            "UPDATE proposals SET status = ? WHERE proposal_id = ?",
-                            (ProposalStatus.APPROVED, proposal_id),
-                        )
-                        self._audit(
-                            conn,
-                            case_id=case_id,
-                            proposal_id=proposal_id,
-                            event_type="supervisor_approved",
-                            actor_role=actor_role,
-                            reason=reason or "Supervisor approved exact proposal terms",
-                            now=current_time,
-                        )
+                elif decision == DecisionKind.SUPERVISOR_APPROVE and refusal is None:
+                    conn.execute(
+                        "UPDATE proposals SET status = ? WHERE proposal_id = ?",
+                        (ProposalStatus.APPROVED, proposal_id),
+                    )
+                    self._audit(
+                        conn,
+                        case_id=case_id,
+                        proposal_id=proposal_id,
+                        event_type="supervisor_approved",
+                        actor_role=actor_role,
+                        reason=reason or "Supervisor approved exact proposal terms",
+                        now=current_time,
+                    )
 
                 updated = conn.execute(
                     "SELECT * FROM proposals WHERE proposal_id = ?", (proposal_id,)
@@ -969,12 +964,6 @@ class ExchangeStore:
             needed_by: dict[str, int] = {}
             for pair in pairs:
                 needed_by[pair.new_item_id] = needed_by.get(pair.new_item_id, 0) + 1
-            variants: dict[str, Any] = {}
-            for variant_id in sorted(needed_by):
-                variants[variant_id] = conn.execute(
-                    "SELECT * FROM catalog_variants WHERE variant_id = ?" + self._fu, (variant_id,)
-                ).fetchone()
-            # Sampled once every lock is held, so expiry is judged at the moment the write can happen.
             current_time = now or utc_now()
 
             def block_commit(
@@ -1089,7 +1078,7 @@ class ExchangeStore:
                     mark_prop_blocked=False,
                 )
 
-            if datetime.fromisoformat(prop["expires_at"]) <= current_time:
+            def expired_result() -> CommitResult:
                 is_active = case_row is not None and case_row["active_proposal_id"] == proposal_id
                 is_terminal = case_row is not None and case_row["status"] in (
                     CaseStatus.COMPLETED,
@@ -1106,6 +1095,9 @@ class ExchangeStore:
                     CaseStatus.NEEDS_NEW_CONFIRMATION,
                     mark_prop_blocked=False,
                 )
+
+            if datetime.fromisoformat(prop["expires_at"]) <= current_time:
+                return expired_result()
 
             if prop["status"] != ProposalStatus.APPROVED:
                 return block_commit(
@@ -1176,6 +1168,18 @@ class ExchangeStore:
                     f"Policy version {prop['policy_version']} is stale",
                     CaseStatus.NEEDS_NEW_CONFIRMATION,
                 )
+
+            # Variants are locked only for a commit that can still succeed, so retries, stale terms and refused
+            # proposals above never wait behind unrelated stock writes.
+            variants: dict[str, Any] = {}
+            for variant_id in sorted(needed_by):
+                variants[variant_id] = conn.execute(
+                    "SELECT * FROM catalog_variants WHERE variant_id = ?" + self._fu, (variant_id,)
+                ).fetchone()
+            # Sampled again once every lock is held, so expiry is judged at the moment the write can happen.
+            current_time = now or utc_now()
+            if datetime.fromisoformat(prop["expires_at"]) <= current_time:
+                return expired_result()
 
             order_items = {
                 r["item_id"]: dict(r)
@@ -1273,34 +1277,30 @@ class ExchangeStore:
                 (CaseStatus.COMPLETED, iso_now(current_time), case_id),
             )
             receipt_id = f"rcpt_{uuid.uuid4().hex[:12]}"
-            try:
-                conn.execute(
-                    """
-                    INSERT INTO receipts (
-                        receipt_id, case_id, order_id, proposal_id, proposal_version,
-                        refund_cents, payment_masked, idempotency_key, created_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        receipt_id,
-                        case_id,
-                        order_row["order_id"],
-                        proposal_id,
-                        int(prop["version"]),
-                        int(prop["refund_cents"]),
-                        prop["payment_masked"],
-                        idempotency_key,
-                        iso_now(current_time),
-                    ),
-                )
-            except UNIQUE_VIOLATIONS as exc:
-                # Another commit took the key between the precheck above and this insert (the precheck cannot see
-                # an uncommitted row of a different case); the whole transaction, stock decrement included, rolls back.
-                if "idempotency_key" not in str(exc):
-                    raise
-                raise DomainGuardError(
-                    "idempotency_conflict", "Idempotency key belongs to another case or proposal", 409
-                ) from exc
+            # The key's unique index is the arbiter: when a commit of another case took the key first, this insert is a
+            # no-op and the exception rolls back the stock decrement above with it.
+            inserted = conn.execute(
+                """
+                INSERT INTO receipts (
+                    receipt_id, case_id, order_id, proposal_id, proposal_version,
+                    refund_cents, payment_masked, idempotency_key, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT (idempotency_key) DO NOTHING
+                """,
+                (
+                    receipt_id,
+                    case_id,
+                    order_row["order_id"],
+                    proposal_id,
+                    int(prop["version"]),
+                    int(prop["refund_cents"]),
+                    prop["payment_masked"],
+                    idempotency_key,
+                    iso_now(current_time),
+                ),
+            ).rowcount
+            if inserted != 1:
+                raise DomainGuardError("idempotency_conflict", "Idempotency key belongs to another case or proposal", 409)
             self._audit(
                 conn,
                 case_id=case_id,

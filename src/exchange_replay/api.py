@@ -19,7 +19,7 @@ from pydantic import BaseModel
 
 from exchange_replay.agent.graph import ExchangeWorkflowRunner, ModelDriver
 from exchange_replay.agent.live import driver_from_env
-from exchange_replay.domain.db import ExchangeStore
+from exchange_replay.domain.db import ExchangeStore, StockLostError
 from exchange_replay.domain.faults import DemoFaultAdapter
 from exchange_replay.domain.models import DecisionKind, DomainGuardError, Role
 from exchange_replay.fixtures.case0 import (
@@ -582,6 +582,15 @@ def create_app(
                 decision=decision,
                 reason=reason,
             )
+        except StockLostError as exc:
+            # The replacement is gone for good and the quote is already closed, so the workflow replans in the queue.
+            # A refusal because another approval holds the units stays a conflict: the supervisor can retry it.
+            if decision != DecisionKind.SUPERVISOR_APPROVE:
+                raise _handle_domain_error(exc)
+            try:
+                runner.resume_case(case_id=case_id)
+            except DomainGuardError as replan_exc:
+                raise _handle_domain_error(replan_exc)
         except DomainGuardError as exc:
             raise _handle_domain_error(exc)
         return RedirectResponse(url=f"/?case_id={case_id}", status_code=303)

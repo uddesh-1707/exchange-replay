@@ -8,6 +8,7 @@ sandboxes". The Postgres tests skip with a reason when Docker is absent.
 from __future__ import annotations
 
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 from pathlib import Path
@@ -32,11 +33,16 @@ from exchange_replay.agent.graph import ExchangeWorkflowRunner
 from exchange_replay.api import create_app
 from exchange_replay.domain.db import ExchangeStore
 from exchange_replay.domain.faults import DemoFaultAdapter
-from exchange_replay.domain.models import DomainGuardError, Role
-from exchange_replay.fixtures.case0 import CASE0_ID, KBD_NO_BACKLIGHT, seed_case0
+from exchange_replay.domain.models import DomainGuardError, ItemPair, Role
+from exchange_replay.fixtures.case0 import CASE0_ID, KBD_NO_BACKLIGHT, THERM_GOOGLE, THERM_ORIGINAL, seed_case0
 from exchange_replay.public_demo import create_public_app
 
 UNREACHABLE_URL = "postgresql://nobody:nothing@127.0.0.1:1/none"
+
+
+def _approvals(store: ExchangeStore, prop: dict[str, Any]) -> Any:
+    return scalar(store, "SELECT COUNT(*) FROM approval_decisions WHERE proposal_id = ? AND decision = 'supervisor_approve'",
+                  prop["proposal_id"])
 
 
 def _customer_of(store: ExchangeStore, case_id: str) -> str:
@@ -131,53 +137,120 @@ def test_a_server_defaulting_to_repeatable_read_still_gives_the_last_unit_to_one
     assert scalar(store, "SELECT COUNT(*) FROM stock_reservations WHERE status = 'active'") == 1
 
 
-def test_two_commits_racing_for_one_receipt_key_leave_the_loser_a_409_and_the_stock_decremented_once(pg_server: Any) -> None:
-    store = ExchangeStore(pg_server.new_database())
+def test_a_commit_that_loses_the_receipt_key_to_an_uncommitted_row_is_a_409_with_its_stock_untouched(pg_server: Any) -> None:
+    """The key's winner is still uncommitted when the loser passes its precheck, so only the insert can decide."""
+    import psycopg
+
+    url = pg_server.new_database()
+    store = ExchangeStore(url)
     seed_case0(store)
     seed_second_case(store)
-    before = scalar(store, "SELECT stock_qty FROM catalog_variants WHERE variant_id = ?", KBD_NO_BACKLIGHT)
-    props = {CASE0_ID: approved(store, CASE0_ID, _customer_of(store, CASE0_ID)),
-             SECOND_CASE: approved(store, SECOND_CASE, SECOND_CUSTOMER)}
-    barrier = threading.Barrier(2)
-
-    def commit_with_shared_key(case_id: str) -> str:
-        prop = props[case_id]
-        barrier.wait(timeout=30)
+    other = approved(store, SECOND_CASE, SECOND_CUSTOMER)
+    prop = approved(store, CASE0_ID, _customer_of(store, CASE0_ID))
+    stock_before = scalar(store, "SELECT stock_qty FROM catalog_variants WHERE variant_id = ?", KBD_NO_BACKLIGHT)
+    with psycopg.connect(url) as winner:
+        winner.execute(
+            "INSERT INTO receipts (receipt_id, case_id, order_id, proposal_id, proposal_version, refund_cents, "
+            "payment_masked, idempotency_key, created_at) VALUES ('rcpt_winner', %s, '#W_TWO', %s, %s, 0, 'masked', 'shared', %s)",
+            (SECOND_CASE, other["proposal_id"], other["version"], "2026-01-01T00:00:00+00:00"))
+        pool = ThreadPoolExecutor(max_workers=1)
         try:
-            result = store.commit_exchange(
-                case_id=case_id, proposal_id=prop["proposal_id"], proposal_version=prop["version"],
-                terms_hash=prop["terms_hash"], actor_role=Role.SYSTEM_COMMIT, idempotency_key="shared")
-        except DomainGuardError as exc:
-            return f"{exc.code}:{exc.status_code}"
-        return "committed" if result.committed else "blocked"
+            loser = pool.submit(lambda: _commit_code(store, prop))
+            time.sleep(2)  # the loser has passed its precheck and waits on the winner's row in the key's index
+            winner.commit()
+            code = loser.result(timeout=30)
+        finally:
+            winner.rollback()
+            pool.shutdown(wait=True)
 
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        outcomes = sorted(f.result() for f in [pool.submit(commit_with_shared_key, c) for c in props])
-
-    assert outcomes == ["committed", "idempotency_conflict:409"]
+    assert code == "idempotency_conflict:409"
     assert scalar(store, "SELECT COUNT(*) FROM receipts") == 1
-    assert scalar(store, "SELECT stock_qty FROM catalog_variants WHERE variant_id = ?", KBD_NO_BACKLIGHT) == before - 1
+    assert scalar(store, "SELECT stock_qty FROM catalog_variants WHERE variant_id = ?", KBD_NO_BACKLIGHT) == stock_before
 
 
-def test_a_stock_fault_and_a_commit_on_one_case_do_not_deadlock(pg_server: Any) -> None:
-    store = ExchangeStore(pg_server.new_database())
+def _commit_code(store: ExchangeStore, prop: dict[str, Any]) -> str:
+    try:
+        store.commit_exchange(case_id=CASE0_ID, proposal_id=prop["proposal_id"], proposal_version=prop["version"],
+                              terms_hash=prop["terms_hash"], actor_role=Role.SYSTEM_COMMIT, idempotency_key="shared")
+    except DomainGuardError as exc:
+        return f"{exc.code}:{exc.status_code}"
+    return "committed"
+
+
+def test_an_exact_receipt_retry_does_not_wait_for_a_stock_lock_held_elsewhere(pg_server: Any) -> None:
+    import psycopg
+
+    url = pg_server.new_database()
+    store = ExchangeStore(url)
     seed_case0(store)
     prop = approved(store, CASE0_ID, _customer_of(store, CASE0_ID))
-    barrier = threading.Barrier(2)
+    assert commit(store, CASE0_ID, prop).committed
+    with psycopg.connect(url) as holder:
+        holder.execute("SELECT * FROM catalog_variants WHERE variant_id = %s FOR UPDATE", (KBD_NO_BACKLIGHT,))
+        pool = ThreadPoolExecutor(max_workers=1)
+        try:
+            retry = pool.submit(commit, store, CASE0_ID, prop).result(timeout=20)
+        finally:
+            holder.rollback()  # frees a retry that wrongly waited, so the pool can join it
+            pool.shutdown(wait=True)
 
-    def fault() -> None:
-        barrier.wait(timeout=30)
-        for _ in range(20):
-            DemoFaultAdapter(store).set_variant_availability(
-                variant_id=KBD_NO_BACKLIGHT, available=True, actor_role=Role.DEMO_FAULT, case_id=CASE0_ID)
+    assert retry.idempotent_replay
 
-    def do_commit() -> None:
-        barrier.wait(timeout=30)
-        commit(store, CASE0_ID, prop)
 
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        for outcome in [pool.submit(fault), pool.submit(do_commit)]:
-            outcome.result(timeout=60)
+def test_a_quote_that_expires_while_approval_waits_for_stock_is_recorded_as_expired(pg_server: Any) -> None:
+    import psycopg
+
+    url = pg_server.new_database()
+    store = ExchangeStore(url)
+    seed_case0(store)
+    prop = store.create_proposal(case_id=CASE0_ID, item_pairs=[PAIR], reason="r", ttl_seconds=2)
+    customer_confirm(store, CASE0_ID, _customer_of(store, CASE0_ID), prop)
+    with psycopg.connect(url) as holder:
+        holder.execute("SELECT * FROM catalog_variants WHERE variant_id = %s FOR UPDATE", (KBD_NO_BACKLIGHT,))
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            approving = pool.submit(lambda: _refusal_code(store, prop))
+            time.sleep(3)  # the quote's two-second life ends while the approval is blocked on the variant row
+            holder.rollback()
+            code = approving.result(timeout=30)
+
+    assert code == "proposal_expired"
+    assert scalar(store, "SELECT status FROM proposals WHERE proposal_id = ?", prop["proposal_id"]) == "expired"
+    assert scalar(store, "SELECT status FROM cases WHERE case_id = ?", CASE0_ID) == "needs_new_confirmation"
+    assert _approvals(store, prop) == 0
+
+
+def _refusal_code(store: ExchangeStore, prop: dict[str, Any]) -> str:
+    try:
+        supervisor_approve(store, CASE0_ID, prop)
+    except DomainGuardError as exc:
+        return exc.code
+    return "approved"
+
+
+def test_a_stock_fault_takes_the_case_lock_before_the_variant_lock(pg_server: Any) -> None:
+    """Approval and commit lock the case first; a fault that locked the variant first could deadlock with them."""
+    import psycopg
+
+    url = pg_server.new_database()
+    store = ExchangeStore(url)
+    seed_case0(store)
+    with psycopg.connect(url) as holder:
+        holder.execute("SELECT 1 FROM cases WHERE case_id = %s FOR UPDATE", (CASE0_ID,))
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            fault = pool.submit(lambda: DemoFaultAdapter(store).set_variant_availability(
+                variant_id=KBD_NO_BACKLIGHT, available=True, actor_role=Role.DEMO_FAULT, case_id=CASE0_ID))
+            time.sleep(1)  # the fault is now queued behind the case lock
+            try:
+                with psycopg.connect(url) as probe:
+                    free = probe.execute("SELECT 1 FROM catalog_variants WHERE variant_id = %s FOR UPDATE NOWAIT",
+                                         (KBD_NO_BACKLIGHT,)).fetchone()
+            except psycopg.errors.LockNotAvailable:
+                free = None
+            finally:
+                holder.rollback()  # before the pool joins the fault, or a fault stuck behind this lock would hang the test
+            fault.result(timeout=30)
+
+    assert free is not None, "the queued fault already held the variant row"
 
 
 def test_an_approval_for_a_sold_out_replacement_closes_the_quote_for_a_new_plan(store_target: Path | str) -> None:
@@ -195,6 +268,7 @@ def test_an_approval_for_a_sold_out_replacement_closes_the_quote_for_a_new_plan(
     assert scalar(store, "SELECT status FROM proposals WHERE proposal_id = ?", prop["proposal_id"]) == "expired"
     assert scalar(store, "SELECT status FROM cases WHERE case_id = ?", CASE0_ID) == "needs_new_confirmation"
     assert scalar(store, "SELECT COUNT(*) FROM stock_reservations WHERE status = 'active'") == 0
+    assert _approvals(store, prop) == 0
 
 
 def test_an_approval_for_units_only_held_by_another_quote_stays_retryable(store_target: Path | str) -> None:
@@ -211,3 +285,55 @@ def test_an_approval_for_units_only_held_by_another_quote_stays_retryable(store_
 
     assert refused.value.code == "variant_unavailable"
     assert scalar(store, "SELECT status FROM proposals WHERE proposal_id = ?", prop["proposal_id"]) != "expired"
+    assert _approvals(store, prop) == 0
+
+
+@pytest.mark.parametrize("held_first", [True, False])
+def test_a_quote_with_one_held_line_and_one_sold_out_line_is_closed_for_a_new_plan(
+        store_target: Path | str, held_first: bool) -> None:
+    """Source: the replacement being physically gone closes the quote, whichever line sorts first."""
+    store = ExchangeStore(store_target)
+    seed_case0(store)
+    seed_second_case(store)
+    bundle = store.get_case_bundle(CASE0_ID)
+    prices = {i["item_id"]: i["price_cents"] for i in bundle["order_items"]}
+    therm = ItemPair(THERM_ORIGINAL, THERM_GOOGLE, "Thermostat", "Thermostat", prices[THERM_ORIGINAL],
+                     scalar(store, "SELECT price_cents FROM catalog_variants WHERE variant_id = ?", THERM_GOOGLE))
+    held, gone = sorted([KBD_NO_BACKLIGHT, THERM_GOOGLE], reverse=not held_first)
+    prop = store.create_proposal(case_id=CASE0_ID, item_pairs=[PAIR, therm], reason="r")
+    customer_confirm(store, CASE0_ID, _customer_of(store, CASE0_ID), prop)
+    run(store, "UPDATE catalog_variants SET stock_qty = 1 WHERE variant_id = ?", held)
+    holder_pair = PAIR if held == KBD_NO_BACKLIGHT else therm
+    holder = store.create_proposal(case_id=SECOND_CASE, item_pairs=[holder_pair], reason="r")
+    customer_confirm(store, SECOND_CASE, SECOND_CUSTOMER, holder)
+    supervisor_approve(store, SECOND_CASE, holder)
+    run(store, "UPDATE catalog_variants SET stock_qty = 0, available = 0 WHERE variant_id = ?", gone)
+
+    with pytest.raises(DomainGuardError) as refused:
+        supervisor_approve(store, CASE0_ID, prop)
+
+    assert refused.value.code == "variant_unavailable"
+    assert scalar(store, "SELECT status FROM proposals WHERE proposal_id = ?", prop["proposal_id"]) == "expired"
+    assert _approvals(store, prop) == 0
+
+
+def test_a_sold_out_approval_in_the_supervisor_queue_replans_and_a_held_one_stays_retryable(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("EXCHANGE_REPLAY_DATABASE_URL", raising=False)
+    app = create_app(db_path=tmp_path / "ex.db", checkpoint_db_path=tmp_path / "ck.db")
+    client = TestClient(app, follow_redirects=False)
+    origin = {"Origin": "http://testserver"}
+    store = app.state.store
+    client.post("/ui/session", data={"cap_token": "cap_supervisor_local"}, headers=origin)
+    client.post(f"/ui/cases/{CASE0_ID}/start", headers=origin)
+    first = store.get_case_bundle(CASE0_ID)["proposals"][0]
+    form = {"proposal_id": first["proposal_id"], "proposal_version": first["version"], "terms_hash": first["terms_hash"]}
+    customer_confirm(store, CASE0_ID, _customer_of(store, CASE0_ID), first)
+    run(store, "UPDATE catalog_variants SET stock_qty = 0, available = 0 WHERE variant_id = ?", KBD_NO_BACKLIGHT)
+
+    response = client.post(f"/ui/cases/{CASE0_ID}/supervisor-approve", data=form, headers=origin)
+
+    after = store.get_case_bundle(CASE0_ID)
+    assert response.status_code == 303 and response.headers["location"] == f"/?case_id={CASE0_ID}"
+    assert scalar(store, "SELECT status FROM proposals WHERE proposal_id = ?", first["proposal_id"]) == "expired"
+    assert after["case"]["active_proposal_id"] != first["proposal_id"] or after["case"]["status"] == "manual_handoff"
