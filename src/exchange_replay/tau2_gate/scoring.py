@@ -73,14 +73,16 @@ class BudgetExceeded(Exception):
 
 
 class SpendGuard:
-    """Meters model calls one at a time against a ceiling.
+    """Meters model calls against a ceiling shared by every worker.
 
     Each call is bounded only under two assumptions the guard cannot check: the caller passes the model's published
     maximum input as the call's input tokens, and the prices are the provider's real ones (the plan's prices are unverified). Given those, the
-    runner's output-token cap and zero retries keep a call's cost under input bound plus cap, and a call is refused when
-    that bound would pass the ceiling. A call that raises, or whose usage cannot be trusted, is charged at its bound and
-    counted as unreconciled. Cost is token use times those prices: an estimate of the bill, to reconcile before
-    publishing."""
+    runner's output-token cap and zero retries keep a call's cost under input bound plus cap. `begin_call` reserves that
+    bound under the lock, and settlement swaps the reservation for the call's cost in the same step, so recorded spend
+    plus the bounds of calls still in flight never passes the ceiling, however many workers call at once. A call whose
+    bound does not fit waits while other calls are in flight, since they usually settle well under their bounds, and is
+    refused once none is. A call that raises, or whose usage cannot be trusted, is charged at its bound and counted as
+    unreconciled. Cost is token use times those prices: an estimate of the bill, to reconcile before publishing."""
 
     def __init__(self, ceiling_usd: float, price_in: float, price_out: float, reserve_usd: float,
                  output_cap_tokens: int = 8192, *, free_tier: bool = False) -> None:
@@ -97,33 +99,65 @@ class SpendGuard:
         self.by_role: dict[str, float] = {}
         self.tokens_by_role: dict[str, list[int]] = {}
         self.calls = 0
+        self.reserved = 0.0
+        self.in_flight = 0
         self._lock = threading.Lock()
+        self._settled = threading.Condition(self._lock)
 
     def cost(self, input_tokens: int, output_tokens: int) -> float:
         return input_tokens * self.price_in / 1e6 + output_tokens * self.price_out / 1e6
 
+    def _fits(self, amount: float) -> bool:
+        """With the lock held: whether `amount` fits beside recorded spend and every in-flight reservation, waiting for
+        in-flight calls to settle while it does not. Waiting keys on the in-flight count, not on `reserved`, because
+        float subtraction can leave `reserved` a hair above zero with nothing in flight."""
+        while self.spent + self.reserved + amount > self.ceiling and self.in_flight:
+            self._settled.wait()
+        return self.spent + self.reserved + amount <= self.ceiling
+
     def may_start(self) -> bool:
-        """Start a conversation only while one conversation's reserve fits under the ceiling."""
-        return self.spent + self.reserve <= self.ceiling
+        """Start a conversation only while one conversation's reserve fits under the ceiling beside calls in flight."""
+        with self._lock:
+            return self._fits(self.reserve)
 
     def bound(self, input_tokens: int) -> float:
         return self.cost(input_tokens, self.output_cap_tokens)
 
     def begin_call(self, input_tokens: int) -> float:
+        """Reserve the call's bound and return it; the caller hands it back through exactly one of `settle_call`,
+        `charge_unknown` (both with `reserved=`) or `release`."""
         bound = self.bound(input_tokens)
-        if self.spent + bound > self.ceiling:
-            raise BudgetExceeded(f"a call could pass the ${self.ceiling:.2f} ceiling (${self.spent:.2f} spent)")
+        with self._lock:
+            if not self._fits(bound):
+                raise BudgetExceeded(f"a call could pass the ${self.ceiling:.2f} ceiling (${self.spent:.2f} spent)")
+            self.reserved += bound
+            self.in_flight += 1
         return bound
 
-    def settle_call(self, role: str, input_tokens: int, output_tokens: int) -> None:
-        self._add(role, self.cost(input_tokens, output_tokens), input_tokens, output_tokens)
+    def release(self, reserved: float) -> None:
+        """Return a reservation for a call that was not billed."""
+        with self._lock:
+            self._unreserve(reserved)
 
-    def charge_unknown(self, role: str, bound: float, input_tokens: int) -> None:
+    def settle_call(self, role: str, input_tokens: int, output_tokens: int, *,
+                    reserved: float | None = None) -> None:
+        self._add(role, self.cost(input_tokens, output_tokens), input_tokens, output_tokens, reserved)
+
+    def charge_unknown(self, role: str, bound: float, input_tokens: int, *,
+                       reserved: float | None = None) -> None:
         with self._lock:
             self.unreconciled += 1
-        self._add(role, bound, input_tokens, self.output_cap_tokens)
+        self._add(role, bound, input_tokens, self.output_cap_tokens, reserved)
 
-    def _add(self, role: str, cost: float, input_tokens: int, output_tokens: int) -> None:
+    def _unreserve(self, reserved: float | None) -> None:
+        if reserved is not None:
+            self.in_flight -= 1
+            self.reserved = self.reserved - reserved if self.in_flight else 0.0
+            self._settled.notify_all()
+
+    def _add(self, role: str, cost: float, input_tokens: int, output_tokens: int,
+             reserved: float | None) -> None:
+        # Spend rises and the reservation falls under one lock hold, so no admission sees the call counted twice or not at all.
         with self._lock:
             self.spent += cost
             self.by_role[role] = self.by_role.get(role, 0.0) + cost
@@ -131,6 +165,7 @@ class SpendGuard:
             tokens[0] += input_tokens
             tokens[1] += output_tokens
             self.calls += 1
+            self._unreserve(reserved)
 
     def snapshot(self) -> dict[str, Any]:
         """A consistent copy of the totals, for a checkpoint written while workers still add calls."""

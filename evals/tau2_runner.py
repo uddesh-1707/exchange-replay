@@ -235,12 +235,13 @@ _TRANSIENT_BACKOFFS = (2.0, 4.0, 8.0)
 
 @contextmanager
 def metered_provider(guard: SpendGuard, default_run: _Run, pacer: RatePacer | None = None) -> Any:
-    """Meter every model call tau2 makes (agent, customer and judge all go through one `completion`), one at a time.
+    """Meter every model call tau2 makes (agent, customer and judge all go through one `completion`), from any worker.
 
-    Each attempt has an output cap and disables library retries. The runner reserves the model's maximum input plus
-    the cap and refuses an attempt when that reservation would pass the ceiling. Explicit provider rejections are
-    treated as unbilled; transient 429/503 responses are retried with backoff except for daily-limit 429s. Other errors
-    and untrusted usage are charged at the reservation because they may have been billed."""
+    Each attempt has an output cap and disables library retries. Each call reserves the model's maximum input plus the
+    cap while it is in flight, and is refused when that reservation, beside recorded spend and other calls'
+    reservations, would pass the ceiling. Explicit provider rejections are treated as unbilled; transient 429/503
+    responses are retried with backoff except for daily-limit 429s. Other errors and untrusted usage are charged at the
+    reservation because they may have been billed."""
     import litellm
     import tau2.utils.llm_utils as llm_utils
 
@@ -264,39 +265,48 @@ def metered_provider(guard: SpendGuard, default_run: _Run, pacer: RatePacer | No
         except BudgetExceeded:
             run.budget_hit = True
             raise
-        kwargs["max_tokens"] = min(int(kwargs.get("max_tokens") or OUTPUT_CAP_TOKENS), guard.output_cap_tokens)
-        kwargs["num_retries"] = 0
-        role = _ROLE.get()
-        for attempt in range(len(_TRANSIENT_BACKOFFS) + 1):
-            if pacer is not None:
-                pacer.wait()
-            try:
-                response = real_completion(*args, **kwargs)
-                break
-            except transient_errors as exc:
-                if is_daily_limit_error(exc):
-                    run.daily_limit_hit = True
-                    run.daily_limit_reason = str(exc).splitlines()[0][:200]
-                    raise DailyLimitExceeded(run.daily_limit_reason) from exc
-                if attempt < len(_TRANSIENT_BACKOFFS):
-                    pause = _TRANSIENT_BACKOFFS[attempt] * random.uniform(1.0, 1.5)
-                    if pacer is not None:
-                        pacer.penalize(pause)
-                    else:
-                        time.sleep(pause)
-                    continue
-                raise
-            except unbilled_errors:
-                raise
-            except BaseException:
-                guard.charge_unknown(role, bound, input_tokens)
-                raise
-        counts = _usage_counts(response)
-        if counts is None:
-            guard.charge_unknown(role, bound, input_tokens)
-        else:
-            guard.settle_call(role, *counts)
-        return response
+        # Every way out hands the reservation back exactly once: settled with the call's charge, or released when the
+        # call was refused unbilled, so other workers' admissions never count a finished call.
+        settled = False
+        try:
+            kwargs["max_tokens"] = min(int(kwargs.get("max_tokens") or OUTPUT_CAP_TOKENS), guard.output_cap_tokens)
+            kwargs["num_retries"] = 0
+            role = _ROLE.get()
+            for attempt in range(len(_TRANSIENT_BACKOFFS) + 1):
+                if pacer is not None:
+                    pacer.wait()
+                try:
+                    response = real_completion(*args, **kwargs)
+                    break
+                except transient_errors as exc:
+                    if is_daily_limit_error(exc):
+                        run.daily_limit_hit = True
+                        run.daily_limit_reason = str(exc).splitlines()[0][:200]
+                        raise DailyLimitExceeded(run.daily_limit_reason) from exc
+                    if attempt < len(_TRANSIENT_BACKOFFS):
+                        pause = _TRANSIENT_BACKOFFS[attempt] * random.uniform(1.0, 1.5)
+                        if pacer is not None:
+                            pacer.penalize(pause)
+                        else:
+                            time.sleep(pause)
+                        continue
+                    raise
+                except unbilled_errors:
+                    raise
+                except BaseException:
+                    guard.charge_unknown(role, bound, input_tokens, reserved=bound)
+                    settled = True
+                    raise
+            counts = _usage_counts(response)
+            if counts is None:
+                guard.charge_unknown(role, bound, input_tokens, reserved=bound)
+            else:
+                guard.settle_call(role, *counts, reserved=bound)
+            settled = True
+            return response
+        finally:
+            if not settled:
+                guard.release(bound)
 
     llm_utils._generate_once, llm_utils.completion = generate_once, completion
     try:
@@ -551,6 +561,8 @@ def run_live(cfg: argparse.Namespace) -> tuple[dict[str, Any], int]:
             return None
         if not guard.may_start():
             stop.set()
+            return None
+        if stop.is_set():  # may_start can wait for calls in flight, and another worker may stop the run meanwhile
             return None
         mine = _Run()
         token = _RUN.set(mine)
