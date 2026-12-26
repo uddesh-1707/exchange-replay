@@ -313,7 +313,7 @@ exchange-replay/
 - [ ] Accept one clear yes that confirms several proposals at once
 - [ ] Redesign the demo page as a guided story
 - [x] Add a live model run to the public demo
-- [ ] Count in-flight calls against the spend ceiling when the τ²-bench runner uses several workers
+- [x] Count in-flight calls against the spend ceiling when the τ²-bench runner uses several workers
 - [ ] Record real failures found with traces in [docs/debugging.md](docs/debugging.md)
 
 ## Contributing
