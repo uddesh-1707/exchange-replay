@@ -166,6 +166,8 @@ docker compose up --build
 
 The app is bound to `127.0.0.1:8000` and keeps its data in a Compose volume.
 
+The images run as a non-root user, install the dependencies from the hashed `requirements.lock`, and pin their base images by digest. `/health` returns 503 when the database cannot be read, and the image's health check calls it. After changing dependencies in `pyproject.toml`, regenerate the lock with `uv pip compile pyproject.toml --universal --generate-hashes --python-version 3.13 --no-header -o requirements.lock`.
+
 ## Usage
 
 ### Run the replay in the supervisor queue

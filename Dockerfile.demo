@@ -1,13 +1,19 @@
 # Public replay demo image for a free web host such as Render.
 # It installs no model extras. Visitors get one disposable sandbox each, playing the scripted no-key replay or the
 # latest saved live run that fits the story; only the presenter's live run, when NVIDIA_NIM_API_KEY and a passcode are set, calls a model.
-FROM python:3.13-slim
+# Digest-pinned so a rebuild cannot silently change the base; bump the tag and digest together (python:3.13-slim).
+FROM python:3.13-slim@sha256:8ecf205d1da0963036b80808e1d91b2a92c6eb305ecf9e663b5b4934e33d0f1f
 
 WORKDIR /app
+COPY requirements.lock ./
+RUN pip install --no-cache-dir --require-hashes -r requirements.lock
+
 COPY pyproject.toml README.md ./
 COPY src ./src
+RUN pip install --no-cache-dir --no-deps . && rm -rf /app/src
 
-RUN pip install --no-cache-dir .
+RUN useradd --system --uid 10001 --no-create-home app && mkdir /tmp/exchange-replay-demo && chown app /tmp/exchange-replay-demo
+USER app
 
 ENV EXCHANGE_REPLAY_DATA_DIR=/tmp/exchange-replay-demo \
     EXCHANGE_REPLAY_DRIVER=scripted \
