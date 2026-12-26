@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from typing import Any, Callable
+from collections.abc import Callable
+from typing import Any
 
 from tau2.data_model.tasks import Task
 from tau2.orchestrator.orchestrator import Orchestrator

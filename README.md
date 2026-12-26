@@ -316,4 +316,6 @@ exchange-replay/
 
 ## Contributing
 
-Issues and pull requests are welcome. Before opening a pull request, run `pytest` and make sure it passes, and run `pytest -m full_split` as well if you changed the τ²-bench gate, the runner or the pinned data.
+Issues and pull requests are welcome. Before opening a pull request, run `ruff check src tests`, `mypy src` and `pytest` (install the tools with `pip install -e ".[dev]"`) and make sure they pass, and run `pytest -m full_split` as well if you changed the τ²-bench gate, the runner or the pinned data.
+
+CI (`.github/workflows`) runs the same checks on every pull request: ruff and mypy, `pytest` on Python 3.11, 3.12 and 3.13, and a job that installs the `tau2` extra and runs the whole suite, tau2 gate tests included, under a coverage floor set in `pyproject.toml`. A nightly run replays the whole τ²-bench split with `pytest -m full_split`.

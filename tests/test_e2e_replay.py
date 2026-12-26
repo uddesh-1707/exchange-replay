@@ -9,7 +9,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from exchange_replay.api import create_app
-from exchange_replay.fixtures.case0 import CASE0_CUSTOMER_ID, CASE0_ID, KBD_NO_BACKLIGHT
+from exchange_replay.fixtures.case0 import CASE0_ID, KBD_NO_BACKLIGHT
 from exchange_replay.mcp_server import build_read_only_mcp_server
 
 CUST_TOK = "cap_customer_local"

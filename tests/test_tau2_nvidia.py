@@ -20,10 +20,10 @@ import pytest
 pytest.importorskip("tau2")
 
 import tau2.utils.llm_utils as llm_utils  # noqa: E402
-
 from evals import tau2_runner  # noqa: E402
-from exchange_replay.tau2_gate.scoring import BudgetExceeded, SpendGuard  # noqa: E402
 from tests.test_tau2_runner import _stand_in  # noqa: E402
+
+from exchange_replay.tau2_gate.scoring import BudgetExceeded, SpendGuard  # noqa: E402
 
 NVIDIA_MODEL = "nvidia_nim/nvidia/nemotron-3.5-lightning-30b-a3b"
 FLAGS = ["--free-tier", "--no-stock", "--allow-single-agent", "--trials", "1", "--rpm", "40",

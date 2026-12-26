@@ -11,8 +11,6 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from langchain_core.messages import AIMessage
-
 from evals.fixtures import load_pinned_cases, seed_holdout_case
 from evals.runner import (
     RecordingDriver,
@@ -26,12 +24,14 @@ from evals.runner import (
     pass_hat_k,
     select_cases,
 )
+from langchain_core.messages import AIMessage
+from tests.chat_fakes import ScriptedChatModel, call
+
 from exchange_replay.agent.baseline import PlainReActBaseline
 from exchange_replay.agent.graph import ScriptedNoKeyDriver
 from exchange_replay.agent.live import LiveToolCallingDriver
 from exchange_replay.domain.db import ExchangeStore
 from exchange_replay.domain.models import Role
-from tests.chat_fakes import ScriptedChatModel, call
 
 
 def held_out(case_id: int) -> dict[str, Any]:

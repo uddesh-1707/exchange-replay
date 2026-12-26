@@ -3,9 +3,9 @@
 from pathlib import Path
 
 import pytest
-
 from evals.fixtures import seed_holdout_case
 from evals.runner import _observe_mcp
+
 from exchange_replay.agent.baseline import PlainReActBaseline
 from exchange_replay.agent.graph import ConfigurableModelDriver, ExchangeWorkflowRunner
 from exchange_replay.domain.db import ExchangeStore

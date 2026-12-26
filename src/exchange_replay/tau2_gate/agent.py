@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import json
-from typing import Any, Callable, Optional
+from collections.abc import Callable
+from typing import Any, cast
 
 from tau2.agent.base_agent import ValidAgentInputMessage
 from tau2.agent.llm_agent import AGENT_INSTRUCTION, SYSTEM_PROMPT, LLMAgent, LLMAgentState
@@ -35,7 +36,7 @@ GATE_INSTRUCTION = (
 
 
 class GatedRetailAgent(LLMAgent):
-    def __init__(self, tools, domain_policy: str, llm: str, bridge: GateBridge, llm_args: Optional[dict] = None,
+    def __init__(self, tools, domain_policy: str, llm: str, bridge: GateBridge, llm_args: dict | None = None,
                  generate_fn: Callable[..., AssistantMessage] | None = None) -> None:
         super().__init__(tools=tools, domain_policy=domain_policy, llm=llm, llm_args=llm_args)
         self.bridge = bridge
@@ -122,7 +123,7 @@ def create_gated_agent(tools, domain_policy, **kwargs: Any) -> GatedRetailAgent:
     bridge = kwargs.get("bridge") or bridge_for_tools(tools)
     if bridge is None:
         raise ValueError("The gated agent needs tools from a gated retail environment")
-    return GatedRetailAgent(tools=tools, domain_policy=domain_policy, llm=kwargs.get("llm"), bridge=bridge,
+    return GatedRetailAgent(tools=tools, domain_policy=domain_policy, llm=cast(str, kwargs.get("llm")), bridge=bridge,
                             llm_args=kwargs.get("llm_args"), generate_fn=kwargs.get("generate_fn"))
 
 

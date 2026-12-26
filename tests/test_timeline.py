@@ -76,7 +76,9 @@ def test_equal_durations_draw_equal_bars_whatever_the_row_flags_or_depth() -> No
 def test_model_call_span_covers_the_provider_call(tmp_path: Path) -> None:
     """Model latency is the span duration, so the slowest-step flag is right."""
     import time
+
     from langchain_core.messages import AIMessage
+
     from exchange_replay.agent.live import LiveToolCallingDriver
     from exchange_replay.domain.db import ExchangeStore
     from exchange_replay.tracing import TraceManager
@@ -121,10 +123,11 @@ def test_queue_form_approvals_and_blocked_attempts_appear_as_approval_bars(tmp_p
 def test_queue_shows_a_stored_model_span_with_its_duration_and_slowest_flag(tmp_path: Path) -> None:
     """A case driven by a timed provider stand-in stores real model.call spans; the queue draws them with the tool bars."""
     import time
+
     from langchain_core.messages import AIMessage
+
     from exchange_replay.agent.live import LiveToolCallingDriver
-    from exchange_replay.domain.db import ExchangeStore
-    from exchange_replay.fixtures.case0 import CASE0_CUSTOMER_ID, CASE0_ORDER_ID
+    from exchange_replay.fixtures.case0 import CASE0_CUSTOMER_ID
 
     class SlowModel:
         def bind_tools(self, tools):

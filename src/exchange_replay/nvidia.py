@@ -84,7 +84,7 @@ class NvidiaChat:
         self._tools: list[dict[str, Any]] = []
         self.daily_limit_hit = False
 
-    def bind_tools(self, schemas: list[dict[str, Any]]) -> "NvidiaChat":
+    def bind_tools(self, schemas: list[dict[str, Any]]) -> NvidiaChat:
         self._tools = [{"type": "function", "function": schema} for schema in schemas]
         return self
 

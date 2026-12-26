@@ -12,8 +12,8 @@ import secrets
 import shutil
 import tempfile
 import time
-from collections import OrderedDict, deque
-from collections.abc import Callable
+from collections import OrderedDict
+from collections.abc import Callable, MutableMapping
 from dataclasses import dataclass
 from http.cookies import SimpleCookie
 from pathlib import Path
@@ -27,8 +27,8 @@ from exchange_replay.agent.live import PinnedLiveReplayDriver
 from exchange_replay.api import create_app
 from exchange_replay.domain.models import Role
 from exchange_replay.fixtures.case0 import CASE0_ID
-from exchange_replay.pacer import SlidingWindowLimiter  # noqa: F401 - re-exported for callers of this module
 from exchange_replay.live_runs import LiveRuns, client_ip, live_router, live_runs_from_env
+from exchange_replay.pacer import SlidingWindowLimiter  # noqa: F401 - re-exported for callers of this module
 from exchange_replay.ui import SECURITY_HEADERS, install_security_headers, mount_static
 
 SANDBOX_COOKIE = "exr_demo_sandbox"
@@ -270,7 +270,7 @@ class PublicDemoApp:
         if _is_https(scope):
             cookie += "; Secure"
 
-        async def send_with_cookie(message: dict[str, Any]) -> None:
+        async def send_with_cookie(message: MutableMapping[str, Any]) -> None:
             if message["type"] == "http.response.start":
                 message = {**message, "headers": [*message.get("headers", []), (b"set-cookie", cookie.encode("latin-1"))]}
             await send(message)

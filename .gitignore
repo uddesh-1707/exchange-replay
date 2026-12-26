@@ -21,3 +21,4 @@ build/
 replays/
 *.replay.json
 phoenix_data/
+.coverage

@@ -33,7 +33,6 @@ from exchange_replay.live_runs import LiveRuns, live_router, live_runs_from_env
 from exchange_replay.tracing import TraceManager
 from exchange_replay.ui import install_security_headers, mount_static, render_queue_page
 
-
 _log = logging.getLogger("exchange_replay.api")
 
 

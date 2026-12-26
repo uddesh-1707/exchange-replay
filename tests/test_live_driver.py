@@ -9,10 +9,10 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from langchain_core.messages import AIMessage, ToolMessage
-
 from evals.runner import _observe_mcp
+from langchain_core.messages import AIMessage, ToolMessage
 from tests.chat_fakes import ScriptedChatModel, call
+
 from exchange_replay.agent.graph import ExchangeWorkflowRunner, ScriptedNoKeyDriver
 from exchange_replay.agent.live import (
     LiveToolCallingDriver,

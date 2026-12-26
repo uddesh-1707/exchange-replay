@@ -7,15 +7,15 @@ digests were recorded before any run, metrics with denominators, and live trials
 import json
 from pathlib import Path
 
-import pytest
-
 import evals.runner as runner
+import pytest
 from evals.build_pinned import PINNED_REVISION
 from evals.fixtures import frozen_requests, load_pinned_cases, request_sha256, seed_holdout_case
 from evals.runner import load_frozen_holdout, load_manifest, main, render_report, run_offline_harness, select_cases
+from tests.chat_fakes import ScriptedPolicyChatModel
+
 from exchange_replay.agent.live import LiveToolCallingDriver
 from exchange_replay.domain.db import ExchangeStore
-from tests.chat_fakes import ScriptedPolicyChatModel
 
 INSPECTED_IDS = [9, 18, 27, 45, 49, 70, 77, 94]
 HELD_OUT_IDS = [7, 10, 12, 50, 75, 80, 106]

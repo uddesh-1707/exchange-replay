@@ -1,8 +1,8 @@
 """Concurrent lifecycle attempts must not replace a current quote."""
 
+import sqlite3
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-import sqlite3
 from threading import Barrier, Event
 
 import pytest

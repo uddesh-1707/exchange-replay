@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -312,7 +312,7 @@ def test_role_boundaries_customer_only_and_duplicate_line_rejection(store: Excha
 
 def test_cross_case_rejection_expiry_persisted_and_terminal_preserved(store: ExchangeStore) -> None:
     """SCR-45: Expiry persists EXPIRED status & needs_new_confirmation, and stale commits preserve terminal manual_handoff."""
-    t0 = datetime(2026, 12, 23, 12, 0, tzinfo=timezone.utc)
+    t0 = datetime(2026, 12, 23, 12, 0, tzinfo=UTC)
     v1 = store.create_proposal(case_id=CASE0_ID, item_pairs=_v1_pairs(), reason="V1", ttl_seconds=60, now=t0)
 
     with pytest.raises(DomainGuardError) as exc_case:

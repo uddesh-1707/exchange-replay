@@ -8,9 +8,9 @@ import sqlite3
 from pathlib import Path
 
 import pytest
-
 from evals.fixtures import seed_holdout_case
 from evals.runner import _approve_active
+
 from exchange_replay.agent.baseline import PlainReActBaseline
 from exchange_replay.domain.db import ExchangeStore
 from exchange_replay.domain.faults import DemoFaultAdapter

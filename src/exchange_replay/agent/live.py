@@ -17,11 +17,11 @@ from typing import Any
 from exchange_replay.agent.graph import (
     GENERIC_HANDOFF_REASON,
     HANDOFF_REASON_LABELS,
-    is_listed_handoff_reason,
     TOOL_ARGUMENTS,
     ModelDriver,
-    is_valid_read_request,
     ScriptedNoKeyDriver,
+    is_listed_handoff_reason,
+    is_valid_read_request,
 )
 from exchange_replay.fixtures.case0 import CASE0_CATEGORIES
 from exchange_replay.tracing import TraceManager, scrub_text
@@ -125,7 +125,7 @@ class LiveToolCallingDriver:
         *,
         model_label: str,
         tracer: TraceManager | None = None,
-        recorder: "ReplayRecorder | None" = None,
+        recorder: ReplayRecorder | None = None,
     ) -> None:
         self.name = f"live:{model_label}"
         self._model = chat_model.bind_tools(tool_schemas())

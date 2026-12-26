@@ -5,9 +5,10 @@ from __future__ import annotations
 import copy
 import itertools
 import sqlite3
+from collections.abc import Callable
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Callable, Literal, Protocol, TypedDict
+from typing import Any, Literal, Protocol, TypedDict, cast
 
 from langgraph.checkpoint.sqlite import SqliteSaver
 from langgraph.graph import END, START, StateGraph
@@ -221,8 +222,8 @@ def run_read_loop(
             if not is_valid_read_request(name, args, context):
                 return {"step_count": steps, "selected_pairs": [], "handoff_reason": "Invalid read tool request"}
             try:
-                result, steps = budgeted_mcp_call(mcp=mcp, case_id=context["case_id"], tool_name=name,
-                                                  args=args, steps=steps, max_steps=max_steps, tracer=tracer)
+                result, steps = budgeted_mcp_call(mcp=mcp, case_id=context["case_id"], tool_name=cast(str, name),
+                                                  args=cast(dict[str, Any], args), steps=steps, max_steps=max_steps, tracer=tracer)
             except BudgetExhaustedError:
                 return {"step_count": steps, "selected_pairs": [], "handoff_reason": "Step budget exhausted"}
             observations.append({"name": name, "arguments": args, "result": result})

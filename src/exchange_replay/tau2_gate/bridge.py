@@ -17,10 +17,10 @@ AUTH_TOOLS = ("find_user_id_by_email", "find_user_id_by_name_zip")
 # tau2's agent builder hands a factory the tools but not the environment, so the bridge is found from the toolkit.
 # Keyed by toolkit id with weak values: a bridge holds its toolkit, so the id cannot be reused while the entry lives,
 # and a finished session's database and store are freed instead of kept by this table.
-_BRIDGES: "weakref.WeakValueDictionary[int, GateBridge]" = weakref.WeakValueDictionary()
+_BRIDGES: weakref.WeakValueDictionary[int, GateBridge] = weakref.WeakValueDictionary()
 
 
-def bridge_for_tools(tools: list[Any]) -> "GateBridge | None":
+def bridge_for_tools(tools: list[Any]) -> GateBridge | None:
     """The bridge of the toolkit that these tau2 tool objects are bound to."""
     for tool in tools:
         toolkit = getattr(getattr(tool, "_func", None), "__self__", None)

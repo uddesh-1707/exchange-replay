@@ -19,9 +19,9 @@ import tempfile
 import threading
 import time
 from collections import OrderedDict
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, MutableMapping
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -30,11 +30,22 @@ from fastapi.responses import JSONResponse, StreamingResponse
 
 from exchange_replay.agent.graph import ExchangeWorkflowRunner
 from exchange_replay.agent.live import (
-    LiveToolCallingDriver, ReplayRecorder, _redact_action, build_chat_model, observed_strings,
+    LiveToolCallingDriver,
+    ReplayRecorder,
+    _redact_action,
+    build_chat_model,
+    observed_strings,
 )
 from exchange_replay.domain.db import ExchangeStore
 from exchange_replay.fixtures.case0 import (
-    CASE0_CATEGORIES, CASE0_ID, CASE0_PREFERENCES, KBD_NO_BACKLIGHT, KBD_ORIGINAL, THERM_GOOGLE, THERM_ORIGINAL, seed_case0,
+    CASE0_CATEGORIES,
+    CASE0_ID,
+    CASE0_PREFERENCES,
+    KBD_NO_BACKLIGHT,
+    KBD_ORIGINAL,
+    THERM_GOOGLE,
+    THERM_ORIGINAL,
+    seed_case0,
 )
 from exchange_replay.nvidia import MAX_CALLS_PER_MINUTE, MAX_RUN_DISPATCHES, NVIDIA_KEY_ENV, NVIDIA_MODEL, NvidiaChat
 from exchange_replay.pacer import RatePacer, SlidingWindowLimiter
@@ -67,7 +78,7 @@ class LiveRefused(Exception):
         self.status, self.code, self.message = status, code, message
 
 
-def client_ip(scope: dict[str, Any]) -> str:
+def client_ip(scope: MutableMapping[str, Any]) -> str:
     """The visitor's address as the ASGI server reports it.
 
     Forwarding headers are never read here. The hosted image runs Uvicorn trusting them only from private-network
@@ -198,7 +209,7 @@ class LiveRuns:
         return None
 
     def _today(self) -> str:
-        return datetime.fromtimestamp(self._clock(), timezone.utc).strftime("%Y-%m-%d")
+        return datetime.fromtimestamp(self._clock(), UTC).strftime("%Y-%m-%d")
 
     def _roll_day(self) -> None:
         today = self._today()

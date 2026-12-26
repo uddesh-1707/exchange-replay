@@ -71,11 +71,11 @@ class RetailAdapter:
             variants: dict[str, Any] = {}
             for old_id, new_id in zip(args["item_ids"], args["new_item_ids"]):
                 old = next((i for i in order.items if i.item_id == old_id), None)
-                product = db.products.get(old.product_id) if old else None
+                product = db.products.get(old.product_id) if old is not None else None
                 variant = product.variants.get(new_id) if product else None
                 variants[new_id] = ({"available": variant.available, "price": variant.price, "options": variant.options,
                                      "product_id": product.product_id}
-                                    if variant else None)
+                                    if variant is not None and product is not None else None)
             snap["variants"] = variants
         snap["outcome"] = self._outcome(kind, args)
         return snap

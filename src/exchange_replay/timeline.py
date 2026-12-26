@@ -107,7 +107,7 @@ def build_timeline(spans: list[dict[str, Any]]) -> list[dict[str, Any]]:
     ]
     leaves = [r for r in rows if r["leaf"]]
     if leaves:
-        max(leaves, key=lambda r: r["duration_ms"])["slowest"] = True
+        max(leaves, key=lambda r: float(r["duration_ms"] or 0))["slowest"] = True
     return rows
 
 

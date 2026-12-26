@@ -19,12 +19,12 @@ pytest.importorskip("tau2")
 
 import tau2.evaluator.evaluator_nl_assertions as nl  # noqa: E402
 import tau2.utils.llm_utils as llm_utils  # noqa: E402
+from evals import tau2_runner  # noqa: E402
 from tau2.data_model.message import UserMessage  # noqa: E402
 from tau2.domains.retail.environment import get_tasks  # noqa: E402
-
-from evals import tau2_runner  # noqa: E402
-from exchange_replay.tau2_gate.scoring import BudgetExceeded, SpendGuard, classify  # noqa: E402
 from tests import tau2_helpers  # noqa: E402,F401  (silences tau2's debug log)
+
+from exchange_replay.tau2_gate.scoring import BudgetExceeded, SpendGuard, classify  # noqa: E402
 
 CANNED = {"customer": "###STOP###", "agent": "Hello, how can I help?", "judge": '{"results": []}'}
 
@@ -87,7 +87,7 @@ def test_a_call_that_raises_is_charged_at_its_bound_and_counted_unreconciled(mon
     monkeypatch.setattr(llm_utils, "completion", broken)
     guard = SpendGuard(ceiling_usd=10.0, price_in=1.5, price_out=7.5, reserve_usd=0.3)
     with _metered(guard):
-        with pytest.raises(Exception):
+        with pytest.raises(ConnectionError):
             _say("agent_response")
 
     assert guard.calls == 1 and guard.unreconciled == 1
@@ -365,7 +365,7 @@ def test_unknown_charges_use_up_the_ceiling_and_the_next_call_is_refused_before_
     guard = SpendGuard(ceiling_usd=3.5, price_in=1.5, price_out=7.5, reserve_usd=0.0)  # two reservations of $1.634
     with _metered(guard):
         for _ in range(2):
-            with pytest.raises(Exception):
+            with pytest.raises(ConnectionError):
                 _say("agent_response")
         with pytest.raises(BudgetExceeded):
             _say("agent_response")

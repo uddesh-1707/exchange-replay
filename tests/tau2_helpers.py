@@ -5,7 +5,6 @@ from __future__ import annotations
 from typing import Any
 
 from loguru import logger
-
 from tau2.data_model.message import ToolCall
 from tau2.domains.retail.environment import get_tasks
 

@@ -6,7 +6,7 @@ and tau2's environment evaluator then compares the final database with the refer
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any, Optional
+from typing import Any
 
 from tau2.data_model.message import AssistantMessage, ToolCall, ToolMessage, UserMessage
 from tau2.evaluator.evaluator import EvaluationType
@@ -78,7 +78,7 @@ class ReferenceModel:
 class ReplayResult:
     task_id: str
     reward: float
-    db_match: Optional[bool]
+    db_match: bool | None
     writes: int
     commits: int
     invalid: int

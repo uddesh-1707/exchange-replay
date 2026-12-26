@@ -10,8 +10,8 @@ from __future__ import annotations
 import json
 
 import pytest
-
 from evals import tau2_runner
+
 from exchange_replay.tau2_gate.scoring import (
     AGENT_GATED,
     AGENT_STOCK,

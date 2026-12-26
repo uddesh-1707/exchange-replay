@@ -18,6 +18,8 @@ from typing import Any
 import httpx
 import pytest
 from fastapi.testclient import TestClient
+from tests.test_guided_page import _current, _press
+from tests.test_live_driver import seeded
 
 from exchange_replay import live_runs
 from exchange_replay.agent.graph import ScriptedNoKeyDriver
@@ -36,8 +38,6 @@ from exchange_replay.fixtures.case0 import (
 from exchange_replay.live_runs import LiveRuns, live_runs_from_env
 from exchange_replay.nvidia import MAX_CALLS_PER_MINUTE, NVIDIA_KEY_ENV, NvidiaChat
 from exchange_replay.public_demo import SANDBOX_COOKIE, create_public_app
-from tests.test_guided_page import _current, _press
-from tests.test_live_driver import seeded
 
 CANARY = "nvapi-CANARY-0d9f3b7c51e84a62"
 PASSCODE = "open-sesame-4821"
@@ -252,7 +252,7 @@ def test_passcode_rules(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None
 
     no_cookie = client.post("/live/runs", headers=ORIGIN)
     cross = client.post("/live/login", data={"passcode": PASSCODE}, headers={"Origin": "https://evil.example"})
-    wrong = [sign_in(client, "guess-%d" % n).status_code for n in range(5)]
+    wrong = [sign_in(client, f"guess-{n}").status_code for n in range(5)]
     sixth = sign_in(client)
 
     assert no_cookie.status_code == 403 and no_cookie.json()["code"] == "presenter_only"

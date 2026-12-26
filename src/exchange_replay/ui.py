@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import html
 import os
-import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -12,7 +11,8 @@ from typing import Any
 from fastapi import FastAPI
 from fastapi.staticfiles import StaticFiles
 
-from exchange_replay.timeline import build_timeline, plain_reason as _plain_reason, render_timeline
+from exchange_replay.timeline import build_timeline, render_timeline
+from exchange_replay.timeline import plain_reason as _plain_reason
 
 STATIC_DIR = Path(__file__).parent / "static"
 
@@ -262,6 +262,7 @@ def _stage_body(step: int, bundle: dict[str, Any], spans: list[dict[str, Any]], 
         )
     elif step == 9 and bundle["receipt"]:
         r = bundle["receipt"]
+        assert latest is not None  # a receipt only exists once a V2 proposal was made
         parts.append(refund(latest) + _diff(latest))
         parts.append(
             callout(
@@ -483,8 +484,8 @@ def _top_bar(
             '<noscript><div class="roles">'
             + "".join(
                 f'<form method="post" action="/demo/role"><input type="hidden" name="role" value="{v}">'
-                f'<button type="submit" class="ghost">{l}</button></form>'
-                for v, l in (("customer", "Act as customer"), ("supervisor", "Act as supervisor"), ("fault", "Act as demo fault"))
+                f'<button type="submit" class="ghost">{label}</button></form>'
+                for v, label in (("customer", "Act as customer"), ("supervisor", "Act as supervisor"), ("fault", "Act as demo fault"))
             )
             + "</div></noscript>"
         )

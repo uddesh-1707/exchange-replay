@@ -16,10 +16,6 @@ from tau2.data_model.message import AssistantMessage, ToolCall, ToolMessage, Use
 from tau2.data_model.tasks import EnvFunctionCall  # noqa: E402
 from tau2.domains.retail.data_model import GiftCard  # noqa: E402
 from tau2.domains.retail.environment import get_environment  # noqa: E402
-
-from exchange_replay.tau2_gate.actions import WRITE_TOOLS  # noqa: E402
-from exchange_replay.tau2_gate.agent import GatedRetailAgent  # noqa: E402
-from exchange_replay.tau2_gate.bridge import bridge_for_tools  # noqa: E402
 from tests.tau2_helpers import (  # noqa: E402
     approve,
     fresh_gate,
@@ -30,6 +26,10 @@ from tests.tau2_helpers import (  # noqa: E402
     usable_reference_write,
     verify_customer,
 )
+
+from exchange_replay.tau2_gate.actions import WRITE_TOOLS  # noqa: E402
+from exchange_replay.tau2_gate.agent import GatedRetailAgent  # noqa: E402
+from exchange_replay.tau2_gate.bridge import bridge_for_tools  # noqa: E402
 
 
 def _call(kind, args, call_id="c1"):

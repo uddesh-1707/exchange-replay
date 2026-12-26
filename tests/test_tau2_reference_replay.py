@@ -15,9 +15,9 @@ pytest.importorskip("tau2")
 pytestmark = pytest.mark.full_split
 
 from tau2.domains.retail.environment import get_tasks  # noqa: E402
+from tests import tau2_helpers  # noqa: E402,F401  (silences tau2's debug log)
 
 from exchange_replay.tau2_gate.replay import replay_task  # noqa: E402
-from tests import tau2_helpers  # noqa: E402,F401  (silences tau2's debug log)
 
 # Reference writes that tau2's own tool rejects, so tau2's checker skips them too; the gate must not run them.
 TAU2_REJECTED_REFERENCE_WRITES = {"64": ["exchange_delivered_order_items #W7464385"],

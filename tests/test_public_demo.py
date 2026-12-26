@@ -6,11 +6,11 @@ and supervisor demo roles, reset-to-start data, basic rate limits and fault cont
 
 from __future__ import annotations
 
-from pathlib import Path
-
 import os
 import subprocess
 import sys
+from pathlib import Path
+
 import pytest
 from fastapi.testclient import TestClient
 

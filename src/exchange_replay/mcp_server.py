@@ -9,7 +9,7 @@ from typing import Any
 
 from mcp.server.mcpserver import MCPServer
 
-from exchange_replay.domain.db import ExchangeStore, POLICY_VERSION
+from exchange_replay.domain.db import POLICY_VERSION, ExchangeStore
 
 
 class ReadOnlyCatalogAdapter:

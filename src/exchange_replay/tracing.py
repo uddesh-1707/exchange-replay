@@ -5,16 +5,17 @@ from __future__ import annotations
 import json
 import os
 import re
-from urllib.parse import urlsplit
+from collections.abc import Sequence
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import Any
+from urllib.parse import urlsplit
 
-from opentelemetry.sdk.trace import ReadableSpan, TracerProvider
 from opentelemetry.sdk.resources import Resource
+from opentelemetry.sdk.trace import ReadableSpan, TracerProvider
+from opentelemetry.sdk.trace.export import BatchSpanProcessor, SimpleSpanProcessor, SpanExporter, SpanExportResult
 from opentelemetry.sdk.util.instrumentation import InstrumentationScope
 from opentelemetry.trace import SpanContext, Status
-from opentelemetry.sdk.trace.export import BatchSpanProcessor, SimpleSpanProcessor, SpanExporter, SpanExportResult
 
 OTLP_ENDPOINT_ENV = "EXCHANGE_REPLAY_OTLP_ENDPOINT"
 PHOENIX_PROJECT = "exchange-replay"
@@ -72,10 +73,11 @@ class PersistentRedactedExporter(SpanExporter):
         self.store = store
         self._memory_spans: list[dict[str, Any]] = []
 
-    def export(self, spans: list[ReadableSpan]) -> SpanExportResult:  # type: ignore[override]
+    def export(self, spans: Sequence[ReadableSpan]) -> SpanExportResult:
         batch: list[dict[str, Any]] = []
         for span in spans:
             ctx = span.get_span_context()
+            assert ctx is not None  # a finished span always has its own context
             parent = span.parent
             attrs = sanitize_attributes(dict(span.attributes or {}))
             record = {
@@ -99,7 +101,7 @@ class PersistentRedactedExporter(SpanExporter):
                         duration_ms=record["duration_ms"],
                         attributes_json=json.dumps(attrs, sort_keys=True),
                         status=record["status"],
-                        created_at=datetime.now(timezone.utc).isoformat(),
+                        created_at=datetime.now(UTC).isoformat(),
                     ))
             else:
                 self._memory_spans.append(record)
@@ -129,7 +131,7 @@ class RedactingForwardExporter(SpanExporter):
     def _bare(ctx: SpanContext) -> SpanContext:
         return SpanContext(ctx.trace_id, ctx.span_id, ctx.is_remote, ctx.trace_flags)
 
-    def export(self, spans: Any) -> SpanExportResult:  # type: ignore[override]
+    def export(self, spans: Any) -> SpanExportResult:
         resource = Resource({"service.name": "exchange-replay", "openinference.project.name": PHOENIX_PROJECT})
         clean = [
             ReadableSpan(
@@ -189,7 +191,7 @@ class LocalPhoenixExporter(SpanExporter):
         self._session = requests.Session()
         self._session.trust_env = False
 
-    def export(self, spans: Any) -> SpanExportResult:  # type: ignore[override]
+    def export(self, spans: Any) -> SpanExportResult:
         from opentelemetry.exporter.otlp.proto.common.trace_encoder import encode_spans
 
         try:
@@ -233,16 +235,18 @@ class TraceManager:
         self.tracer = self.provider.get_tracer("exchange_replay")
 
     def flush(self) -> None:
+        assert self.provider is not None  # __post_init__ always sets it
         self.provider.force_flush(5000)
 
     def close(self) -> None:
         if self._owns_provider:
+            assert self.provider is not None  # __post_init__ always sets it
             self.provider.shutdown()
             self._owns_provider = False
 
     def export_case_json(self, case_id: str) -> str:
         payload = {
-            "exported_at": datetime.now(timezone.utc).isoformat(),
+            "exported_at": datetime.now(UTC).isoformat(),
             "case_id": case_id,
             "redacted": True,
             "spans": self.exporter.for_case(case_id),

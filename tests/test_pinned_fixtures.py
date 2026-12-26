@@ -4,6 +4,7 @@ from pathlib import Path
 
 from evals.fixtures import fixture_sha256, load_pinned_cases, seed_holdout_case
 from evals.runner import load_manifest
+
 from exchange_replay.domain.db import ExchangeStore
 from exchange_replay.mcp_server import ReadOnlyCatalogAdapter
 
@@ -47,7 +48,13 @@ def test_case0_is_seeded_from_the_pinned_upstream_rows(tmp_path: Path) -> None:
     """EXR-3 review: case 0 uses upstream customer, order and item IDs, and the agent reads them."""
     from exchange_replay.agent.baseline import PlainReActBaseline
     from exchange_replay.fixtures.case0 import (
-        CASE0_CUSTOMER_ID, CASE0_ID, CASE0_ORDER_ID, CASE0_PREFERENCES, TAU2_BENCH_REVISION, load_case0, seed_case0,
+        CASE0_CUSTOMER_ID,
+        CASE0_ID,
+        CASE0_ORDER_ID,
+        CASE0_PREFERENCES,
+        TAU2_BENCH_REVISION,
+        load_case0,
+        seed_case0,
     )
 
     assert TAU2_BENCH_REVISION == "9daa383b5fe51615248e320759c86a9e100ba5fa"
