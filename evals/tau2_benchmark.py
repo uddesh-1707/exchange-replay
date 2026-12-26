@@ -54,7 +54,7 @@ def load_plan(path: Path) -> dict[str, Any]:
 def run_args(plan: dict[str, Any], agent: dict[str, Any], runs: Path, spend: str, extra: str) -> list[str]:
     folder = runs / slug(agent["model"])
     return ["--live", "--spend-approval", spend, "--extra-trials-approval", extra, "--free-tier", "--rpm", f"{RPM:g}",
-            "--workers", str(WORKERS), "--trials", str(plan["trials"]), "--independent-judge",
+            "--workers", str(agent.get("workers", WORKERS)), "--trials", str(plan["trials"]), "--independent-judge",
             "--agent-model", agent["model"], "--user-model", plan["customer"], "--judge-model", plan["judge"],
             "--state-file", str(folder / "state.json"), "--transcripts-dir", str(folder / "transcripts"),
             "--json", str(folder / "result.json"), "--report", str(folder / "report.md")]
