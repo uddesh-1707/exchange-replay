@@ -10,10 +10,11 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from exchange_replay.tau2_gate.actions import RetailAdapter, args_key, is_write, target_of
-from exchange_replay.tau2_gate.policy import AutoPolicySupervisor, read_customer_reply
+from exchange_replay.tau2_gate.policy import PENDING_ONLY_KINDS, AutoPolicySupervisor, read_customer_reply
 from exchange_replay.tau2_gate.store import CommitDecision, GateStore, canonical_hash
 
 AUTH_TOOLS = ("find_user_id_by_email", "find_user_id_by_name_zip")
+ADDRESS_OR_PAYMENT_KINDS = ("modify_pending_order_address", "modify_pending_order_payment")
 # tau2's agent builder hands a factory the tools but not the environment, so the bridge is found from the toolkit.
 # Keyed by toolkit id with weak values: a bridge holds its toolkit, so the id cannot be reused while the entry lives,
 # and a finished session's database and store are freed instead of kept by this table.
@@ -34,6 +35,7 @@ def bridge_for_tools(tools: list[Any]) -> GateBridge | None:
 class ProposeResult:
     proposal: dict[str, Any] | None
     error: str | None = None
+    tool_refused: bool = False
 
 
 @dataclass
@@ -63,6 +65,7 @@ class GateBridge:
         # Revalidation and the write must not interleave with another commit on the same toolkit.
         self.lock = threading.RLock()
         self._last_shown: list[str] = []
+        self._last_shown_text = ""
         # call id -> proposal id for the calls this engine issued; a commit also needs its proposal to still be approved, which one commit consumes.
         self._commit_calls: dict[str, str] = {}
         _BRIDGES[id(tools)] = self
@@ -82,30 +85,53 @@ class GateBridge:
             if isinstance(value, str) and value and not value.startswith("Error"):
                 self.authenticated_user = value
 
-    def propose(self, kind: str, args: dict[str, Any]) -> ProposeResult:
+    def propose(self, kind: str, args: dict[str, Any], *, refresh: bool = False) -> ProposeResult:
+        """Record a proposal for a model's write call. `refresh` re-proposes a waiting proposal from new state; it is the
+        gate's own step, so it is left out of the counts of model proposals."""
+        result = self._propose(kind, args)
+        if not refresh:
+            if result.proposal is None:
+                self.stats.invalid_proposals += 1
+                if result.tool_refused:
+                    self.stats.invalid_actions.append(f"{kind} {target_of(kind, args)}")
+            else:
+                self.stats.proposals += 1
+        return result
+
+    def _propose(self, kind: str, args: dict[str, Any]) -> ProposeResult:
         if not is_write(kind):
             raise ValueError(f"{kind} is not a gated write tool")
         with self.lock:
             refusal = self._unverified_target(kind, args)
             if refusal:
-                self.stats.invalid_proposals += 1
                 return ProposeResult(None, f"Error: {refusal}")
             try:
                 snapshot = self.adapter.snapshot(kind, args)
             except Exception as exc:  # malformed model arguments, e.g. a missing key
-                self.stats.invalid_proposals += 1
                 return ProposeResult(None, f"Error: invalid arguments for {kind}: {exc}")
             outcome = snapshot["outcome"]
             if not outcome["ok"]:
-                self.stats.invalid_proposals += 1
-                self.stats.invalid_actions.append(f"{kind} {target_of(kind, args)}")
-                return ProposeResult(None, f"Error: {outcome['error']}")
+                return ProposeResult(None, f"Error: {outcome['error']}", tool_refused=True)
+            locked = self._locked_order(kind, args)
+            if locked:
+                return ProposeResult(None, f"Error: {locked}")
             terms = self.adapter.terms_text(kind, args, outcome["result"])
             proposal = self.store.create_proposal(conversation_id=self.conversation_id, action_kind=kind,
                                                   target=target_of(kind, args), arguments=args, terms_text=terms,
                                                   snapshot=snapshot)
-            self.stats.proposals += 1
             return ProposeResult(proposal)
+
+    def _locked_order(self, kind: str, args: dict[str, Any]) -> str | None:
+        """The pinned tools accept 'pending (item modified)', but the policy check would reject the write after the
+        customer's yes; refusing it here keeps the customer from being asked to approve a change that cannot happen."""
+        if kind not in PENDING_ONLY_KINDS:
+            return None
+        order = self.adapter.db.orders.get(args["order_id"])
+        if order is None or order.status == "pending":
+            return None
+        return (f"Order {order.order_id} has status '{order.status}'. Policy allows a cancel, address, payment or item "
+                "change only on an order whose status is exactly 'pending', so this order cannot be changed or "
+                "cancelled any more. Tell the customer.")
 
     def _unverified_target(self, kind: str, args: dict[str, Any]) -> str | None:
         """Checked before any terms are built, so another account's details never reach the customer."""
@@ -129,8 +155,12 @@ class GateBridge:
 
     def open_for_terms(self) -> list[dict[str, Any]]:
         """The one proposal whose terms the next agent message must carry. Others stay queued, so a plain yes can only
-        answer the terms it was given."""
-        return self.store.list_proposals(self.conversation_id, ("proposed", "terms_shown"))[:1]
+        answer the terms it was given. An item change waits behind an address or payment change on the same order,
+        because the item change locks the order and the policy check would then reject the other change."""
+        open_ = self.store.list_proposals(self.conversation_id, ("proposed", "terms_shown"))
+        unlocking = {p["target"] for p in open_ if p["action_kind"] in ADDRESS_OR_PAYMENT_KINDS}
+        ready = [p for p in open_ if not (p["action_kind"] == "modify_pending_order_items" and p["target"] in unlocking)]
+        return ready[:1]
 
     def terms_block(self) -> str:
         return "\n".join(f"[{p['proposal_id']}] {p['terms_text']}" for p in self.open_for_terms())
@@ -141,6 +171,7 @@ class GateBridge:
         shown = [p["proposal_id"] for p in proposals if p["terms_text"] in text]
         self.store.mark_terms_shown(shown, text)
         self._last_shown = shown
+        self._last_shown_text = text
 
     def on_customer_reply(self, text: str) -> list[str]:
         """Apply the customer's reply to the proposals the last agent message showed. Returns notes for the agent."""
@@ -155,7 +186,7 @@ class GateBridge:
                 proposal = self.store.get_proposal(proposal_id)
                 if proposal["status"] != "terms_shown":
                     continue
-                verdict = read_customer_reply(text, proposal["action_kind"])
+                verdict = read_customer_reply(text, proposal["action_kind"], self._last_shown_text)
                 entry["verdict"] = verdict
                 if verdict == "unclear":
                     self._last_shown.append(proposal_id)
@@ -222,6 +253,16 @@ class GateBridge:
         self.stats.commits += 1
         self.stats.commits_by_kind[ticket.action_kind] = self.stats.commits_by_kind.get(ticket.action_kind, 0) + 1
         self._committed.append((ticket.action_kind, str(ticket.arguments.get("order_id", ticket.arguments.get("user_id")))))
+        self._refresh_open_on(target_of(ticket.action_kind, ticket.arguments))
+
+    def _refresh_open_on(self, target: str) -> None:
+        """A commit changes the target's state, so every proposal still waiting for a yes on that target would be
+        blocked at its own commit. Each is proposed again from the new state before the customer is asked; one the
+        tools or the policy now refuse stays as it was, and the policy check or the commit-time comparison stops it."""
+        with self.lock:
+            for waiting in self.store.list_proposals(self.conversation_id, ("proposed", "terms_shown")):
+                if waiting["target"] == target:
+                    self.propose(waiting["action_kind"], json.loads(waiting["args_json"]), refresh=True)
 
     @staticmethod
     def new_call_id() -> str:

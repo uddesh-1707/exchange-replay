@@ -157,6 +157,20 @@ def test_a_yes_names_only_the_shown_action_and_scope_and_a_clear_no_stays_a_decl
     assert read_customer_reply(reply, kind) == expected
 
 
+@pytest.mark.parametrize("reply, expected", [
+    ("Yes, I confirm all three proposals", "confirm"),
+    ("Yes, I confirm both proposals.", "confirm"),
+    ("Yes, please go ahead with the proposal.", "confirm"),
+    ("Yes, I confirm all three proposals and both orders.", "unclear"),
+    ("Yes, I confirm three of them.", "unclear"),
+    ("Yes, I confirm all three proposals:\n\n1. Cancel order #W9348897.", "unclear"),
+])
+def test_a_yes_to_the_proposals_answers_the_shown_one_and_names_no_wider_order_scope(reply, expected):
+    # Intent source: the ask that "Yes, I confirm all three proposals" confirms each shown proposal; the gate shows one
+    # proposal's terms at a time, so the yes answers the one shown. Without the shown message a recap stays unclear.
+    assert read_customer_reply(reply, "cancel_pending_order") == expected
+
+
 def test_the_displayed_terms_are_part_of_what_a_yes_approves():
     store = GateStore()
     first = _proposal(store)

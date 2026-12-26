@@ -47,15 +47,44 @@ _DASHES = str.maketrans({"\u2018": "'", "\u2019": "'", "\u201b": "'", "\u2014": 
                          "\u2015": ","})
 
 
-def read_customer_reply(text: str, action_kind: str | None = None) -> str:
+# "Proposal" is the gate's own word for terms it holds, and the customer is shown one proposal's terms at a time, so a
+# yes to "all three proposals" or "both proposals" agrees to the shown terms; the others are shown and asked about in
+# turn. "Both", number words and "proposals" count only inside such a phrase, never against orders or items.
+_COUNT = r"(?:two|three|four|five|six)"
+PROPOSALS = re.compile(rf"\b(?:(?:all|both)\s+(?:of\s+)?(?:(?:the|these|those|your|my)\s+)?(?:{_COUNT}\s+)?proposals"
+                       rf"|(?:(?:the|these|those|your|my)\s+)?(?:{_COUNT}\s+)?proposals"
+                       r"|(?:the|this|that|your)\s+proposal)\b")
+# A recap after a clear yes may only repeat what the customer was shown. These words add a condition, a correction or a
+# second request even when the agent's own message happens to contain them.
+RECAP_STOP_WORDS = {"but", "not", "no", "instead", "except", "only", "if", "unless", "wait", "actually", "however",
+                    "also", "rather", "dont", "don't", "can't", "cant", "won't", "maybe"}
+RECAP_WORDS = {"to", "for", "and", "the", "of", "a", "an", "on", "in", "with", "is", "are", "will", "be", "new",
+               "proposal", "proposals", "please", "thanks", "thank", "you"}
+
+
+def read_customer_reply(text: str, action_kind: str | None = None, shown_text: str | None = None) -> str:
     """'confirm' only for an unqualified yes to the terms just shown, 'decline' for a clear no, else 'unclear'.
 
     The reply must open with a yes word, "that's" or "I", and every word must be a yes word, plain filler or a word
     that only names going ahead with the shown action (`action_kind` is the write tool of the proposal whose
     terms were shown). Nothing but commas, full stops and exclamation marks may sit
     between words (curly quotes and dashes are normalised first), so a question ("Yes?"), a digit, a condition or a
-    second request is never a yes."""
-    lowered = text.translate(_DASHES).lower()
+    second request is never a yes.
+
+    With `shown_text`, the agent message the customer answered, a yes line ending at a colon or line break may be
+    followed by a recap whose every word and number appears in that message, with no question mark and none of
+    `RECAP_STOP_WORDS`: the customer repeating back what they were shown adds nothing to agree to."""
+    whole = _read_yes_line(text, action_kind)
+    if whole == "confirm" or not shown_text:
+        return whole
+    split = re.search(r"[:\n]", text)
+    if split and split.start() > 0 and _read_yes_line(text[:split.start()], action_kind) == "confirm":
+        return "confirm" if _echoes(text[split.end():], shown_text, action_kind) else "unclear"
+    return whole
+
+
+def _read_yes_line(text: str, action_kind: str | None) -> str:
+    lowered = PROPOSALS.sub(" ", text.translate(_DASHES).lower())
     words = re.findall(r"[a-z']+", lowered)
     accepted = (YES_WORDS | FILLER_WORDS | GENERIC_ACTION_WORDS | ACTION_WORDS.get(action_kind or "", set())
                 | {"items"})  # "items" is checked as a phrase below
@@ -68,6 +97,17 @@ def read_customer_reply(text: str, action_kind: str | None = None) -> str:
     if DECLINE.match(text) and not any(w in YES_WORDS for w in words):
         return "decline"
     return "unclear"
+
+
+def _echoes(recap: str, shown_text: str, action_kind: str | None) -> bool:
+    # List numbers and bullets at a line start only lay the recap out; a number anywhere else must be in the message.
+    lowered = re.sub(r"(?m)^\s*(?:\d+[.)]|[-*\u2022])\s+", " ", recap.translate(_DASHES).lower())
+    if "?" in lowered:
+        return False
+    shown = set(re.findall(r"[a-z0-9']+", shown_text.translate(_DASHES).lower()))
+    allowed = shown | YES_WORDS | RECAP_WORDS | ACTION_WORDS.get(action_kind or "", set())
+    words = re.findall(r"[a-z0-9']+", lowered)
+    return all(w not in RECAP_STOP_WORDS and w in allowed for w in words)
 
 
 @dataclass(frozen=True)
