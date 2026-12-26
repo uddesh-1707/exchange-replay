@@ -157,6 +157,12 @@ class RetailAdapter:
             settle = (f"you pay an additional {_money(diff)}" if diff > 0 else
                       f"you receive a refund of {_money(diff)}" if diff < 0 else "there is no price difference")
             text += f"With {args['payment_method_id']}, {settle}. "
+        if kind == "modify_pending_order_items":
+            # The pinned policy: after an item change the agent can no longer modify or cancel the order. Saying so
+            # before the yes lets a customer who still wants an address or payment change ask for it first.
+            return text + ("This can only be done once for the order, and afterwards the order cannot be changed or "
+                           "cancelled, including its address and payment method. Reply yes to confirm, or tell me what "
+                           "to change.")
         return text + "This can only be done once for the order. Reply yes to confirm, or tell me what to change."
 
     @staticmethod

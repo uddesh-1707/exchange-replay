@@ -80,8 +80,12 @@ class GatedRetailAgent(LLMAgent):
         result = self.bridge.propose(call.name, call.arguments)
         if result.proposal is None:
             return f"{result.error} Nothing was proposed."
-        return (f"HELD, NOT RUN. Proposal {result.proposal['proposal_id']} is recorded. The system will show the customer "
+        held = (f"HELD, NOT RUN. Proposal {result.proposal['proposal_id']} is recorded. The system will show the customer "
                 "its exact terms. Send the customer a short message and wait for their reply.")
+        if call.name == "modify_pending_order_items":
+            held += (" This item change locks the order. If the customer also wants this order's address or payment "
+                     "method changed, propose that change now: the system shows it first.")
+        return held
 
     def _with_terms(self, reply: AssistantMessage) -> AssistantMessage:
         terms = self.bridge.terms_block()

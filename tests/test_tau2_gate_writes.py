@@ -395,19 +395,128 @@ def test_a_changed_variant_option_after_approval_blocks_the_commit(kind):
 
 
 @pytest.mark.parametrize("kind", ["modify_pending_order_address", "modify_pending_order_payment"])
-def test_supervisor_rejects_an_edit_to_an_order_whose_items_were_already_modified(kind):
+def test_an_edit_to_an_order_whose_items_were_already_modified_is_refused_before_the_customer_is_asked(kind):
+    # Intent source: the ask that the item-change-first trap no longer reaches a policy rejection after the customer's
+    # yes. The pinned tool accepts this order, so only the gate's own check stops it.
     _, args = usable_reference_write(kind)
     env, bridge, store = fresh_gate()
     env.tools.db.orders[args["order_id"]].status = "pending (item modified)"
     verify_customer(env, env.tools.db.orders[args["order_id"]].user_id)
+
+    result = bridge.propose(kind, args)
+
+    assert result.proposal is None and "exactly 'pending'" in result.error
+    assert store.list_proposals("conv") == [] and bridge.terms_block() == ""
+    assert bridge.stats.invalid_proposals == 1 and bridge.stats.invalid_actions == []
+
+
+@pytest.mark.parametrize("kind", ["modify_pending_order_address", "modify_pending_order_payment"])
+def test_supervisor_rejects_an_edit_when_the_items_were_modified_after_it_was_proposed(kind):
+    _, args = usable_reference_write(kind)
+    env, bridge, store = fresh_gate()
+    verify_customer(env, env.tools.db.orders[args["order_id"]].user_id)
     proposal = bridge.propose(kind, args).proposal
-    assert proposal is not None, "the pinned tool is expected to accept this order"
     bridge.record_agent_text(bridge.terms_block())
+    env.tools.db.orders[args["order_id"]].status = "pending (item modified)"
 
     notes = bridge.on_customer_reply("Yes")
 
     assert store.get_proposal(proposal["proposal_id"])["status"] == "rejected"
     assert "exactly 'pending'" in notes[0]
+
+
+def _task_write(task_id, kind, order_id):
+    return next(a for t, a in reference_writes(kind) if t == task_id and a.get("order_id") == order_id)
+
+
+# tau2 retail test task 42: three address changes (two orders and the account), then an item change on one of those
+# orders. The reply below opens as the customer's reply in trial 1 of the gated rerun of the 40-task split did, which
+# the gate read as unclear; that trial's recap was not kept, so the recap here repeats the shown message.
+TASK_42_ORDER = "#W9583042"
+TASK_42_PROSE = ("I will update the shipping address on orders #W9583042 and #W4082615, and the default address on your "
+                 "account, to 445 Maple Drive, Suite 394, Fort Worth, TX, USA, 76165. Here is the first change.")
+TASK_42_ADDRESS = "445 Maple Drive, Suite 394, Fort Worth, TX, USA, 76165"
+
+
+def _task_42_reply(new_address):
+    return ("Yes, I confirm all three proposals:\n\n"
+            f"1. **Address update - Order #W9583042**: {new_address}\n"
+            f"2. **Address update - Order #W4082615**: {new_address}\n"
+            f"3. **Default address on account**: {new_address}")
+
+
+@pytest.mark.parametrize("reply, status", [
+    (_task_42_reply(TASK_42_ADDRESS), "approved"),
+    ("Yes, I confirm all three proposals", "approved"),
+    ("Yes.\nThat's correct, please go ahead.", "approved"),
+    (_task_42_reply("445 Maple Drive, Suite 395, Fort Worth, TX, USA, 76165"), "terms_shown"),
+    (_task_42_reply(TASK_42_ADDRESS) + "\nAlso cancel order #W4082615.", "terms_shown"),
+    (_task_42_reply(TASK_42_ADDRESS) + "\nIs that right?", "terms_shown"),
+])
+def test_a_yes_to_all_proposals_confirms_the_shown_one_when_any_recap_only_repeats_the_shown_message(reply, status):
+    # Intent source: the ask that a reply such as "Yes, I confirm all three proposals" confirms each shown proposal.
+    kind = "modify_pending_order_address"
+    args = _task_write("42", kind, TASK_42_ORDER)
+    env, bridge, store = fresh_gate()
+    verify_customer(env, owner_of(env, kind, args))
+    proposal_id = bridge.propose(kind, args).proposal["proposal_id"]
+    bridge.record_agent_text(TASK_42_PROSE + "\n\n" + bridge.terms_block())
+
+    bridge.on_customer_reply(reply)
+
+    assert store.get_proposal(proposal_id)["status"] == status
+
+
+def test_an_item_change_waits_behind_an_address_change_on_its_order_and_both_commit():
+    # Intent source: the ask that the order trap no longer reaches a policy rejection: when the model proposes the item
+    # change first, the address change on the same order is shown and committed first, and the item change is proposed
+    # again from the new state so its own commit is not blocked.
+    order_id = "#W4082615"
+    items = _task_write("42", "modify_pending_order_items", order_id)
+    address = _task_write("42", "modify_pending_order_address", order_id)
+    env, bridge, store = fresh_gate()
+    verify_customer(env, env.tools.db.orders[order_id].user_id)
+    first_items = bridge.propose("modify_pending_order_items", items).proposal["proposal_id"]
+    address_id = bridge.propose("modify_pending_order_address", address).proposal["proposal_id"]
+
+    assert [p["proposal_id"] for p in bridge.open_for_terms()] == [address_id]
+    bridge.record_agent_text(bridge.terms_block())
+    bridge.on_customer_reply("Yes, please go ahead.")
+    assert not env.get_response(issued_call(bridge, "modify_pending_order_address", address, "c1")).error
+
+    assert store.get_proposal(first_items)["status"] == "superseded"
+    bridge.record_agent_text(bridge.terms_block())
+    bridge.on_customer_reply("Yes, please go ahead.")
+    assert not env.get_response(issued_call(bridge, "modify_pending_order_items", items, "c2")).error
+
+    order = env.tools.db.orders[order_id]
+    assert (order.address.address1, order.address.address2, order.status) == (
+        "445 Maple Drive", "Suite 394", "pending (item modified)")
+    assert [p["status"] for p in store.list_proposals("conv")] == ["superseded", "committed", "committed"]
+    assert bridge.stats.proposals == 2
+
+
+def test_item_change_terms_and_the_held_note_say_the_order_locks():
+    # Intent source: the ask that the order trap no longer reaches a policy rejection; the pinned policy says an item
+    # change leaves the order unable to be modified or cancelled.
+    order_id = "#W4082615"
+    items = _task_write("42", "modify_pending_order_items", order_id)
+    env, bridge, _ = fresh_gate()
+    verify_customer(env, env.tools.db.orders[order_id].user_id)
+    sent = []
+    script = _Script("modify_pending_order_items", items)
+
+    def model(**kw):
+        sent.append(list(kw["messages"]))
+        return script()
+
+    agent = GatedRetailAgent(tools=env.get_tools(), domain_policy=env.get_policy(), llm="scripted", bridge=bridge,
+                             generate_fn=model)
+    reply, _ = agent.generate_next_message(UserMessage(role="user", content="Change the jigsaw."), agent.get_init_state())
+
+    held = [m for m in sent[1] if m.role == "tool"][-1].content
+    assert "address or payment method changed, propose that change now" in held
+    assert "cannot be changed or cancelled, including its address and payment method" in reply.content
 
 
 def test_supervisor_rejects_an_exchange_to_the_same_item_option():
