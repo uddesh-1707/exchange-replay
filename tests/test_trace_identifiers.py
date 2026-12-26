@@ -18,7 +18,7 @@ def _client(tmp_path: Path):
 
 
 def _span_rows(tmp_path: Path) -> list[tuple[str, str, str]]:
-    conn = sqlite3.connect(tmp_path / "ex.db")
+    conn = sqlite3.connect(tmp_path / "ex.db.traces")
     try:
         return conn.execute("SELECT name, status, attributes_json FROM trace_spans WHERE name LIKE 'api.%'").fetchall()
     finally:

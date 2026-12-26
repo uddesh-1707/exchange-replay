@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from typing import Any
 
-from exchange_replay.domain.db import ExchangeStore, iso_now
+from exchange_replay.domain.db import DEFAULT_STOCK_QTY, ExchangeStore, iso_now
 from exchange_replay.domain.models import CaseStatus
 
 
@@ -33,14 +33,14 @@ def seed_pinned_case(store: ExchangeStore, source: dict[str, Any], *, case_id: s
         for order in source["orders"]:
             for item in order["items"]:
                 conn.execute(
-                    "INSERT OR IGNORE INTO catalog_variants VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    "INSERT OR IGNORE INTO catalog_variants (variant_id, product_id, category, title, attributes_json, price_cents, available, stock_qty) VALUES (?, ?, ?, ?, ?, ?, ?, 0)",
                     (item["item_id"], item["product_id"], item["product_id"], _titled(item["name"], item["options"]), json.dumps(item["options"]), item["price_cents"], 0),
                 )
         for product in source["products"]:
             for variant in product["variants"]:
                 conn.execute(
-                    "INSERT OR REPLACE INTO catalog_variants VALUES (?, ?, ?, ?, ?, ?, ?)",
-                    (variant["item_id"], product["product_id"], product["product_id"], _titled(product["name"], variant["options"]), json.dumps(variant["options"]), variant["price_cents"], int(variant["available"])),
+                    "INSERT OR REPLACE INTO catalog_variants (variant_id, product_id, category, title, attributes_json, price_cents, available, stock_qty) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    (variant["item_id"], product["product_id"], product["product_id"], _titled(product["name"], variant["options"]), json.dumps(variant["options"]), variant["price_cents"], int(variant["available"]), DEFAULT_STOCK_QTY if variant["available"] else 0),
                 )
         for order in source["orders"]:
             conn.execute(

@@ -35,8 +35,9 @@ class DemoFaultAdapter:
             if row is None:
                 raise DomainGuardError("variant_not_found", f"Variant {variant_id} not found", 404)
             conn.execute(
-                "UPDATE catalog_variants SET available = ? WHERE variant_id = ?",
-                (1 if available else 0, variant_id),
+                "UPDATE catalog_variants SET available = ?, stock_qty = CASE WHEN ? THEN MAX(stock_qty, 1) ELSE 0 END "
+                "WHERE variant_id = ?",
+                (1 if available else 0, 1 if available else 0, variant_id),
             )
             if case_id:
                 self.store._audit(

@@ -73,6 +73,7 @@ class PersistentRedactedExporter(SpanExporter):
         self._memory_spans: list[dict[str, Any]] = []
 
     def export(self, spans: list[ReadableSpan]) -> SpanExportResult:  # type: ignore[override]
+        batch: list[dict[str, Any]] = []
         for span in spans:
             ctx = span.get_span_context()
             parent = span.parent
@@ -89,7 +90,7 @@ class PersistentRedactedExporter(SpanExporter):
             case_id = attrs.get("case_id")
             if self.store is not None:
                 if isinstance(case_id, str):
-                    self.store.record_trace_span(
+                    batch.append(dict(
                         span_id=record["span_id"],
                         case_id=case_id,
                         trace_id=record["trace_id"],
@@ -99,9 +100,11 @@ class PersistentRedactedExporter(SpanExporter):
                         attributes_json=json.dumps(attrs, sort_keys=True),
                         status=record["status"],
                         created_at=datetime.now(timezone.utc).isoformat(),
-                    )
+                    ))
             else:
                 self._memory_spans.append(record)
+        if batch:
+            self.store.record_trace_spans(batch)
         return SpanExportResult.SUCCESS
 
     def for_case(self, case_id: str) -> list[dict[str, Any]]:

@@ -27,8 +27,6 @@ POLICY_VERSION = "retail-v1"
 DEFAULT_PROPOSAL_TTL_SECONDS = 900
 
 SCHEMA_SQL = """
-PRAGMA foreign_keys = ON;
-
 CREATE TABLE IF NOT EXISTS customers (
     customer_id TEXT PRIMARY KEY,
     name TEXT NOT NULL,
@@ -156,6 +154,68 @@ CREATE TABLE IF NOT EXISTS trace_spans (
 """
 
 
+# Each entry moves ``PRAGMA user_version`` up by one, so a database's version is its index into this list. Never edit a
+# shipped entry: append a new one, because databases already past it will not run it again.
+STOCK_AND_INDEX_SQL = """
+ALTER TABLE catalog_variants ADD COLUMN stock_qty INTEGER NOT NULL DEFAULT 0 CHECK (stock_qty >= 0);
+UPDATE catalog_variants SET stock_qty = available;
+CREATE INDEX IF NOT EXISTS idx_proposals_case_created ON proposals (case_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_decisions_case_created ON approval_decisions (case_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_receipts_case_created ON receipts (case_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_audit_case_created ON audit_events (case_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_messages_case_created ON customer_messages (case_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_trace_case_created ON trace_spans (case_id, created_at);
+"""
+
+MIGRATIONS: list[str] = [SCHEMA_SQL, STOCK_AND_INDEX_SQL]
+
+# Spans live in their own file so a burst of trace writes never queues behind, or in front of, an order write.
+TRACE_SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS trace_spans (
+    span_id TEXT PRIMARY KEY,
+    case_id TEXT NOT NULL,
+    trace_id TEXT NOT NULL,
+    parent_span_id TEXT,
+    name TEXT NOT NULL,
+    duration_ms REAL NOT NULL,
+    attributes_json TEXT NOT NULL,
+    status TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_trace_case_created ON trace_spans (case_id, created_at);
+"""
+TRACE_MIGRATIONS: list[str] = [TRACE_SCHEMA_SQL]
+
+# Stock a seeded available variant starts with; the last-unit case sets it to 1 explicitly.
+DEFAULT_STOCK_QTY = 10
+
+
+def _statements(script: str) -> list[str]:
+    # executescript would COMMIT first, which would split a migration from its version bump.
+    return [part.strip() for part in script.split(";") if part.strip()]
+
+
+def run_migrations(conn: sqlite3.Connection, migrations: list[str]) -> int:
+    """Apply every migration past the database's ``user_version``, each in its own transaction with its version bump.
+
+    The version is re-read after taking the write lock, so two processes starting together apply each step once.
+    """
+    for target in range(1, len(migrations) + 1):
+        if conn.execute("PRAGMA user_version").fetchone()[0] >= target:
+            continue
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            if conn.execute("PRAGMA user_version").fetchone()[0] < target:
+                for statement in _statements(migrations[target - 1]):
+                    conn.execute(statement)
+                conn.execute(f"PRAGMA user_version = {target}")
+            conn.execute("COMMIT")
+        except Exception:
+            conn.execute("ROLLBACK")
+            raise
+    return conn.execute("PRAGMA user_version").fetchone()[0]
+
+
 def utc_now() -> datetime:
     return datetime.now(timezone.utc)
 
@@ -190,6 +250,24 @@ class ExchangeStore:
             conn = sqlite3.connect(self.db_path, timeout=10.0, isolation_level=None)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA foreign_keys = ON;")
+        # NORMAL is crash-safe under WAL: a power cut can lose the last commits but never corrupt the file.
+        conn.execute("PRAGMA synchronous = NORMAL;")
+        return conn
+
+    @property
+    def trace_db_path(self) -> str:
+        return self.db_path + ".traces"
+
+    def _connect_traces(self) -> sqlite3.Connection | None:
+        if self.read_only:
+            if not Path(self.trace_db_path).exists():
+                return None
+            uri = Path(self.trace_db_path).resolve().as_uri() + "?mode=ro"
+            conn = sqlite3.connect(uri, uri=True, timeout=10.0, isolation_level=None)
+        else:
+            conn = sqlite3.connect(self.trace_db_path, timeout=10.0, isolation_level=None)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA synchronous = NORMAL;")
         return conn
 
     @contextmanager
@@ -208,9 +286,17 @@ class ExchangeStore:
     def _init_schema(self) -> None:
         conn = self._connect()
         try:
-            conn.executescript(SCHEMA_SQL)
+            conn.execute("PRAGMA journal_mode = WAL;")
+            run_migrations(conn, MIGRATIONS)
         finally:
             conn.close()
+        traces = self._connect_traces()
+        assert traces is not None
+        try:
+            traces.execute("PRAGMA journal_mode = WAL;")
+            run_migrations(traces, TRACE_MIGRATIONS)
+        finally:
+            traces.close()
 
     def _audit(
         self,
@@ -935,7 +1021,8 @@ class ExchangeStore:
                     "SELECT * FROM catalog_variants WHERE variant_id = ?",
                     (pair.new_item_id,),
                 ).fetchone()
-                if variant is None or variant["available"] != 1:
+                needed = sum(1 for other in pairs if other.new_item_id == pair.new_item_id)
+                if variant is None or variant["available"] != 1 or int(variant["stock_qty"]) < needed:
                     title = variant["title"] if variant else pair.new_title
                     return block_commit(
                         "variant_unavailable",
@@ -958,6 +1045,19 @@ class ExchangeStore:
                     CaseStatus.NEEDS_NEW_CONFIRMATION,
                 )
 
+            # Decrement inside the commit so the stock check above and the unit it takes are one atomic step. The guard
+            # in the WHERE clause refuses to go below zero even if a future path skips the check.
+            for pair in pairs:
+                taken = conn.execute(
+                    """
+                    UPDATE catalog_variants
+                    SET stock_qty = stock_qty - 1, available = CASE WHEN stock_qty - 1 > 0 THEN 1 ELSE 0 END
+                    WHERE variant_id = ? AND stock_qty >= 1
+                    """,
+                    (pair.new_item_id,),
+                ).rowcount
+                if taken != 1:
+                    raise DomainGuardError("variant_unavailable", f"Replacement variant {pair.new_item_id} sold out", 409)
             conn.execute(
                 """
                 UPDATE orders
@@ -1090,30 +1190,33 @@ class ExchangeStore:
                 "order_id": case_row["order_id"],
             }
 
-    def record_trace_span(
-        self,
-        *,
-        span_id: str,
-        case_id: str,
-        trace_id: str,
-        parent_span_id: str | None,
-        name: str,
-        duration_ms: float,
-        attributes_json: str,
-        status: str,
-        created_at: str,
-    ) -> None:
-        if self.read_only:
+    def record_trace_span(self, **span: Any) -> None:
+        self.record_trace_spans([span])
+
+    def record_trace_spans(self, spans: list[dict[str, Any]]) -> None:
+        """Write a batch of spans in one transaction on the trace database."""
+        if self.read_only or not spans:
             return
-        with self._tx(immediate=True) as conn:
-            conn.execute(
-                """
-                INSERT OR IGNORE INTO trace_spans (
-                    span_id, case_id, trace_id, parent_span_id, name, duration_ms, attributes_json, status, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (span_id, case_id, trace_id, parent_span_id, name, duration_ms, attributes_json, status, created_at),
-            )
+        conn = self._connect_traces()
+        assert conn is not None
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                conn.executemany(
+                    """
+                    INSERT OR IGNORE INTO trace_spans (
+                        span_id, case_id, trace_id, parent_span_id, name, duration_ms, attributes_json, status, created_at
+                    ) VALUES (:span_id, :case_id, :trace_id, :parent_span_id, :name, :duration_ms,
+                              :attributes_json, :status, :created_at)
+                    """,
+                    spans,
+                )
+                conn.execute("COMMIT")
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+        finally:
+            conn.close()
 
     def case_exists(self, case_id: str) -> bool:
         """Identifier-only lookup, so tracing a failed write never loads a case's history."""
@@ -1124,26 +1227,30 @@ class ExchangeStore:
             conn.close()
 
     def get_trace_spans(self, case_id: str) -> list[dict[str, Any]]:
-        conn = self._connect()
-        try:
-            rows = conn.execute(
-                "SELECT * FROM trace_spans WHERE case_id = ? ORDER BY created_at ASC",
-                (case_id,),
-            ).fetchall()
-            return [
-                {
-                    "name": r["name"],
-                    "trace_id": r["trace_id"],
-                    "span_id": r["span_id"],
-                    "parent_span_id": r["parent_span_id"],
-                    "duration_ms": r["duration_ms"],
-                    "attributes": json.loads(r["attributes_json"]),
-                    "status": r["status"],
-                }
-                for r in rows
-            ]
-        finally:
-            conn.close()
+        # Spans written before the trace database existed stay in the main file; they read first.
+        rows: list[sqlite3.Row] = []
+        for connect in (self._connect, self._connect_traces):
+            conn = connect()
+            if conn is None:
+                continue
+            try:
+                rows += conn.execute(
+                    "SELECT * FROM trace_spans WHERE case_id = ? ORDER BY created_at ASC", (case_id,)
+                ).fetchall()
+            finally:
+                conn.close()
+        return [
+            {
+                "name": r["name"],
+                "trace_id": r["trace_id"],
+                "span_id": r["span_id"],
+                "parent_span_id": r["parent_span_id"],
+                "duration_ms": r["duration_ms"],
+                "attributes": json.loads(r["attributes_json"]),
+                "status": r["status"],
+            }
+            for r in rows
+        ]
 
     def get_case_bundle(self, case_id: str) -> dict[str, Any]:
         """Return full persisted case state: case, customer, order, items, proposals, decisions, receipt, audits."""
