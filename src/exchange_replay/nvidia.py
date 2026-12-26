@@ -20,7 +20,8 @@ NVIDIA_BASE_URL = "https://integrate.api.nvidia.com/v1"
 NVIDIA_MODEL = "nvidia/nemotron-3.5-lightning-30b-a3b"
 # One model is allowed: no other id, and no paid provider, can be reached through this client.
 ALLOWED_MODELS = frozenset({NVIDIA_MODEL})
-OUTPUT_TOKEN_CAP = 1024
+# The model reasons before it calls a tool and the reasoning counts against the cap: 1024 was spent whole on reasoning at step six of case 0, leaving no tool call.
+OUTPUT_TOKEN_CAP = 4096
 REQUEST_TIMEOUT_SECONDS = 60.0
 # The free account allows 40 calls a minute; the demo keeps ten below it for other users of the same key.
 MAX_CALLS_PER_MINUTE = 30

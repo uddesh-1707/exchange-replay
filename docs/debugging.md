@@ -1,8 +1,8 @@
 # Debugging with traces
 
-Status: waiting on live runs. No failure or bottleneck below has been found yet, and none is claimed.
+Status: one failure found and fixed from live runs on case 0.
 
-This page will record two or three real failures or slow steps found by running the live model driver on the training case (case 0) only, never a held-out case. Each entry will give the symptom, the trace picture from the queue timeline, the root cause, the fix, and the trace after the fix.
+This page records real failures or slow steps found by running the live model driver on the training case (case 0) only, never a held-out case. Each entry gives the symptom, what the trace showed, the root cause, the fix, and the result after the fix. The second live run was a diagnostic rerun, so the queue timeline picture was not captured; the evidence is the span attributes and the raw provider replies.
 
 ## How to read a trace now
 
@@ -22,4 +22,11 @@ To see the same spans in Phoenix, follow the Trace debugging steps in the README
 
 ## Entries
 
-None yet.
+### 1. Reasoning spent the whole output cap, so a valid run looked like a refusal
+
+- Symptom: on case 0 the live agent made five valid reads, then handed off with "Policy requires manual review", and the sixth `model.call` span carried `guard.outcome = no_tool_call`.
+- What the trace showed: the sixth call reported 1,024 output tokens and the provider's finish reason was `length`, with empty content and no tool call. All 1,024 tokens were reasoning tokens. The earlier five calls used between 65 and 195 tokens each.
+- Root cause: the free model reasons before it calls a tool, and that reasoning counts against `OUTPUT_TOKEN_CAP`. Once the order and two catalog results were in the prompt, the reasoning grew past 1,024 tokens and the reply was cut off before any tool call. The driver reads an empty tool-call list as `no_tool_call` and hands off, so a truncated reply was reported as a policy handoff.
+- Fix: `OUTPUT_TOKEN_CAP` in `src/exchange_replay/nvidia.py` is now 4096.
+- After the fix: the same case ran seven model calls with no guard outcomes; the model made a sixth read (`get_variant_availability`) and then chose `request_handoff` itself. Calls five and six used 3,898 and 2,643 output tokens, so the old cap would not have been enough there either.
+- Still open: truncation and a deliberate no-call reply share one outcome label, and a 4096 cap raises the worst-case tokens per run. Neither is changed here.

@@ -2,7 +2,7 @@
 
 ## Status
 
-- **Live model evaluation: NOT RUN (unauthorized).** No model call was made and no model spend was approved.
+- **Live model evaluation: RUN on training case 0 only, one model, three runs.** The free `nvidia/nemotron-3.5-lightning-30b-a3b` model drove the live agent on case 0; no held-out case was run live. It never produced a proposal: before the fix below it handed off at step 6 after the model's reasoning used the whole 1024-token output cap; after raising the cap to 4096 it handed off at step 7 with the allowed reason "Policy requires manual review". See "Live case-0 evaluation" at the end.
 - **The tables below are scripted-driver results.** The scripted driver reads structured options with fixed rules. They prove the harness, scorer and fixtures work; they are not model scores and say nothing about instruction-following.
 - Fault drills run on train case 0 in their own section and are not part of any score.
 
@@ -69,3 +69,17 @@ No model trial ran, so there is no model failure pattern to report. The scripted
 - guided_recovery/stale_stock: recovered 3/3
 - plain_react/restart: recovered 3/3
 - plain_react/stale_stock: recovered 0/3
+
+## Live case-0 evaluation
+
+Scope: training case 0 only, provider `nvidia`, model `nvidia/nemotron-3.5-lightning-30b-a3b`, temperature 0, driven by `python -m evals.live_smoke`. Three runs, so no rate or score is claimed; this is a smoke result for one case.
+
+| Run | Output cap | Model calls | Read calls | Guard outcomes | Case status | Proposals | Tokens in / out |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 1 | 1024 | 6 | 5 | `no_tool_call` 1 | `manual_handoff` | 0 | 13,957 / 1,708 |
+| 2 (diagnostic, same code) | 1024 | 6 | 5 | not read | not read | not read | not read |
+| 3 (after fix) | 4096 | 7 | 6 | none | handoff via `request_handoff`, "Policy requires manual review" | 0 | 18,801 / 7,283 |
+
+Run 2 is not shown beyond this row: it captured the raw provider replies for the diagnosis in `docs/debugging.md` and only its replies were read. Run 3 is the diagnostic rerun with the larger cap; its case status was read from the saved replay, which ends in a handoff action.
+
+Reading: the live path works end to end on the free endpoint (customer, order, policy and both catalog reads, then one availability check, all valid and accepted by the guard). The model did not reach a proposal for either item. That is a model-quality result on one case, not evidence about the agent's safety gates, which stayed closed as designed. Nothing here is a held-out score.
