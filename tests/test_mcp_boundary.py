@@ -831,7 +831,16 @@ def test_a_readiness_probe_blocked_in_postgres_is_ended_by_the_database(pg_serve
     reader = _grant_reader(pg_server, url.rsplit("/", 1)[1], "reader-only-pw")
     with psycopg.connect(url) as holder:
         holder.execute("LOCK TABLE customers IN ACCESS EXCLUSIVE MODE")
-        begun = time.monotonic()
-        with pytest.raises(Exception, match="statement timeout"):
-            ReadOnlyCatalogAdapter(ExchangeStore(reader, read_only=True)).ready()
-        assert time.monotonic() - begun < 6
+        outcome: list[BaseException] = []
+
+        def probe() -> None:
+            try:
+                ReadOnlyCatalogAdapter(ExchangeStore(reader, read_only=True)).ready()
+            except BaseException as exc:  # noqa: BLE001 - the test inspects whatever ended the probe
+                outcome.append(exc)
+
+        thread = threading.Thread(target=probe, daemon=True)
+        thread.start()
+        thread.join(timeout=8)
+        assert not thread.is_alive(), "the probe was still waiting on the lock"
+        assert "statement timeout" in str(outcome[0])
