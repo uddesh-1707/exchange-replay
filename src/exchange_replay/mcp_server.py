@@ -33,6 +33,7 @@ TOOL_ARGUMENTS: dict[str, set[str]] = {
     "get_variant_availability": {"variant_id"},
 }
 TOOL_NAMES = frozenset(TOOL_ARGUMENTS)
+HEALTH_TIMEOUT_SECONDS = 3.0
 LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 
 
@@ -250,8 +251,10 @@ def build_http_app(store: ExchangeStore, secret: str | bytes, allowed_hosts: lis
 
     @server.custom_route("/health", methods=["GET"])
     async def health(request: Request) -> PlainTextResponse:
+        # The probe is a blocking database call: a worker thread keeps tool traffic on the loop moving, and the
+        # timeout reports a stuck database as unavailable instead of holding the health check open.
         try:
-            ReadOnlyCatalogAdapter(store).ready()
+            await asyncio.wait_for(asyncio.to_thread(ReadOnlyCatalogAdapter(store).ready), timeout=HEALTH_TIMEOUT_SECONDS)
         except Exception:
             return PlainTextResponse("unavailable", status_code=503)
         return PlainTextResponse("ok")
@@ -375,17 +378,34 @@ def _server_target(env: dict[str, str]) -> str:
     return path or str(Path(env.get("EXCHANGE_REPLAY_DATA_DIR", ".local_data")) / "exchange.db")
 
 
-def _check_reader_identity(store: ExchangeStore) -> None:
-    """On Postgres the login must be the dedicated reader, whatever URL it was handed, and must be able to read."""
+def database_target(url: str) -> str:
+    """``host:port/database`` of a Postgres URL, with no login or password, for comparing the two services' targets."""
+    parts = urlsplit(url)
+    return f"{parts.hostname or ''}:{parts.port or 5432}/{parts.path.lstrip('/')}"
+
+
+def _check_reader_identity(store: ExchangeStore, env: dict[str, str]) -> None:
+    """On Postgres the authenticated login must be the dedicated reader, with no writer privilege, on the app's database."""
     if not store.postgres:
         return
+    expected = env.get("EXCHANGE_REPLAY_APP_DATABASE_TARGET", "").strip()
+    if expected and database_target(_server_target(env)) != expected:
+        raise SystemExit("The MCP server is pointed at a different database than the app's")
     conn = store._connect()
     try:
-        user = conn.execute("SELECT current_user AS u").fetchone()["u"]
+        who = conn.execute("SELECT session_user AS s, current_user AS c FROM pg_roles WHERE rolname = current_user").fetchone()
+        privileged = conn.execute(
+            "SELECT (SELECT rolsuper OR rolbypassrls FROM pg_roles WHERE rolname = current_user) AS super, "
+            "(SELECT COUNT(*) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace "
+            "WHERE n.nspname = 'public' AND c.relkind IN ('r', 'p') AND ("
+            "has_table_privilege(current_user, c.oid, 'INSERT') OR has_table_privilege(current_user, c.oid, 'UPDATE') OR "
+            "has_table_privilege(current_user, c.oid, 'DELETE') OR has_table_privilege(current_user, c.oid, 'TRUNCATE'))) AS writable").fetchone()
     finally:
         conn.close()
-    if user != READER_ROLE:
-        raise SystemExit(f"The MCP server must connect as {READER_ROLE}, not another login")
+    if who is None or who["s"] != READER_ROLE or who["c"] != READER_ROLE:
+        raise SystemExit(f"The MCP server must log in as {READER_ROLE}, not another login or a role switched to it")
+    if privileged["super"] or privileged["writable"]:
+        raise SystemExit(f"{READER_ROLE} holds write privileges here; provision it again with ops/postgres/mcp_reader.sql")
 
 
 def serve(env: dict[str, str] | None = None) -> None:
@@ -395,7 +415,7 @@ def serve(env: dict[str, str] | None = None) -> None:
     env = dict(os.environ if env is None else env)
     try:
         store = ExchangeStore(_server_target(env), read_only=True)
-        _check_reader_identity(store)
+        _check_reader_identity(store, env)
         ReadOnlyCatalogAdapter(store).ready()
         app = build_http_app(store, env.get("EXCHANGE_REPLAY_MCP_SECRET", ""),
                              [h for h in env.get("EXCHANGE_REPLAY_MCP_ALLOWED_HOSTS", "").split(",") if h])

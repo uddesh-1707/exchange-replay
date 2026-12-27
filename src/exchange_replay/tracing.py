@@ -23,6 +23,7 @@ from exchange_replay.metrics import Metrics
 OTLP_ENDPOINT_ENV = "EXCHANGE_REPLAY_OTLP_ENDPOINT"
 PHOENIX_PROJECT = "exchange-replay"
 MAX_REMOTE_SPANS = 200
+_HEX16 = re.compile(r"[0-9a-f]{16}")
 
 _ALLOWED_ATTRS = {
     "case_id",
@@ -253,30 +254,40 @@ class TraceManager:
         read loop had run here. Attributes are cleaned again, and a span for any other case is dropped: nothing from
         another process is trusted to be redacted or to name its own case.
         """
-        ids = {str(s.get("span_id")) for s in spans[:MAX_REMOTE_SPANS]}
+        valid = [r for r in (self._remote_record(s, case_id) for s in spans[:MAX_REMOTE_SPANS]) if r is not None]
+        ids = {r["span_id"] for r in valid}
         batch = []
-        for span in spans[:MAX_REMOTE_SPANS]:
-            try:
-                attrs = sanitize_attributes(span.get("attributes"))
-                if attrs.get("case_id") != case_id:
-                    continue
-                name, duration, status = str(span["name"]), float(span["duration_ms"]), str(span["status"])
-                span_id = str(span["span_id"])
-                int(span_id, 16)
-            except (KeyError, TypeError, ValueError, AttributeError):
-                continue
-            parent = span.get("parent_span_id")
-            parent = parent if parent in ids else parent_span_id
-            self.exporter.metrics.span_finished(name, attrs, duration, status)
+        for rec in valid:
+            parent = rec["parent"] if rec["parent"] in ids else parent_span_id
+            attrs = rec["attrs"]
+            self.exporter.metrics.span_finished(rec["name"], attrs, rec["duration"], rec["status"])
             batch.append(dict(
-                span_id=span_id, case_id=case_id, trace_id=trace_id, parent_span_id=parent, name=name,
-                duration_ms=duration, attributes_json=json.dumps(attrs, sort_keys=True), status=status,
+                span_id=rec["span_id"], case_id=case_id, trace_id=trace_id, parent_span_id=parent, name=rec["name"],
+                duration_ms=rec["duration"], attributes_json=json.dumps(attrs, sort_keys=True), status=rec["status"],
                 created_at=datetime.now(UTC).isoformat(),
             ))
             if self._forwarder is not None:
-                self._forwarder.on_end(self._readable(name, span_id, parent, trace_id, attrs, duration, status))
+                self._forwarder.on_end(self._readable(rec["name"], rec["span_id"], parent, trace_id, attrs, rec["duration"], rec["status"]))
         if batch and self.store is not None:
             self.store.record_trace_spans(batch)
+
+    @staticmethod
+    def _remote_record(span: Any, case_id: str) -> dict[str, Any] | None:
+        """One bounded, well-formed record from a remote span, or None: bad telemetry is dropped, never raised."""
+        try:
+            attrs = sanitize_attributes(span.get("attributes"))
+            span_id, parent = span["span_id"], span.get("parent_span_id")
+            duration = float(span["duration_ms"])
+            if attrs.get("case_id") != case_id or not isinstance(span_id, str) or not _HEX16.fullmatch(span_id):
+                return None
+            if parent is not None and not (isinstance(parent, str) and _HEX16.fullmatch(parent)):
+                parent = None
+            if not 0 <= duration < 86_400_000 or span["status"] not in ("OK", "ERROR", "UNSET"):
+                return None
+            return {"attrs": attrs, "span_id": span_id, "parent": parent, "duration": duration,
+                    "name": str(span["name"])[:80], "status": span["status"]}
+        except (KeyError, TypeError, ValueError, AttributeError):
+            return None
 
     @staticmethod
     def _readable(name: str, span_id: str, parent: str, trace_id: str, attrs: dict[str, Any], duration_ms: float,

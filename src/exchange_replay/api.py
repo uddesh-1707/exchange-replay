@@ -31,6 +31,7 @@ from exchange_replay.fixtures.case0 import (
     seed_case0,
 )
 from exchange_replay.live_runs import LiveRuns, live_router, live_runs_from_env
+from exchange_replay.mcp_server import database_target
 from exchange_replay.tracing import TraceManager
 from exchange_replay.ui import install_security_headers, mount_static, render_queue_page
 
@@ -95,6 +96,10 @@ def create_app(
     # A database URL moves the store to Postgres; the hosted sandboxes and an explicit db_path always stay on SQLite.
     database_url = os.environ.get("EXCHANGE_REPLAY_DATABASE_URL", "").strip()
     resolved_db: Path | str = Path(db_path) if db_path else data_dir / "exchange.db"
+    declared_target = os.environ.get("EXCHANGE_REPLAY_APP_DATABASE_TARGET", "").strip()
+    scoped = bool(os.environ.get("EXCHANGE_REPLAY_AGENT_URL", "").strip()) and not public_demo
+    if scoped and database_url and declared_target and database_target(database_url) != declared_target:
+        raise ValueError("EXCHANGE_REPLAY_DATABASE_URL does not point at EXCHANGE_REPLAY_APP_DATABASE_TARGET, which the MCP reader is checked against")
     if database_url and not db_path and not public_demo:
         resolved_db = database_url
     resolved_ckpt = Path(checkpoint_db_path) if checkpoint_db_path else data_dir / "checkpoints.db"
@@ -171,7 +176,9 @@ def create_app(
     mount_static(app)
     install_security_headers(app)
     # Local Live launches its own driver in this writer process, so a scoped deployment leaves it off.
-    if live is None and not public_demo and not resolved_read_only and read_worker is None:
+    if read_worker is not None:
+        live = None
+    elif live is None and not public_demo and not resolved_read_only:
         live = live_runs_from_env(data_dir / "live", public_host=False)
     app.state.live = live
     if live is not None and mount_live_routes:

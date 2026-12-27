@@ -380,6 +380,8 @@ class ExchangeWorkflowRunner:
                 result = self.read_worker.run_read_loop(context=context, steps=steps, max_steps=max_steps,
                                                         tracer=self.tracer, span=span)
                 result = read_verdict(result, steps=steps, max_steps=max_steps)
+                if result["selected_pairs"]:
+                    result = {**result, **self._recheck_pairs(context, result["selected_pairs"])}
             else:
                 result = run_read_loop(mcp=self.mcp, driver=self.driver, context=context, steps=steps,
                                        max_steps=max_steps, tracer=self.tracer)
@@ -391,6 +393,26 @@ class ExchangeWorkflowRunner:
                 )
                 result["proposal_drift_error"] = False
             return result
+
+    def _recheck_pairs(self, context: dict[str, Any], pairs: list[dict[str, Any]]) -> dict[str, Any]:
+        """Judge a worker's pairs again from this process's own store, with the same rules the in-process loop applies.
+
+        The worker only read through a scoped token; the store ownership, stock and price checks at proposal time do not
+        know the requested items or which replacements are eligible, so those are decided here and never taken on trust.
+        """
+        def read(name: str, **args: str) -> dict[str, Any]:
+            return {"name": name, "arguments": args, "result": self.mcp.call_tool(name, args)}
+
+        observations = [read("find_customer", customer_id=context["customer_id"]),
+                        read("get_order", customer_id=context["customer_id"], order_id=context["order_id"]),
+                        read("get_policy_rules")]
+        order = observations[1]["result"]
+        for category in sorted({item["category"] for item in order.get("items", [])}):
+            observations.append(read("search_catalog", category=category))
+        checked = check_proposal(context, observations, [{"old_item_id": p["old_item_id"], "new_item_id": p["new_item_id"]} for p in pairs])
+        if checked["selected_pairs"] != pairs:
+            return {"selected_pairs": [], "handoff_reason": checked.get("handoff_reason", "Proposal does not match requested items")}
+        return {"selected_pairs": checked["selected_pairs"]}
 
     @staticmethod
     def _route_after_gather(state: ExchangeGraphState) -> Literal["prepare_proposal", "manual_handoff"]:

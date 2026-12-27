@@ -11,6 +11,7 @@ services:
       - EXCHANGE_REPLAY_OTLP_COMPOSE=1
       # Empty keeps SQLite in /data. With the postgres profile, set it to the URL printed in the comment below.
       - EXCHANGE_REPLAY_DATABASE_URL=${EXCHANGE_REPLAY_DATABASE_URL:-}
+      - EXCHANGE_REPLAY_APP_DATABASE_TARGET=${EXCHANGE_REPLAY_DATABASE_TARGET:-postgres:5432/exchange}
       # Empty keeps the agent in this process. With a scoped profile, set the worker URL (http://agent:8002), the shared
       # worker key and the token-signing secret; this service keeps the secret and the write store, the worker keeps neither.
       - EXCHANGE_REPLAY_AGENT_URL=${EXCHANGE_REPLAY_AGENT_URL:-}
@@ -46,6 +47,7 @@ services:
       # exchange_mcp_reader and a SQLite one must not be given a database URL, or it refuses to start.
       - EXCHANGE_REPLAY_MCP_BACKEND=sqlite
       - EXCHANGE_REPLAY_APP_BACKEND=${EXCHANGE_REPLAY_DATABASE_URL:+postgres}
+      - EXCHANGE_REPLAY_APP_DATABASE_TARGET=${EXCHANGE_REPLAY_DATABASE_TARGET:-postgres:5432/exchange}
     volumes:
       - exchange_replay_data:/data:ro
     healthcheck:
@@ -69,6 +71,7 @@ services:
       - EXCHANGE_REPLAY_DATA_DIR=/tmp
       - EXCHANGE_REPLAY_MCP_BACKEND=postgres
       - EXCHANGE_REPLAY_APP_BACKEND=${EXCHANGE_REPLAY_DATABASE_URL:+postgres}
+      - EXCHANGE_REPLAY_APP_DATABASE_TARGET=${EXCHANGE_REPLAY_DATABASE_TARGET:-postgres:5432/exchange}
       - EXCHANGE_REPLAY_MCP_DATABASE_URL=${EXCHANGE_REPLAY_MCP_DATABASE_URL:-}
     volumes: []
 

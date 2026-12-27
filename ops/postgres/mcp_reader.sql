@@ -14,3 +14,12 @@ ALTER ROLE exchange_mcp_reader SET default_transaction_read_only = on;
 REVOKE ALL ON ALL TABLES IN SCHEMA public FROM exchange_mcp_reader;
 GRANT USAGE ON SCHEMA public TO exchange_mcp_reader;
 GRANT SELECT ON customers, orders, order_items, catalog_variants, cases TO exchange_mcp_reader;
+
+-- An existing login of this name may have been given write rights or membership in other roles; refuse to serve it then.
+DO $$
+BEGIN
+  IF EXISTS (SELECT 1 FROM pg_auth_members m JOIN pg_roles r ON r.oid = m.member WHERE r.rolname = 'exchange_mcp_reader')
+     OR EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'exchange_mcp_reader' AND (rolsuper OR rolbypassrls OR rolcreaterole OR rolcreatedb)) THEN
+    RAISE EXCEPTION 'exchange_mcp_reader belongs to other roles or holds extra attributes; drop it and provision again';
+  END IF;
+END $$;

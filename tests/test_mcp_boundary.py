@@ -34,6 +34,7 @@ from exchange_replay.domain.models import ReadSourceUnavailable
 from exchange_replay.fixtures.case0 import CASE0_CUSTOMER_ID, CASE0_ID, CASE0_ORDER_ID, seed_case0
 from exchange_replay.mcp_auth import MAX_TTL_SECONDS, TokenError, _b64, _sign, mint_token, verify_token
 from exchange_replay.mcp_server import (
+    ReadOnlyCatalogAdapter,
     ReadOnlyMCPClient,
     ScopedRemoteClient,
     _server_target,
@@ -569,3 +570,119 @@ def test_no_mcp_service_in_compose_receives_the_apps_writer_login() -> None:
     assert "EXCHANGE_REPLAY_MCP_SECRET" not in {e.split("=", 1)[0] for e in services["agent"]["environment"]}
     assert "EXCHANGE_REPLAY_MCP_BACKEND=sqlite" in services["mcp"]["environment"]
     assert "EXCHANGE_REPLAY_MCP_BACKEND=postgres" in services["mcp-postgres"]["environment"]
+
+
+class _FakeWorker:
+    """Stands in for the worker process: answers with whatever reply the test wants the writer to judge."""
+
+    def __init__(self, reply: dict[str, Any]) -> None:
+        self.reply = reply
+
+    def run_read_loop(self, *, context: dict[str, Any], steps: int, max_steps: int, tracer: Any, span: Any) -> dict[str, Any]:
+        return self.reply
+
+
+def _case0_pair(app: Any) -> dict[str, Any]:
+    order = ReadOnlyCatalogAdapter(app.state.store).get_order(CASE0_ORDER_ID, CASE0_CUSTOMER_ID, CASE0_ID)
+    item = order["items"][0]
+    return {"old_item_id": item["item_id"], "new_item_id": item["variant_id"], "old_title": item["title"],
+            "new_title": item["title"], "old_price_cents": item["price_cents"], "new_price_cents": item["price_cents"]}
+
+
+@pytest.mark.parametrize("tamper", ["same_variant", "unknown_variant", "bad_shape"])
+def test_the_writer_refuses_a_worker_verdict_that_is_ineligible_or_malformed(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tamper: str) -> None:
+    """Shape checks alone would let the writer store a replacement the read loop never offered."""
+    monkeypatch.setenv("EXCHANGE_REPLAY_AGENT_URL", "http://127.0.0.1:9")
+    monkeypatch.setenv("EXCHANGE_REPLAY_AGENT_KEY", AGENT_KEY)
+    monkeypatch.setenv("EXCHANGE_REPLAY_MCP_SECRET", SECRET)
+    db = tmp_path / "w.db"
+    seed_case0(ExchangeStore(db))
+    app = create_app(db_path=db, checkpoint_db_path=tmp_path / "c.db")
+    try:
+        pair = _case0_pair(app)
+        if tamper == "unknown_variant":
+            pair["new_item_id"] = "variant_does_not_exist"
+        reply = {"step_count": 5, "selected_pairs": [pair] if tamper != "bad_shape" else "x"}
+        app.state.runner.read_worker = _FakeWorker(reply)
+        client = TestClient(app)
+        response = client.post(f"/api/cases/{CASE0_ID}/start", headers=START)
+        bundle = client.get(f"/api/cases/{CASE0_ID}", headers=START).json()
+        assert bundle["proposals"] == []
+        assert response.status_code == 503 or bundle["case"]["status"] == "manual_handoff"
+    finally:
+        app.state.runner.close()
+
+
+def _remote(span_id: Any, parent: Any, duration: Any) -> dict[str, Any]:
+    return {"span_id": span_id, "parent_span_id": parent, "name": "n", "duration_ms": duration, "status": "OK",
+            "attributes": {"case_id": CASE0_ID}}
+
+
+@pytest.mark.parametrize("bad", [
+    _remote(["x"], None, 1), _remote("00000000000000b1", {"a": 1}, 1), _remote("00000000000000b2", None, float("nan")),
+    _remote("00000000000000b3", None, "slow"), "not a span", None,
+])
+def test_malformed_remote_telemetry_is_dropped_and_never_aborts_the_case(tmp_path: Path, bad: Any) -> None:
+    store = ExchangeStore(tmp_path / "t.db")
+    seed_case0(store)
+    tracer = TraceManager(store=store, otlp_endpoint="")
+    good = {"span_id": "00000000000000a1", "parent_span_id": None, "name": "mcp.get_policy_rules", "duration_ms": 1.0, "status": "OK",
+            "attributes": {"case_id": CASE0_ID, "mcp.tool": "get_policy_rules"}}
+    tracer.ingest_remote_spans([bad, good], case_id=CASE0_ID, trace_id="3" * 32, parent_span_id="00000000000000ff")
+    stored = [s["span_id"] for s in store.get_trace_spans(CASE0_ID)]
+    assert "00000000000000a1" in stored and len(stored) <= 2
+
+
+def test_a_stuck_database_probe_makes_health_unavailable_without_holding_the_loop(
+        seeded: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(ReadOnlyCatalogAdapter, "ready", lambda self: time.sleep(2))
+    monkeypatch.setattr("exchange_replay.mcp_server.HEALTH_TIMEOUT_SECONDS", 0.2)
+    app = build_http_app(ExchangeStore(seeded, read_only=True), SECRET)
+    with TestClient(app) as client:
+        started = time.monotonic()
+        assert client.get("/health").status_code == 503
+        assert time.monotonic() - started < 1.5
+
+
+def test_a_supplied_live_manager_is_dropped_in_a_scoped_deployment(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from exchange_replay.live_runs import LiveRuns
+
+    manager = LiveRuns(tmp_path / "live", access="local", passcode=None)
+    standalone = create_app(db_path=tmp_path / "a.db", checkpoint_db_path=tmp_path / "c1.db", live=manager)
+    monkeypatch.setenv("EXCHANGE_REPLAY_AGENT_URL", "http://127.0.0.1:9")
+    monkeypatch.setenv("EXCHANGE_REPLAY_AGENT_KEY", AGENT_KEY)
+    monkeypatch.setenv("EXCHANGE_REPLAY_MCP_SECRET", SECRET)
+    scoped = create_app(db_path=tmp_path / "b.db", checkpoint_db_path=tmp_path / "c2.db", live=manager)
+    try:
+        assert standalone.state.live is manager
+        assert scoped.state.live is None
+        assert not any(getattr(r, "path", "").startswith("/live") for r in scoped.routes)
+    finally:
+        standalone.state.runner.close()
+        scoped.state.runner.close()
+
+
+def test_an_api_start_reaches_the_worker_despite_an_ambient_proxy(scoped_stack: dict[str, Any], monkeypatch: pytest.MonkeyPatch) -> None:
+    for name in ("HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"):
+        monkeypatch.setenv(name, f"http://127.0.0.1:{_free_port()}")
+    monkeypatch.setenv("NO_PROXY", "")
+    client = TestClient(scoped_stack["app"])
+    assert client.post(f"/api/cases/{CASE0_ID}/start", headers=START).status_code == 200
+
+
+def test_the_server_refuses_a_database_other_than_the_apps_and_a_reader_with_write_rights(pg_server: Any) -> None:
+    url = pg_server.new_database()
+    database = url.rsplit("/", 1)[1]
+    seed_case0(ExchangeStore(url))
+    reader_url = _grant_reader(pg_server, database, "reader-only-pw")
+    env = {"EXCHANGE_REPLAY_MCP_SECRET": SECRET, "EXCHANGE_REPLAY_MCP_BACKEND": "postgres",
+           "EXCHANGE_REPLAY_MCP_DATABASE_URL": reader_url, "EXCHANGE_REPLAY_APP_DATABASE_TARGET": "elsewhere:5432/other"}
+    command = [sys.executable, "-m", "exchange_replay.mcp_server"]
+    refused = subprocess.run(command, capture_output=True, text=True, timeout=60, env=_child_env(env))
+    assert refused.returncode != 0 and "different database" in refused.stderr
+    subprocess.run(["docker", "exec", pg_server.container, "psql", "-U", "postgres", "-d", database, "-c",
+                    "GRANT INSERT ON customers TO exchange_mcp_reader"], capture_output=True, text=True, check=True)
+    del env["EXCHANGE_REPLAY_APP_DATABASE_TARGET"]
+    writable = subprocess.run(command, capture_output=True, text=True, timeout=60, env=_child_env(env))
+    assert writable.returncode != 0 and "write privileges" in writable.stderr
