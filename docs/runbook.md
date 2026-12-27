@@ -96,12 +96,12 @@ The API holds the signing secret; the `mcp` service holds the secret and the rea
 
 ### Added latency per tool call
 
-`python ops/measure_mcp_latency.py 100` times the five tools in process and against a server started as its own process on loopback (SQLite, a fresh connection and handshake per call). Result on the development machine (Windows 11, Python 3.13, 100 calls per tool, milliseconds):
+`python ops/measure_mcp_latency.py 200` times the five tools in process and against a server started as its own process on loopback (SQLite, a fresh connection and handshake per call). Result on the development machine (Windows 11, Python 3.13, 200 calls per tool, milliseconds):
 
 | | p50 | p95 |
 | --- | --- | --- |
-| In process | 4.07 | 26.85 |
-| Over HTTP | 20.27 | 42.07 |
-| Added | 16.2 | 15.2 |
+| In process | 4.43 | 27.73 |
+| Over HTTP | 23.84 | 44.10 |
+| Added | 19.4 | 16.4 |
 
-A run of case 0 makes about five tool calls, so the HTTP path adds roughly 80 ms at p50. Over a real network, add that link's round trips: each call is a handshake plus a call. Keeping one connection open per run would remove most of it and is not done.
+A run of case 0 makes about five tool calls, so the HTTP path adds roughly 100 ms at p50. Over a real network, add that link's round trips: each call is a handshake plus a call. Keeping one connection open per run would remove most of it and is not done.
