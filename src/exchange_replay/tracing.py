@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import time
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -15,12 +16,15 @@ from opentelemetry.sdk.resources import Resource
 from opentelemetry.sdk.trace import ReadableSpan, TracerProvider
 from opentelemetry.sdk.trace.export import BatchSpanProcessor, SimpleSpanProcessor, SpanExporter, SpanExportResult
 from opentelemetry.sdk.util.instrumentation import InstrumentationScope
-from opentelemetry.trace import SpanContext, Status
+from opentelemetry.trace import SpanContext, Status, StatusCode, TraceFlags
 
 from exchange_replay.metrics import Metrics
 
 OTLP_ENDPOINT_ENV = "EXCHANGE_REPLAY_OTLP_ENDPOINT"
 PHOENIX_PROJECT = "exchange-replay"
+MAX_REMOTE_SPANS = 200
+_HEX16 = re.compile(r"[0-9a-f]{16}")
+_SPAN_NAME = re.compile(r"[A-Za-z0-9_.:\- ]{1,80}")
 
 _ALLOWED_ATTRS = {
     "case_id",
@@ -112,6 +116,11 @@ class PersistentRedactedExporter(SpanExporter):
         if batch and self.store is not None:
             self.store.record_trace_spans(batch)
         return SpanExportResult.SUCCESS
+
+    def take_all(self) -> list[dict[str, Any]]:
+        """Remove and return every in-memory span (a store-less exporter's only copy)."""
+        taken, self._memory_spans = self._memory_spans, []
+        return taken
 
     def for_case(self, case_id: str) -> list[dict[str, Any]]:
         if self.store is not None:
@@ -225,6 +234,7 @@ class TraceManager:
 
     def __post_init__(self) -> None:
         self._owns_provider = self.provider is None
+        self._forwarder: BatchSpanProcessor | None = None
         if self.provider is None:
             self.provider = TracerProvider(
                 resource=Resource({"service.name": "exchange-replay", "openinference.project.name": PHOENIX_PROJECT}))
@@ -234,9 +244,67 @@ class TraceManager:
         # Read-only rollback must not write anywhere new, so it forwards nothing; existing traces stay readable.
         if endpoint and not getattr(self.store, "read_only", False):
             # Batched so a slow or stopped collector never delays a case.
-            self.provider.add_span_processor(
-                BatchSpanProcessor(RedactingForwardExporter(otlp_exporter_for(endpoint)), schedule_delay_millis=500))
+            self._forwarder = BatchSpanProcessor(RedactingForwardExporter(otlp_exporter_for(endpoint)), schedule_delay_millis=500)
+            self.provider.add_span_processor(self._forwarder)
         self.tracer = self.provider.get_tracer("exchange_replay")
+
+    def ingest_remote_spans(self, spans: list[dict[str, Any]], *, case_id: str, trace_id: str, parent_span_id: str) -> None:
+        """Store and forward spans another process recorded for ``case_id``, hung under this process's current span.
+
+        The worker's own roots become children of ``parent_span_id`` in this trace, so the timeline reads as if the
+        read loop had run here. Attributes are cleaned again, and a span for any other case is dropped: nothing from
+        another process is trusted to be redacted or to name its own case.
+        """
+        valid = [r for r in (self._remote_record(s, case_id) for s in spans[:MAX_REMOTE_SPANS]) if r is not None]
+        ids = {r["span_id"] for r in valid}
+        batch = []
+        for rec in valid:
+            parent = rec["parent"] if rec["parent"] in ids else parent_span_id
+            attrs = rec["attrs"]
+            self.exporter.metrics.span_finished(rec["name"], attrs, rec["duration"], rec["status"])
+            batch.append(dict(
+                span_id=rec["span_id"], case_id=case_id, trace_id=trace_id, parent_span_id=parent, name=rec["name"],
+                duration_ms=rec["duration"], attributes_json=json.dumps(attrs, sort_keys=True), status=rec["status"],
+                created_at=datetime.now(UTC).isoformat(),
+            ))
+            if self._forwarder is not None:
+                self._forwarder.on_end(self._readable(rec["name"], rec["span_id"], parent, trace_id, attrs, rec["duration"], rec["status"]))
+        if batch and self.store is not None:
+            self.store.record_trace_spans(batch)
+
+    @staticmethod
+    def _remote_record(span: Any, case_id: str) -> dict[str, Any] | None:
+        """One bounded, well-formed record from a remote span, or None: bad telemetry is dropped, never raised."""
+        try:
+            attrs = sanitize_attributes(span.get("attributes"))
+            span_id, parent = span["span_id"], span.get("parent_span_id")
+            raw_duration, name = span["duration_ms"], span["name"]
+            # Type-checked before any numeric conversion: float() of a huge int raises OverflowError, and a name with
+            # control characters would be rejected by the database write that stores the whole batch.
+            if type(raw_duration) not in (int, float) or not isinstance(name, str) or not _SPAN_NAME.fullmatch(name):
+                return None
+            duration = float(raw_duration)
+            if attrs.get("case_id") != case_id or not isinstance(span_id, str) or not _HEX16.fullmatch(span_id):
+                return None
+            if parent is not None and not (isinstance(parent, str) and _HEX16.fullmatch(parent)):
+                parent = None
+            if not 0 <= duration < 86_400_000 or span["status"] not in ("OK", "ERROR", "UNSET"):
+                return None
+            return {"attrs": attrs, "span_id": span_id, "parent": parent, "duration": duration,
+                    "name": name, "status": span["status"]}
+        except (KeyError, TypeError, ValueError, AttributeError, OverflowError):
+            return None
+
+    @staticmethod
+    def _readable(name: str, span_id: str, parent: str, trace_id: str, attrs: dict[str, Any], duration_ms: float,
+                  status: str) -> ReadableSpan:
+        flags = TraceFlags(TraceFlags.SAMPLED)  # the batch processor drops unsampled spans
+        end = time.time_ns()
+        return ReadableSpan(
+            name=name, context=SpanContext(int(trace_id, 16), int(span_id, 16), False, flags),
+            parent=SpanContext(int(trace_id, 16), int(parent, 16), False, flags), attributes=attrs,
+            status=Status(StatusCode.ERROR if status == "ERROR" else StatusCode.OK),
+            start_time=end - int(duration_ms * 1_000_000), end_time=end)
 
     def flush(self) -> None:
         assert self.provider is not None  # __post_init__ always sets it

@@ -127,3 +127,14 @@ class ReadOnlyModeError(DomainGuardError):
 
     def __init__(self, message: str = "Server is in read-only rollback mode") -> None:
         super().__init__("read_only_mode", message, 503)
+
+
+class ReadSourceUnavailable(DomainGuardError):
+    """The agent's read service could not answer; retryable, and the caller sees no remote error text.
+
+    ``reason`` keeps the short cause for logs and tests; it is never put in the response.
+    """
+
+    def __init__(self, reason: str) -> None:
+        super().__init__("read_source_unavailable", "The read service is unavailable; try again", 503)
+        self.reason = reason

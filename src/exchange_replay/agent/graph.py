@@ -16,9 +16,16 @@ from langgraph.graph import END, START, StateGraph
 from langgraph.types import Command, interrupt
 
 from exchange_replay.domain.db import ExchangeStore
-from exchange_replay.domain.models import CaseStatus, DomainGuardError, ItemPair, ProposalStatus, Role
+from exchange_replay.domain.models import (
+    CaseStatus,
+    DomainGuardError,
+    ItemPair,
+    ProposalStatus,
+    ReadSourceUnavailable,
+    Role,
+)
 from exchange_replay.domain.pg import PgConnection
-from exchange_replay.mcp_server import ReadOnlyMCPClient
+from exchange_replay.mcp_server import TOOL_ARGUMENTS, ReadOnlyMCPClient, ToolCaller
 from exchange_replay.tracing import TraceManager
 
 
@@ -28,7 +35,7 @@ class BudgetExhaustedError(RuntimeError):
 
 def budgeted_mcp_call(
     *,
-    mcp: ReadOnlyMCPClient,
+    mcp: ToolCaller,
     case_id: str,
     tool_name: str,
     args: dict[str, Any],
@@ -158,13 +165,39 @@ def is_listed_handoff_reason(reason: Any) -> bool:
     """Whether model-controlled reason text is one of the stored labels; non-strings are never hashed."""
     return isinstance(reason, str) and reason in HANDOFF_REASON_LABELS
 
-TOOL_ARGUMENTS = {
-    "find_customer": {"customer_id"},
-    "get_order": {"customer_id", "order_id"},
-    "get_policy_rules": set(),
-    "search_catalog": {"category"},
-    "get_variant_availability": {"variant_id"},
+
+_PAIR_FIELD_TYPES = {
+    "old_item_id": str, "new_item_id": str, "old_title": str, "new_title": str,
+    "old_price_cents": int, "new_price_cents": int,
 }
+MAX_VERDICT_PAIRS = 50
+
+
+def read_verdict(result: Any, *, steps: int, max_steps: int) -> dict[str, Any]:
+    """Copy only the read verdict out of another process's reply: a bounded step count, exact item pairs or a handoff reason.
+
+    The reply is data from a process that holds no write authority, so it never becomes graph state as sent. Case,
+    proposal and approval fields stay owned by this process, and every pair is still checked against the stored order
+    and the live catalog before a proposal is written.
+    """
+    if not isinstance(result, dict):
+        raise ReadSourceUnavailable("worker_bad_payload")
+    count, pairs = result.get("step_count"), result.get("selected_pairs")
+    if type(count) is not int or not steps <= count <= max_steps:
+        raise ReadSourceUnavailable("worker_bad_payload")
+    if not isinstance(pairs, list) or len(pairs) > MAX_VERDICT_PAIRS:
+        raise ReadSourceUnavailable("worker_bad_payload")
+    clean = []
+    for pair in pairs:
+        if not isinstance(pair, dict) or set(pair) != set(_PAIR_FIELD_TYPES) \
+                or any(type(pair[key]) is not kind for key, kind in _PAIR_FIELD_TYPES.items()):
+            raise ReadSourceUnavailable("worker_bad_payload")
+        clean.append({key: pair[key] for key in _PAIR_FIELD_TYPES})
+    if clean:
+        return {"step_count": count, "selected_pairs": clean}
+    reason = result.get("handoff_reason")
+    return {"step_count": count, "selected_pairs": [],
+            "handoff_reason": reason if is_listed_handoff_reason(reason) else GENERIC_HANDOFF_REASON}
 
 
 def is_valid_read_request(name: Any, args: Any, context: dict[str, Any]) -> bool:
@@ -206,7 +239,7 @@ def check_proposal(context: dict[str, Any], observations: list[dict[str, Any]], 
 
 
 def run_read_loop(
-    *, mcp: ReadOnlyMCPClient, driver: ModelDriver, context: dict[str, Any],
+    *, mcp: ToolCaller, driver: ModelDriver, context: dict[str, Any],
     steps: int, max_steps: int, tracer: TraceManager | None = None,
 ) -> dict[str, Any]:
     observations: list[dict[str, Any]] = []
@@ -256,6 +289,10 @@ class ExchangeGraphState(TypedDict, total=False):
     simulate_post_commit_crash: bool
 
 
+class ReadWorker(Protocol):
+    def run_read_loop(self, *, context: dict[str, Any], steps: int, max_steps: int, tracer: TraceManager, span: Any) -> dict[str, Any]: ...
+
+
 class ExchangeWorkflowRunner:
     """Runs the bounded read-only MCP agent and durable approval/commit graph."""
 
@@ -265,8 +302,11 @@ class ExchangeWorkflowRunner:
         checkpoint_db_path: str,
         tracer: TraceManager | None = None,
         driver: ModelDriver | None = None,
+        read_worker: ReadWorker | None = None,
     ) -> None:
         self.store = store
+        # When set, the driver and read loop run in a credential-free worker process; this process only mints its token.
+        self.read_worker = read_worker
         self.mcp = ReadOnlyMCPClient(store)
         self.checkpoint_db_path = checkpoint_db_path
         self._owns_tracer = tracer is None
@@ -335,9 +375,16 @@ class ExchangeWorkflowRunner:
         with self.tracer.tracer.start_as_current_span("agent.gather_facts") as span:
             span.set_attribute("case_id", state["case_id"])
             span.set_attribute("driver", self.driver.name)
-            result = run_read_loop(mcp=self.mcp, driver=self.driver, context=context,
-                                   steps=state.get("step_count", 0), max_steps=state.get("max_steps", 12),
-                                   tracer=self.tracer)
+            steps, max_steps = state.get("step_count", 0), state.get("max_steps", 12)
+            if self.read_worker is not None:
+                result = self.read_worker.run_read_loop(context=context, steps=steps, max_steps=max_steps,
+                                                        tracer=self.tracer, span=span)
+                result = read_verdict(result, steps=steps, max_steps=max_steps)
+                if result["selected_pairs"]:
+                    result = {**result, **self._recheck_pairs(context, result["selected_pairs"])}
+            else:
+                result = run_read_loop(mcp=self.mcp, driver=self.driver, context=context, steps=steps,
+                                       max_steps=max_steps, tracer=self.tracer)
             span.set_attribute("step_count", result["step_count"])
             if result["selected_pairs"]:
                 result["proposal_reason"] = (
@@ -346,6 +393,29 @@ class ExchangeWorkflowRunner:
                 )
                 result["proposal_drift_error"] = False
             return result
+
+    def _recheck_pairs(self, context: dict[str, Any], pairs: list[dict[str, Any]]) -> dict[str, Any]:
+        """Judge a worker's pairs again from this process's own store, with the same rules the in-process loop applies.
+
+        The worker only read through a scoped token; the store ownership, stock and price checks at proposal time do not
+        know the requested items or which replacements are eligible, so those are decided here and never taken on trust.
+        """
+        def read(name: str, **args: str) -> dict[str, Any]:
+            return {"name": name, "arguments": args, "result": self.mcp.call_tool(name, args)}
+
+        observations = [read("find_customer", customer_id=context["customer_id"]),
+                        read("get_order", customer_id=context["customer_id"], order_id=context["order_id"]),
+                        read("get_policy_rules")]
+        order = observations[1]["result"]
+        for category in sorted({item["category"] for item in order.get("items", [])}):
+            observations.append(read("search_catalog", category=category))
+        checked = check_proposal(context, observations, [{"old_item_id": p["old_item_id"], "new_item_id": p["new_item_id"]} for p in pairs])
+        ids = [(p["old_item_id"], p["new_item_id"]) for p in pairs]
+        if [(p["old_item_id"], p["new_item_id"]) for p in checked["selected_pairs"]] != ids:
+            return {"selected_pairs": [], "handoff_reason": checked.get("handoff_reason", "Proposal does not match requested items")}
+        # Same items and eligible replacements. A price that moved since the worker read is not an invalid selection: the
+        # worker's terms go on to the proposal write, whose price guard rejects stale terms and sends the run back to read.
+        return {"selected_pairs": pairs}
 
     @staticmethod
     def _route_after_gather(state: ExchangeGraphState) -> Literal["prepare_proposal", "manual_handoff"]:

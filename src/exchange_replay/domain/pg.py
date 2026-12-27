@@ -51,7 +51,8 @@ def _acquire(url: str, read_only: bool, fresh: bool = False) -> Any:
                 and conn.info.transaction_status == TransactionStatus.IDLE:
             return conn
         _discard(conn)
-    conn = psycopg.connect(url, autocommit=True, row_factory=dict_row)
+    # A read-only caller is a read server answering requests, so an unreachable database fails in seconds.
+    conn = psycopg.connect(url, autocommit=True, row_factory=dict_row, connect_timeout=10 if read_only else None)
     if read_only:
         # The server enforces it: psycopg's read_only flag only shapes transactions the driver starts, and this
         # adapter starts its own with BEGIN.

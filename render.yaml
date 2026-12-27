@@ -1,4 +1,5 @@
 # The free Render web service that serves the public replay demo.
+# The MCP read server stays in process here: the free plan runs one service. See docs/runbook.md, Scoped deployment: agent worker and MCP read server.
 services:
   - type: web
     name: exchange-replay

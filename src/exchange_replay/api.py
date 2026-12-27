@@ -19,9 +19,11 @@ from pydantic import BaseModel
 
 from exchange_replay.agent.graph import ExchangeWorkflowRunner, ModelDriver
 from exchange_replay.agent.live import driver_from_env
+from exchange_replay.agent_worker import worker_client_from_env
 from exchange_replay.domain.db import ExchangeStore, StockLostError
 from exchange_replay.domain.faults import DemoFaultAdapter
 from exchange_replay.domain.models import DecisionKind, DomainGuardError, Role
+from exchange_replay.domain.pg import is_database_url
 from exchange_replay.fixtures.case0 import (
     CASE0_CUSTOMER_ID,
     CASE0_ID,
@@ -30,6 +32,7 @@ from exchange_replay.fixtures.case0 import (
     seed_case0,
 )
 from exchange_replay.live_runs import LiveRuns, live_router, live_runs_from_env
+from exchange_replay.mcp_server import database_reached_by, database_target, target_database
 from exchange_replay.tracing import TraceManager
 from exchange_replay.ui import install_security_headers, mount_static, render_queue_page
 
@@ -94,6 +97,10 @@ def create_app(
     # A database URL moves the store to Postgres; the hosted sandboxes and an explicit db_path always stay on SQLite.
     database_url = os.environ.get("EXCHANGE_REPLAY_DATABASE_URL", "").strip()
     resolved_db: Path | str = Path(db_path) if db_path else data_dir / "exchange.db"
+    declared_target = os.environ.get("EXCHANGE_REPLAY_APP_DATABASE_TARGET", "").strip()
+    scoped = bool(os.environ.get("EXCHANGE_REPLAY_AGENT_URL", "").strip()) and not public_demo
+    if scoped and database_url and declared_target and database_target(database_url) != declared_target:
+        raise ValueError("EXCHANGE_REPLAY_DATABASE_URL does not point at EXCHANGE_REPLAY_APP_DATABASE_TARGET, which the MCP reader is checked against")
     if database_url and not db_path and not public_demo:
         resolved_db = database_url
     resolved_ckpt = Path(checkpoint_db_path) if checkpoint_db_path else data_dir / "checkpoints.db"
@@ -136,22 +143,32 @@ def create_app(
                 found = principal
         return found
 
+    # Checked before the store migrates anything, so a wrong target is refused without having written to it.
+    if scoped and declared_target and is_database_url(resolved_db) and database_reached_by(str(resolved_db)) != target_database(declared_target):
+        raise ValueError("The app reached a different database than EXCHANGE_REPLAY_APP_DATABASE_TARGET names")
     store = ExchangeStore(resolved_db, read_only=resolved_read_only)
     if seed_demo and not resolved_read_only:
         seed_case0(store)
     # A hosted sandbox never exports: an inherited endpoint would start a forwarding worker per visitor.
     tracer = TraceManager(store=store, otlp_endpoint="" if public_demo else None)
+    # The hosted demo keeps the in-process reader: its free plan runs one process, and each visitor has a private SQLite file.
+    # A configured worker runs the driver and read loop, so this process builds no driver of its own and needs no model key.
+    read_worker = None if public_demo else worker_client_from_env()
     runner = ExchangeWorkflowRunner(
         store=store,
         checkpoint_db_path=str(resolved_ckpt),
         tracer=tracer,
-        driver=driver or (None if resolved_read_only else driver_from_env(data_dir=data_dir)),
+        driver=driver or (None if resolved_read_only or read_worker else driver_from_env(data_dir=data_dir)),
+        read_worker=read_worker,
     )
     faults = DemoFaultAdapter(store)
+    if os.environ.get("EXCHANGE_REPLAY_KEEP_WAL") == "1" and not public_demo:
+        store.keep_wal_open()
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
         yield
+        store.release_wal()
         runner.close()
         tracer.close()
 
@@ -162,7 +179,10 @@ def create_app(
     app.state.faults = faults
     mount_static(app)
     install_security_headers(app)
-    if live is None and not public_demo and not resolved_read_only:
+    # Local Live launches its own driver in this writer process, so a scoped deployment leaves it off.
+    if read_worker is not None:
+        live = None
+    elif live is None and not public_demo and not resolved_read_only:
         live = live_runs_from_env(data_dir / "live", public_host=False)
     app.state.live = live
     if live is not None and mount_live_routes:

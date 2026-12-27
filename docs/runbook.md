@@ -75,3 +75,48 @@ To run the same host locally:
 export EXCHANGE_REPLAY_DATA_DIR="$(mktemp -d)"
 uvicorn exchange_replay.public_demo:create_public_app --factory --host 127.0.0.1 --port 8000
 ```
+
+
+## Scoped deployment: agent worker and MCP read server
+
+Which path each deploy uses:
+
+| Deploy | Path | Why |
+| --- | --- | --- |
+| Public demo on Render's free plan | In process | The free plan runs one service, and every visitor has a private SQLite sandbox no second process could share. The demo ignores `EXCHANGE_REPLAY_AGENT_URL`. |
+| Tests and the default `docker compose up` | In process | No second process is needed. |
+| Compose with `--profile mcp` (SQLite) or `--profile mcp-postgres` | API, agent worker and MCP server as three processes | The agent holds no database login and no signing secret; the read server holds a read-only login. |
+
+Start the SQLite variant:
+
+1. Set `EXCHANGE_REPLAY_MCP_SECRET` and `EXCHANGE_REPLAY_AGENT_KEY` (16 or more random bytes each, different from each other), `EXCHANGE_REPLAY_AGENT_URL=http://agent:8002`.
+2. `docker compose --profile mcp up -d --wait`. The MCP server mounts the data volume read-only and opens the database `mode=ro`; the app keeps the SQLite `-wal` and `-shm` files open (`EXCHANGE_REPLAY_KEEP_WAL=1`) because a reader on a read-only mount cannot open a WAL database without them.
+
+Start the Postgres variant: run the app on Postgres, then provision the reader before the first start of `mcp-postgres` and again after a migration adds a table the tools read:
+
+```
+read -rs EXCHANGE_REPLAY_MCP_READER_PASSWORD && export EXCHANGE_REPLAY_MCP_READER_PASSWORD
+psql -d exchange -f ops/postgres/mcp_reader.sql
+```
+
+`read -s` takes the password from the keyboard without echoing it, so it is in neither the command line, the process list nor shell history; a secrets manager that exports the variable into the shell does the same. psql reads it from the environment, and the script stops at its first error. Set `EXCHANGE_REPLAY_MCP_DATABASE_URL` to the `exchange_mcp_reader` login. `mcp-postgres` has no data mount. Both the app and `mcp-postgres` are given the same non-secret `EXCHANGE_REPLAY_DATABASE_TARGET` (`host:port/database`, default `postgres:5432/exchange`, the Compose database); the app (when scoped) and the reader each refuse to start if their URL points elsewhere, so the reader always serves the database the app writes. The URL may carry only `sslmode`, `connect_timeout` and `application_name` parameters (others, such as `host` or `dbname`, could redirect the connection), and each side also checks the database it actually reached. The reader must log in as `exchange_mcp_reader` itself, hold no table or column write privilege and belong to no other role, or it refuses to start; `ops/postgres/mcp_reader.sql` refuses to reuse a role that does.
+
+Each MCP service is told only its backend (`EXCHANGE_REPLAY_MCP_BACKEND`, `sqlite` or `postgres`) and, through `EXCHANGE_REPLAY_APP_BACKEND`, whether the app is on Postgres. It never receives the app's writer URL. A service for the other backend than the app's refuses to start, a Postgres service refuses any login but `exchange_mcp_reader`, and `/health` (which Compose waits on) reads from the database, so a dead login or an empty mount never reports healthy.
+
+Local **Live** is off in a scoped deployment: it launches its own model driver inside the API process, which holds the write store. Use Live on a standalone local app or the public demo.
+
+Compose starts without any of these settings: the secrets are checked when the scoped services start, not when Compose reads the file. Rotating the secret needs the app and the MCP server restarted; tokens in flight die with it.
+
+### Added latency per tool call
+
+`python ops/measure_mcp_latency.py 200` times the five tools in process and against a server started as its own process on loopback (scratch SQLite, a fresh connection and handshake per call, the first use of each tool excluded). It does not include the extra hop to the agent worker, which is one local HTTP call per run, not per tool. Result on the development machine (Windows 11, Python 3.13, 200 calls per tool, milliseconds):
+
+| | p50 | p95 |
+| --- | --- | --- |
+| In process | 7.12 | 11.94 |
+| Over HTTP | 37.57 | 45.83 |
+| Added | 30.5 | 33.9 |
+
+These figures come from a run on a busy machine, straight after the test suite; an earlier run on an idle machine gave an added p95 of about 17 ms (p50 4.58 in process, 21.30 over HTTP). Expect tens of milliseconds added per tool call, mostly the fresh connection and handshake, and measure on the target host. The worker hop is not included.
+
+Keeping one connection open per run would remove most of the HTTP cost and is not done.
