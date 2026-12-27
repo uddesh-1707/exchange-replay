@@ -327,10 +327,16 @@ exchange-replay/
 - [x] Public no-key replay demo
 - [x] Gate for all seven τ²-bench retail write tools, scored against the stock agent
 - [ ] Accept one clear yes that confirms several proposals at once
-- [ ] Redesign the demo page as a guided story
+- [x] Redesign the demo page as a guided story
 - [x] Add a live model run to the public demo
 - [x] Count in-flight calls against the spend ceiling when the τ²-bench runner uses several workers
 - [ ] Record real failures found with traces in [docs/debugging.md](docs/debugging.md)
+- [x] Add an optional Postgres backend with real inventory reservations
+- [x] Run the MCP read server as its own process with scoped tokens
+- [x] Add a stateful property test of the approval state machine
+- [x] Record the runbook KPIs as OpenTelemetry metrics with SLOs
+- [x] Make consent and safety measurable
+- [x] Benchmark several agent models with an independent judge
 
 ## Contributing
 
