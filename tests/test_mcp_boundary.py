@@ -847,7 +847,8 @@ def test_a_readiness_probe_blocked_in_postgres_is_ended_by_the_database(pg_serve
         thread.join(timeout=8)
         assert not thread.is_alive(), "the probe was still waiting on the lock"
         assert "statement timeout" in str(outcome[0])
-    # The limit was transaction-local: a pooled connection used by the tools has none.
+    # A probe that succeeds returns its connection to the pool; the tools reuse it and must not inherit the probe's limit.
+    ReadOnlyCatalogAdapter(ExchangeStore(reader, read_only=True)).ready()
     tool_conn = ExchangeStore(reader, read_only=True)._connect()
     try:
         assert tool_conn.execute("SHOW statement_timeout").fetchone()["statement_timeout"] == "0"
