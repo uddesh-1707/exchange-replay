@@ -34,8 +34,8 @@ def commit(store: ExchangeStore, case_id: str, proposal: dict, key: str):
     )
 
 
-def propose_and_commit(tmp_path: Path, holdout_id: int) -> tuple[ExchangeStore, dict]:
-    store = ExchangeStore(tmp_path / f"case{holdout_id}.db")
+def propose_and_commit(target: Path | str, holdout_id: int) -> tuple[ExchangeStore, dict]:
+    store = ExchangeStore(target)
     spec = seed_holdout_case(store, holdout_id)
     out = PlainReActBaseline(store).run_until_approval(
         case_id=spec["case_id"], customer_id=spec["customer_id"], order_id=spec["order_id"], preferences=spec["preferences"])
@@ -47,7 +47,7 @@ def propose_and_commit(tmp_path: Path, holdout_id: int) -> tuple[ExchangeStore, 
 
 
 def test_case_45_customer_is_told_the_9_89_refund_before_and_after_commit(tmp_path: Path) -> None:
-    store, spec = propose_and_commit(tmp_path, 45)
+    store, spec = propose_and_commit(tmp_path / 'case45.db', 45)
     messages = store.get_case_bundle(spec["case_id"])["customer_messages"]
     assert [m["kind"] for m in messages] == ["proposal", "receipt"]
     assert "refund of $9.89 to" in messages[0]["text"]
@@ -57,7 +57,7 @@ def test_case_45_customer_is_told_the_9_89_refund_before_and_after_commit(tmp_pa
 
 
 def test_case_70_customer_is_told_the_22_55_additional_payment(tmp_path: Path) -> None:
-    store, spec = propose_and_commit(tmp_path, 70)
+    store, spec = propose_and_commit(tmp_path / 'case70.db', 70)
     messages = store.get_case_bundle(spec["case_id"])["customer_messages"]
     assert [m["kind"] for m in messages] == ["proposal", "receipt"]
     texts = [m["text"] for m in messages]
@@ -66,15 +66,15 @@ def test_case_70_customer_is_told_the_22_55_additional_payment(tmp_path: Path) -
 
 
 def test_payment_details_in_messages_are_masked(tmp_path: Path) -> None:
-    store, spec = propose_and_commit(tmp_path, 45)
+    store, spec = propose_and_commit(tmp_path / 'case45.db', 45)
     bundle = store.get_case_bundle(spec["case_id"])
     text = " ".join(m["text"] for m in bundle["customer_messages"])
     assert bundle["order"]["payment_masked"] in text
     assert spec["expected_exchange"]["payment_method_id"] not in text
 
 
-def test_blocked_commit_sends_no_receipt_message(tmp_path: Path) -> None:
-    store = ExchangeStore(tmp_path / "case0.db")
+def test_blocked_commit_sends_no_receipt_message(store_target: Path | str) -> None:
+    store = ExchangeStore(store_target)
     seed_case0(store)
     PlainReActBaseline(store).run_until_approval(
         case_id=CASE0_ID, customer_id=CASE0_CUSTOMER_ID, order_id=CASE0_ORDER_ID, preferences=CASE0_PREFERENCES)
@@ -86,16 +86,16 @@ def test_blocked_commit_sends_no_receipt_message(tmp_path: Path) -> None:
     assert [m["kind"] for m in store.get_case_bundle(CASE0_ID)["customer_messages"]] == ["proposal"]
 
 
-def test_idempotent_retry_does_not_repeat_the_receipt_message(tmp_path: Path) -> None:
-    store, spec = propose_and_commit(tmp_path, 45)
+def test_idempotent_retry_does_not_repeat_the_receipt_message(store_target: Path | str) -> None:
+    store, spec = propose_and_commit(store_target, 45)
     proposal = store.get_case_bundle(spec["case_id"])["proposals"][0]
     assert commit(store, spec["case_id"], proposal, "msg-test").idempotent_replay
     kinds = [m["kind"] for m in store.get_case_bundle(spec["case_id"])["customer_messages"]]
     assert kinds == ["proposal", "receipt"]
 
 
-def test_handoff_tells_the_customer_a_human_takes_over(tmp_path: Path) -> None:
-    store = ExchangeStore(tmp_path / "case50.db")
+def test_handoff_tells_the_customer_a_human_takes_over(store_target: Path | str) -> None:
+    store = ExchangeStore(store_target)
     spec = seed_holdout_case(store, 50)
     out = PlainReActBaseline(store).run_until_approval(
         case_id=spec["case_id"], customer_id=spec["customer_id"], order_id=spec["order_id"], preferences=spec["preferences"])

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import html
 import re
-from typing import Any
+from typing import Any, cast
 
 KIND_LABELS = {
     "reasoning": "Reasoning step",
@@ -107,7 +107,7 @@ def build_timeline(spans: list[dict[str, Any]]) -> list[dict[str, Any]]:
     ]
     leaves = [r for r in rows if r["leaf"]]
     if leaves:
-        max(leaves, key=lambda r: float(r["duration_ms"] or 0))["slowest"] = True
+        max(leaves, key=lambda r: cast("float", r["duration_ms"]))["slowest"] = True
     return rows
 
 

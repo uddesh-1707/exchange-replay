@@ -25,7 +25,7 @@ Open `http://127.0.0.1:8000/?case_id=case_0`, set your local capability token in
 - The queue titles each variant with its upstream options, such as keyboard `7706410293` (none, full size, clicky) and `6342039236` (white, full size, clicky), and shows the refund going to the masked Mastercard ending 2478.
 - Confirm V1 as customer (the customer token) and approve V1 as supervisor (the supervisor token).
 - Trigger **Sell out the keyboard** (the fault token, with `EXCHANGE_REPLAY_DEMO_ROUTES=1`) to simulate inventory dropping after approval.
-- Click **Run the server commit**. The server revalidates stock inside SQLite `BEGIN IMMEDIATE`, **blocks V1** with zero writes (`order.status == "delivered"`), records a `blocked` audit event naming keyboard `7706410293`, and proposes **V2** ($40.88 refund).
+- Click **Run the server commit**. The server revalidates stock inside one transaction (SQLite `BEGIN IMMEDIATE`, or Postgres row locks), **blocks V1** with zero writes (`order.status == "delivered"`), records a `blocked` audit event naming keyboard `7706410293`, and proposes **V2** ($40.88 refund).
 
 ## 3. Isolated V2 Decline Branch vs. Restart & Fresh V2 Commit
 

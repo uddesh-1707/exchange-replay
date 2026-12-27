@@ -73,8 +73,8 @@ def _v2_pairs() -> list[ItemPair]:
 
 
 @pytest.fixture()
-def store(tmp_path: Path) -> ExchangeStore:
-    s = ExchangeStore(tmp_path / "test.db")
+def store(store_target: Path | str) -> ExchangeStore:
+    s = ExchangeStore(store_target)
     seed_case0(s)
     return s
 

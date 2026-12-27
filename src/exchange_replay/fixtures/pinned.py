@@ -1,4 +1,4 @@
-"""Seed a pinned tau2-bench retail task into the SQLite store."""
+"""Seed a pinned tau2-bench retail task into the store (SQLite or Postgres)."""
 
 from __future__ import annotations
 
@@ -7,6 +7,8 @@ from typing import Any
 
 from exchange_replay.domain.db import DEFAULT_STOCK_QTY, ExchangeStore, iso_now
 from exchange_replay.domain.models import CaseStatus
+
+SEED_LOCK_KEY = 5_201_704_402
 
 
 def _titled(name: str, options: dict[str, Any]) -> str:
@@ -23,6 +25,9 @@ def seed_pinned_case(store: ExchangeStore, source: dict[str, Any], *, case_id: s
     customer = source["customer"]
     now = iso_now()
     with store._tx(immediate=True) as conn:
+        if store.postgres:
+            # Two apps booting together would both find no case and then collide on the customer row.
+            conn.execute("SELECT pg_advisory_xact_lock(?)", (SEED_LOCK_KEY,))
         if conn.execute("SELECT 1 FROM cases WHERE case_id = ?", (case_id,)).fetchone() is not None:
             return
         conn.execute(
@@ -33,13 +38,13 @@ def seed_pinned_case(store: ExchangeStore, source: dict[str, Any], *, case_id: s
         for order in source["orders"]:
             for item in order["items"]:
                 conn.execute(
-                    "INSERT OR IGNORE INTO catalog_variants (variant_id, product_id, category, title, attributes_json, price_cents, available, stock_qty) VALUES (?, ?, ?, ?, ?, ?, ?, 0)",
+                    "INSERT INTO catalog_variants (variant_id, product_id, category, title, attributes_json, price_cents, available, stock_qty) VALUES (?, ?, ?, ?, ?, ?, ?, 0) ON CONFLICT (variant_id) DO NOTHING",
                     (item["item_id"], item["product_id"], item["product_id"], _titled(item["name"], item["options"]), json.dumps(item["options"]), item["price_cents"], 0),
                 )
         for product in source["products"]:
             for variant in product["variants"]:
                 conn.execute(
-                    "INSERT OR REPLACE INTO catalog_variants (variant_id, product_id, category, title, attributes_json, price_cents, available, stock_qty) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    "INSERT INTO catalog_variants (variant_id, product_id, category, title, attributes_json, price_cents, available, stock_qty) VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (variant_id) DO UPDATE SET product_id = excluded.product_id, category = excluded.category, title = excluded.title, attributes_json = excluded.attributes_json, price_cents = excluded.price_cents, available = excluded.available, stock_qty = excluded.stock_qty",
                     (variant["item_id"], product["product_id"], product["product_id"], _titled(product["name"], variant["options"]), json.dumps(variant["options"]), variant["price_cents"], int(variant["available"]), DEFAULT_STOCK_QTY if variant["available"] else 0),
                 )
         for order in source["orders"]:

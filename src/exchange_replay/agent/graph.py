@@ -17,6 +17,7 @@ from langgraph.types import Command, interrupt
 
 from exchange_replay.domain.db import ExchangeStore
 from exchange_replay.domain.models import CaseStatus, DomainGuardError, ItemPair, ProposalStatus, Role
+from exchange_replay.domain.pg import PgConnection
 from exchange_replay.mcp_server import ReadOnlyMCPClient
 from exchange_replay.tracing import TraceManager
 
@@ -476,10 +477,21 @@ class ExchangeWorkflowRunner:
     def _lifecycle_lock(self, case_id: str):
         """Claim one case's workflow run, or yield False when another run already holds it.
 
-        The claim is a per-case SQLite lock file that never waits: a second caller returns at once instead of
+        The claim is a per-case SQLite lock file (a Postgres advisory lock on Postgres) that never waits: a second caller returns at once instead of
         queueing behind a run that is inside a model call, and runs on other cases are never affected.
         """
         safe = hashlib.sha256(case_id.encode()).hexdigest()[:16]
+        if self.store.postgres:
+            # A session advisory lock on a connection outside the pool: closing it ends the session and with it the
+            # lock, so a failed unlock can never leave a held lock on a connection another caller borrows.
+            key = int(safe, 16) & 0x7FFFFFFFFFFFFFFF
+            lock_conn = PgConnection(self.store.db_path, dedicated=True)
+            try:
+                claimed = lock_conn.execute("SELECT pg_try_advisory_lock(?) AS ok", (key,)).fetchone()["ok"]
+                yield bool(claimed)
+            finally:
+                lock_conn.close()
+            return
         path = str(Path(self.store.db_path).resolve()) + f".lifecycle-{safe}.lock"
         conn = sqlite3.connect(path, timeout=0, isolation_level=None)
         try:

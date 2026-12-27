@@ -12,6 +12,7 @@ import os
 import shutil
 import sqlite3
 import threading
+import uuid
 from collections import Counter
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
@@ -25,6 +26,7 @@ from hypothesis.stateful import RuleBasedStateMachine, invariant, precondition, 
 from exchange_replay.domain.db import ExchangeStore
 from exchange_replay.domain.faults import DemoFaultAdapter
 from exchange_replay.domain.models import DecisionKind, DomainGuardError, ItemPair, Role
+from exchange_replay.domain.pg import PgConnection, close_pool
 from exchange_replay.fixtures.case0 import (
     CASE0_CUSTOMER_ID,
     CASE0_ID,
@@ -45,7 +47,7 @@ STATS_PATH_ENV = "STATEFUL_STATS_PATH"
 
 
 class Backend(Protocol):
-    """What the machine needs from a store backend; a Postgres fixture implements the same four members."""
+    """What the machine needs from a store backend; PostgresBackend implements the same four members."""
 
     def open(self) -> ExchangeStore: ...
     def set_price(self, variant_id: str, cents: int) -> None: ...
@@ -81,10 +83,44 @@ class SqliteBackend:
             Path(str(self.path) + suffix).unlink(missing_ok=True)
 
 
-@pytest.fixture(scope="module")
-def exchange_backend(tmp_path_factory: pytest.TempPathFactory) -> Callable[[], Backend]:
-    """Factory of a fresh case-0 backend per example, copied from one seeded template so examples stay cheap."""
-    root = tmp_path_factory.mktemp("approval-machine")
+class PostgresBackend:
+    """One database per example, cloned from a seeded template so an example costs a file copy, not a migration."""
+
+    def __init__(self, server: Any, template: str) -> None:
+        import psycopg
+
+        self.server = server
+        self.name = f"ex_{uuid.uuid4().hex[:12]}"
+        with psycopg.connect(server.url("postgres"), autocommit=True) as conn:
+            conn.execute(f'CREATE DATABASE "{self.name}" TEMPLATE "{template}"')
+        self.url = server.url(self.name)
+
+    def open(self) -> ExchangeStore:
+        return ExchangeStore(self.url)
+
+    def query(self, sql: str, params: tuple = ()) -> list[dict[str, Any]]:
+        conn = PgConnection(self.url)
+        try:
+            return [dict(row) for row in conn.execute(sql, params).fetchall()]
+        finally:
+            conn.close()
+
+    def set_price(self, variant_id: str, cents: int) -> None:
+        conn = PgConnection(self.url)
+        try:
+            conn.execute("UPDATE catalog_variants SET price_cents = ? WHERE variant_id = ?", (cents, variant_id))
+        finally:
+            conn.close()
+
+    def close(self) -> None:
+        import psycopg
+
+        close_pool(self.url)
+        with psycopg.connect(self.server.url("postgres"), autocommit=True) as conn:
+            conn.execute(f'DROP DATABASE "{self.name}" WITH (FORCE)')
+
+
+def _seeded_sqlite_template(root: Path) -> Path:
     template = root / "template.db"
     seed_case0(ExchangeStore(template))
     conn = sqlite3.connect(template)
@@ -94,11 +130,34 @@ def exchange_backend(tmp_path_factory: pytest.TempPathFactory) -> Callable[[], B
         conn.execute(f"UPDATE catalog_variants SET stock_qty = 1 WHERE variant_id IN ({marks})", STOCK_VARIANTS)
     conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
     conn.close()
+    return template
+
+
+@pytest.fixture(scope="module", params=["sqlite", "postgres"])
+def exchange_backend(request: pytest.FixtureRequest, tmp_path_factory: pytest.TempPathFactory) -> Callable[[], Backend]:
+    """Factory of a fresh case-0 backend per example, copied from one seeded template so examples stay cheap."""
     counter = iter(range(10**9))
+    if request.param == "postgres":
+        server = request.getfixturevalue("pg_server")
+        template = f"tmpl_{uuid.uuid4().hex[:12]}"
+        import psycopg
+
+        with psycopg.connect(server.url("postgres"), autocommit=True) as conn:
+            conn.execute(f'CREATE DATABASE "{template}"')
+        seeded = ExchangeStore(server.url(template))
+        seed_case0(seeded)
+        marks = ",".join("?" * len(STOCK_VARIANTS))
+        with seeded._tx() as conn:
+            conn.execute(f"UPDATE catalog_variants SET stock_qty = 1 WHERE variant_id IN ({marks})", STOCK_VARIANTS)
+        close_pool(server.url(template))  # CREATE DATABASE ... TEMPLATE needs the template to have no sessions
+        return lambda: PostgresBackend(server, template)
+
+    root = tmp_path_factory.mktemp("approval-machine")
+    template_path = _seeded_sqlite_template(root)
 
     def make() -> Backend:
         path = root / f"ex{next(counter)}.db"
-        shutil.copyfile(template, path)
+        shutil.copyfile(template_path, path)
         return SqliteBackend(path)
 
     return make
@@ -200,7 +259,8 @@ def make_machine(backend_factory: Callable[[], Backend], stats: Stats) -> type[R
             self._count("supervisor_approve")
             self._decide(self.clients[client], data.draw(st.sampled_from(self.proposals)), DecisionKind.SUPERVISOR_APPROVE)
 
-        @rule(variant=st.sampled_from(STOCK_VARIANTS), available=st.booleans())
+        # Stock is out one time in four: approval now reserves units, so a machine that is out half the time never approves.
+        @rule(variant=st.sampled_from(STOCK_VARIANTS), available=st.sampled_from([True, True, True, False]))
         def stock_fault(self, variant: str, available: bool) -> None:
             self._count("stock_fault")
             DemoFaultAdapter(self.clients[0]).set_variant_availability(
@@ -322,3 +382,4 @@ def test_approval_state_machine(exchange_backend: Callable[[], Backend]) -> None
     if target:
         Path(target).write_text(json.dumps(summary, indent=2), encoding="utf-8")
     assert stats.examples > 0 and stats.rules["propose"] > 0
+    assert stats.fresh_commits > 0, "the run never reached a commit, so it checked nothing about one"

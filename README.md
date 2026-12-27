@@ -167,7 +167,7 @@ docker compose up --build
 
 The app is bound to `127.0.0.1:8000` and keeps its data in a Compose volume.
 
-The images run as a non-root user, install the dependencies from the hashed `requirements.lock`, and pin their base images by digest. `/health` returns 503 when the database cannot be read, and the image's health check calls it. After changing dependencies in `pyproject.toml`, regenerate the lock with `uv pip compile pyproject.toml --universal --generate-hashes --python-version 3.13 --no-header -o requirements.lock`.
+The images run as a non-root user, install the dependencies from the hashed `requirements.lock`, and pin their base images by digest. `/health` returns 503 when the database cannot be read, and the image's health check calls it. After changing dependencies in `pyproject.toml`, regenerate the lock with `uv pip compile pyproject.toml --extra postgres --universal --generate-hashes --python-version 3.13 --no-header -o requirements.lock`.
 
 ## Usage
 
@@ -194,6 +194,7 @@ Press **Start the agent**, then follow the steps in [the reviewer walkthrough](d
 | `EXCHANGE_REPLAY_DRIVER` | `scripted`, `replay` or `live` | `scripted` |
 | `EXCHANGE_REPLAY_MODEL_PROVIDER` / `EXCHANGE_REPLAY_MODEL_NAME` | Live driver model (`anthropic`, `openai`, `google_genai`, `nvidia`) | unset |
 | `EXCHANGE_REPLAY_REPLAY_DIR` | Where live runs write redacted replays | `<data dir>/replays` |
+| `EXCHANGE_REPLAY_DATABASE_URL` | A `postgresql://` URL to keep orders, approvals and spans in Postgres instead of SQLite (see below); the hosted demo sandboxes ignore it | unset (SQLite) |
 | `EXCHANGE_REPLAY_READ_ONLY` | `1` rejects every write, approval and fault endpoint | unset |
 | `NVIDIA_NIM_API_KEY` | Key for the page's live run on NVIDIA's free API; server environment only, never in a page, stream, span or log | unset (Live stays off) |
 | `EXCHANGE_REPLAY_LIVE_ACCESS` | Who may start a live run: `presenter` (needs the passcode), `public` (only the caps) or `local` (a local app only; the public host stays scripted) | `local` |
@@ -203,6 +204,17 @@ Press **Start the agent**, then follow the steps in [the reviewer walkthrough](d
 The live driver reads the provider's own key (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GOOGLE_API_KEY` or `NVIDIA_NIM_API_KEY`) from the environment and needs the `live` extra for Anthropic, OpenAI and Google: `pip install -e ".[live]"`. NVIDIA goes through the app's own HTTP client and needs no extra. Without a key it reports NOT RUN.
 
 The page's **Live** button is separate from that driver. It runs one case-`0` run at a time on NVIDIA's free API, paced at 30 model calls a minute, with at most 25 runs a day, 3 per visitor, the same 12-read budget, and a stop when NVIDIA reports its daily limit. Each finished run is saved as a replay in `<data dir>/live`; the story plays the latest one whose proposal fits the nine steps (pinned when a visitor's story starts), and the **Latest run** button shows the newest saved run whatever it chose.
+
+### Postgres backend
+
+SQLite stays the default and is what the public demo sandboxes use. Set `EXCHANGE_REPLAY_DATABASE_URL` to run the order store on Postgres (`pip install -e ".[postgres]"`); the app applies the Alembic migrations in `src/exchange_replay/pg_migrations` at start. The commit re-checks order version, terms hash, both approvals, stock and price in one transaction with `SELECT ... FOR UPDATE` row locks. A supervisor approval writes a `stock_reservations` row that holds the units until the proposal commits or expires, so the last unit is never promised twice; the same reservations run on SQLite. An approval that finds the replacement physically gone closes that quote so the case is replanned; one refused only because another approval holds the units can be retried. LangGraph checkpoints stay in a SQLite file under the data directory.
+
+```bash
+EXCHANGE_REPLAY_PG_PASSWORD=choose-one docker compose --profile postgres up -d --wait postgres   # returns once Postgres accepts TCP
+EXCHANGE_REPLAY_DATABASE_URL=postgresql://exchange:choose-one@127.0.0.1:5432/exchange uvicorn exchange_replay.api:app
+```
+
+Set `EXCHANGE_REPLAY_PG_PORT` when host port 5432 is taken, and use that port in the URL. The tests run the store tests and the approval state machine on both backends, starting a Postgres container from the digest in `compose.yaml`; without Docker the Postgres cases skip with the reason. `LOAD_CLIENTS=64 LOAD_ROUNDS=10 pytest tests/test_stock_load.py -s` races that many clients for the last unit and prints commits per second and oversells (always 0).
 
 ### Trace debugging
 
@@ -290,7 +302,7 @@ exchange-replay/
 ├── docs/                 # Design, runbook, walkthrough, debugging
 ├── Dockerfile            # Local container (loopback-bound via compose.yaml)
 ├── Dockerfile.demo       # Public demo image
-├── compose.yaml          # App plus optional Phoenix tracing profile
+├── compose.yaml          # App plus optional Phoenix tracing and Postgres profiles
 └── render.yaml           # Free Render web service for the demo
 ```
 
