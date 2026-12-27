@@ -40,6 +40,7 @@ from exchange_replay.mcp_server import (
     _server_target,
     build_http_app,
     build_read_only_mcp_server,
+    database_reached_by,
     database_target,
     require_private_http,
 )
@@ -630,7 +631,9 @@ def test_the_writer_hands_off_a_worker_verdict_for_ineligible_or_unrequested_ite
     try:
         reply = _genuine_verdict(app)
         if tamper == "same_variant":
-            reply["selected_pairs"][0]["new_item_id"] = reply["selected_pairs"][0]["old_item_id"]
+            order = ReadOnlyCatalogAdapter(app.state.store).get_order(CASE0_ORDER_ID, CASE0_CUSTOMER_ID, CASE0_ID)
+            line = next(i for i in order["items"] if i["item_id"] == reply["selected_pairs"][0]["old_item_id"])
+            reply["selected_pairs"][0]["new_item_id"] = line["variant_id"]
         elif tamper == "unknown_variant":
             reply["selected_pairs"][0]["new_item_id"] = "variant_does_not_exist"
         else:
@@ -669,9 +672,9 @@ def test_a_price_that_moved_since_the_worker_read_sends_the_run_back_to_read_ins
         response, bundle = _start(app)
         assert response.status_code == 200 and worker.calls == 2
         assert bundle["case"]["status"] == "awaiting_review" and len(bundle["proposals"]) == 1
-        first = bundle["proposals"][0]["items"][0] if "items" in bundle["proposals"][0] else None
-        if first is not None:
-            assert first["old_price_cents"] == fresh["selected_pairs"][0]["old_price_cents"]
+        stored = bundle["proposals"][0]["item_pairs"][0]
+        assert stored["old_price_cents"] == fresh["selected_pairs"][0]["old_price_cents"]
+        assert stored["old_price_cents"] != stale["selected_pairs"][0]["old_price_cents"]
     finally:
         app.state.runner.close()
 
@@ -844,3 +847,49 @@ def test_a_readiness_probe_blocked_in_postgres_is_ended_by_the_database(pg_serve
         thread.join(timeout=8)
         assert not thread.is_alive(), "the probe was still waiting on the lock"
         assert "statement timeout" in str(outcome[0])
+    # The limit was transaction-local: a pooled connection used by the tools has none.
+    tool_conn = ExchangeStore(reader, read_only=True)._connect()
+    try:
+        assert tool_conn.execute("SHOW statement_timeout").fetchone()["statement_timeout"] == "0"
+    finally:
+        tool_conn.close()
+
+
+def _create_database(any_url: str, name: str) -> str:
+    import psycopg
+
+    base = any_url.rsplit("/", 1)[0]
+    with psycopg.connect(f"{base}/postgres", autocommit=True) as admin:
+        admin.execute(f'CREATE DATABASE "{name}"')
+    return base
+
+
+def test_an_escaped_database_name_is_compared_by_its_decoded_value(pg_server: Any) -> None:
+    from urllib.parse import quote
+
+    base = _create_database(pg_server.new_database(), "exr escaped db")
+    url = f"{base}/{quote('exr escaped db')}"
+    assert database_target(url).endswith("/exr escaped db")
+    assert database_reached_by(url) == "exr escaped db"
+
+
+def test_a_wrong_target_is_refused_before_the_app_migrates_the_database(pg_server: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from urllib.parse import quote
+
+    import psycopg
+
+    base = _create_database(pg_server.new_database(), "exr untouched db")
+    url = f"{base}/{quote('exr untouched db')}"
+    monkeypatch.setenv("EXCHANGE_REPLAY_AGENT_URL", "http://127.0.0.1:9")
+    monkeypatch.setenv("EXCHANGE_REPLAY_AGENT_KEY", AGENT_KEY)
+    monkeypatch.setenv("EXCHANGE_REPLAY_MCP_SECRET", SECRET)
+    monkeypatch.setenv("EXCHANGE_REPLAY_DATABASE_URL", url)
+    # Same host and port as the URL names, so only the database the connection reaches can reject it.
+    host_port = database_target(url).rsplit("/", 1)[0]
+    monkeypatch.setenv("EXCHANGE_REPLAY_APP_DATABASE_TARGET", f"{host_port}/exr untouched db")
+    monkeypatch.setattr("exchange_replay.api.database_target", lambda u: f"{host_port}/exr untouched db")
+    monkeypatch.setattr("exchange_replay.api.database_reached_by", lambda u: "some other database")
+    with pytest.raises(ValueError, match="different database"):
+        create_app(checkpoint_db_path=tmp_path / "c.db")
+    with psycopg.connect(url) as conn:
+        assert conn.execute("SELECT count(*) FROM information_schema.tables WHERE table_schema = 'public'").fetchone()[0] == 0

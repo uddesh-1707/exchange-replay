@@ -15,7 +15,7 @@ import threading
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any, Protocol
-from urllib.parse import parse_qsl, urlsplit
+from urllib.parse import parse_qsl, unquote, urlsplit
 
 from mcp.server.mcpserver import Context, MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
@@ -140,7 +140,14 @@ class ReadOnlyCatalogAdapter:
         try:
             if self._store.postgres:
                 # Ends the query in the database itself: abandoning the waiting thread would leave it running there.
-                conn.execute("SET statement_timeout = 2000")
+                # SET LOCAL ends with the transaction, so the pooled connection keeps the tools' normal limits.
+                conn.execute("BEGIN")
+                try:
+                    conn.execute("SET LOCAL statement_timeout = 2000")
+                    conn.execute("SELECT 1 FROM customers LIMIT 1").fetchall()
+                finally:
+                    conn.execute("ROLLBACK")
+                return
             conn.execute("SELECT 1 FROM customers LIMIT 1").fetchall()
         finally:
             conn.close()
@@ -405,7 +412,17 @@ def database_target(url: str) -> str:
     parts = urlsplit(url)
     if {key for key, _ in parse_qsl(parts.query, keep_blank_values=True)} - SAFE_DSN_PARAMETERS or parts.fragment:
         raise ValueError(f"A database URL here may only carry these parameters: {', '.join(sorted(SAFE_DSN_PARAMETERS))}")
-    return f"{parts.hostname or ''}:{parts.port or 5432}/{parts.path.lstrip('/')}"
+    return f"{unquote(parts.hostname or '')}:{parts.port or 5432}/{unquote(parts.path.lstrip('/'))}"
+
+
+def database_reached_by(url: str) -> str:
+    """The database a URL really connects to, read before anything is migrated or written there."""
+    import psycopg
+
+    with psycopg.connect(url, connect_timeout=10) as conn:
+        row = conn.execute("SELECT current_database()").fetchone()
+        assert row is not None  # a SELECT of a function always returns one row
+        return str(row[0])
 
 
 def effective_database(store: ExchangeStore) -> str:

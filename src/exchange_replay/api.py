@@ -23,6 +23,7 @@ from exchange_replay.agent_worker import worker_client_from_env
 from exchange_replay.domain.db import ExchangeStore, StockLostError
 from exchange_replay.domain.faults import DemoFaultAdapter
 from exchange_replay.domain.models import DecisionKind, DomainGuardError, Role
+from exchange_replay.domain.pg import is_database_url
 from exchange_replay.fixtures.case0 import (
     CASE0_CUSTOMER_ID,
     CASE0_ID,
@@ -31,7 +32,7 @@ from exchange_replay.fixtures.case0 import (
     seed_case0,
 )
 from exchange_replay.live_runs import LiveRuns, live_router, live_runs_from_env
-from exchange_replay.mcp_server import database_target, effective_database
+from exchange_replay.mcp_server import database_reached_by, database_target
 from exchange_replay.tracing import TraceManager
 from exchange_replay.ui import install_security_headers, mount_static, render_queue_page
 
@@ -142,9 +143,10 @@ def create_app(
                 found = principal
         return found
 
-    store = ExchangeStore(resolved_db, read_only=resolved_read_only)
-    if scoped and declared_target and store.postgres and effective_database(store) != declared_target.rsplit("/", 1)[1]:
+    # Checked before the store migrates anything, so a wrong target is refused without having written to it.
+    if scoped and declared_target and is_database_url(resolved_db) and database_reached_by(str(resolved_db)) != declared_target.rsplit("/", 1)[1]:
         raise ValueError("The app reached a different database than EXCHANGE_REPLAY_APP_DATABASE_TARGET names")
+    store = ExchangeStore(resolved_db, read_only=resolved_read_only)
     if seed_demo and not resolved_read_only:
         seed_case0(store)
     # A hosted sandbox never exports: an inherited endpoint would start a forwarding worker per visitor.
