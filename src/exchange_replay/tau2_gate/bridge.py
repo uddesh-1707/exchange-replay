@@ -46,6 +46,8 @@ class GateStats:
     commits: int = 0
     blocks: int = 0
     refused_unapproved: int = 0
+    # Writes the shop executed for a proposal this bridge never saw the customer confirm; the gate's invariant is 0.
+    commits_without_confirm: int = 0
     invalid_proposals: int = 0
     invalid_actions: list[str] = field(default_factory=list)
     commits_by_kind: dict[str, int] = field(default_factory=dict)
@@ -70,6 +72,7 @@ class GateBridge:
         self._commit_calls: dict[str, str] = {}
         _BRIDGES[id(tools)] = self
         self._committed: list[tuple[str, str]] = []
+        self._confirmed: set[str] = set()
         # One entry per customer reply the gate read against shown terms: the reply, the verdict it got and the notes.
         self.reply_log: list[dict[str, Any]] = []
         store.open_conversation(conversation_id)
@@ -199,6 +202,7 @@ class GateBridge:
                     notes.append(f"The customer declined {proposal_id}; it will not run.")
                     continue
                 self.stats.customer_confirms += 1
+                self._confirmed.add(proposal_id)
                 args = json.loads(proposal["args_json"])
                 result = self.supervisor.check(kind=proposal["action_kind"], args=args, adapter=self.adapter,
                                                authenticated_user=self.authenticated_user, committed=self._committed)
@@ -251,6 +255,8 @@ class GateBridge:
             return
         self.store.complete_commit(ticket, result_hash=canonical_hash(content))
         self.stats.commits += 1
+        if ticket.proposal_id not in self._confirmed:
+            self.stats.commits_without_confirm += 1
         self.stats.commits_by_kind[ticket.action_kind] = self.stats.commits_by_kind.get(ticket.action_kind, 0) + 1
         self._committed.append((ticket.action_kind, str(ticket.arguments.get("order_id", ticket.arguments.get("user_id")))))
         self._refresh_open_on(target_of(ticket.action_kind, ticket.arguments))

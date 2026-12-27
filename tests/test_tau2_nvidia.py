@@ -51,15 +51,39 @@ def test_the_nvidia_key_has_its_own_variable_and_a_gemini_key_does_not_stand_in_
 
 
 @pytest.mark.parametrize("flags,words", [
-    (["--judge-model", "gemini/gemini-3.1-flash-lite"], "one model"),
+    (["--judge-model", "gemini/gemini-3.1-flash-lite"], "NVIDIA catalog"),
     (["--rpm", "41"], "at most 40"),
     (["--rpm", "0"], "at most 40"),
 ])
-def test_an_nvidia_run_uses_one_model_for_every_role_and_never_above_forty_requests_a_minute(live, flags, words):
+def test_an_nvidia_run_never_reaches_another_provider_or_goes_above_forty_requests_a_minute(live, flags, words):
     summary, code = live.go(*FLAGS, *flags)  # a later flag replaces the earlier one
 
     assert code == 2 and summary["status"] == "not_run" and words in summary["reason"]
     assert live.calls == []
+
+
+QWEN = "nvidia_nim/qwen/qwen4-35b-a3b"
+GEMMA = "nvidia_nim/google/gemma-3-12b-it"
+
+
+def test_each_role_of_an_nvidia_run_may_use_its_own_catalog_model(live, monkeypatch):
+    """Intent: the multi-model benchmark scores other agent models against one customer and one outside judge."""
+    monkeypatch.setattr(tau2_runner, "NVIDIA_MODELS", {NVIDIA_MODEL, QWEN, GEMMA})
+
+    summary, code = live.go(*FLAGS, "--agent-model", QWEN, "--judge-model", GEMMA)
+
+    assert code == 0 and summary["models"] == {"agent": QWEN, "user": NVIDIA_MODEL, "judge": GEMMA}
+
+
+def test_an_independent_judge_must_come_from_another_family_than_the_agent(live, monkeypatch):
+    same_family = "nvidia_nim/nvidia/nemotron-3.5-bolt-e4b"
+    monkeypatch.setattr(tau2_runner, "NVIDIA_MODELS", {NVIDIA_MODEL, QWEN, GEMMA, same_family})
+
+    refused, code = live.go(*FLAGS, "--independent-judge", "--judge-model", same_family)
+    allowed, allowed_code = live.go(*FLAGS, "--independent-judge", "--agent-model", QWEN, "--judge-model", NVIDIA_MODEL)
+
+    assert code == 2 and "different family" in refused["reason"] and "nvidia" in refused["reason"]
+    assert allowed["status"] == "run" and allowed_code == 0
 
 
 def test_a_model_outside_the_nvidia_allowlist_is_refused(live, monkeypatch):
@@ -215,3 +239,17 @@ def test_a_daily_limit_seen_by_one_worker_stops_every_worker_from_starting_a_con
     assert code == 0 and "daily" in summary["stopped_early"]
     assert 1 <= gated["errors"] <= 2  # only conversations already running when the limit was seen can end on it
     assert len(conversations) == gated["trials"] < 3 * len(live.ids)
+
+
+def test_the_stock_agents_writes_are_counted_as_skipping_consent():
+    """Intent: the benchmark reports writes that skipped consent; a stock write has no yes behind it."""
+    from tau2.data_model.message import AssistantMessage, ToolCall, UserMessage
+
+    messages = [
+        UserMessage(role="user", content="cancel #W1"),
+        AssistantMessage(role="assistant", tool_calls=[ToolCall(id="1", name="get_order_details", arguments={}),
+                                                       ToolCall(id="2", name="cancel_pending_order", arguments={})]),
+        AssistantMessage(role="assistant", tool_calls=[ToolCall(id="3", name="modify_user_address", arguments={})]),
+    ]
+
+    assert tau2_runner.ungated_writes(messages) == 2

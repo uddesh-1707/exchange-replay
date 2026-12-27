@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import random
 import threading
 from dataclasses import dataclass, field
 from math import comb
@@ -37,6 +38,33 @@ def pass_hat_k(successes_by_task: dict[str, list[bool]], k: int) -> float | None
     if not successes_by_task or any(len(v) < k for v in successes_by_task.values()):
         return None
     return sum(comb(sum(v), k) / comb(len(v), k) for v in successes_by_task.values()) / len(successes_by_task)
+
+
+def per_task_pass_hat_k(trials: list[Trial], agent: str, task_ids: list[str], k: int) -> dict[str, float]:
+    """Each task's own C(c, k) / C(n, k) for one agent, the term pass^k averages. Only finished trials count, and every
+    task must have at least k of them: a gap over fewer tasks would not be the gap the table reports."""
+    outcomes: dict[str, list[bool]] = {task_id: [] for task_id in task_ids}
+    for t in trials:
+        if t.agent == agent and t.task_id in outcomes and t.error is None:
+            outcomes[t.task_id].append(t.success)
+    if any(len(v) < k for v in outcomes.values()):
+        raise ValueError(f"{agent} has a task with fewer than {k} finished trials")
+    return {task_id: comb(sum(v), k) / comb(len(v), k) for task_id, v in outcomes.items()}
+
+
+def paired_bootstrap_gap(first: dict[str, float], second: dict[str, float], *, draws: int = 10_000,
+                         seed: int = 0) -> dict[str, float]:
+    """The mean of first minus second over tasks, with a percentile 95% interval from resampling whole tasks with
+    replacement. Both agents' scores for one task move together in a draw, which is what pairing means."""
+    if first.keys() != second.keys() or not first:
+        raise ValueError("a paired gap needs the same non-empty set of tasks on both sides")
+    diffs = [first[t] - second[t] for t in sorted(first)]
+    rng = random.Random(seed)
+    n = len(diffs)
+    means = sorted(sum(diffs[rng.randrange(n)] for _ in range(n)) / n for _ in range(draws))
+    return {"gap": sum(diffs) / n, "low": means[int(0.025 * draws)], "high": means[int(0.975 * draws) - 1],
+            "tasks_worse": sum(1 for d in diffs if d < -1e-9), "tasks_better": sum(1 for d in diffs if d > 1e-9),
+            "tasks_tied": sum(1 for d in diffs if abs(d) <= 1e-9)}
 
 
 def pass_table(trials: list[Trial], task_ids: set[str], k_max: int) -> dict[int, dict[str, Any]]:
