@@ -19,6 +19,7 @@ from pydantic import BaseModel
 
 from exchange_replay.agent.graph import ExchangeWorkflowRunner, ModelDriver
 from exchange_replay.agent.live import driver_from_env
+from exchange_replay.agent_worker import worker_client_from_env
 from exchange_replay.domain.db import ExchangeStore, StockLostError
 from exchange_replay.domain.faults import DemoFaultAdapter
 from exchange_replay.domain.models import DecisionKind, DomainGuardError, Role
@@ -30,7 +31,6 @@ from exchange_replay.fixtures.case0 import (
     seed_case0,
 )
 from exchange_replay.live_runs import LiveRuns, live_router, live_runs_from_env
-from exchange_replay.mcp_server import remote_client_from_env
 from exchange_replay.tracing import TraceManager
 from exchange_replay.ui import install_security_headers, mount_static, render_queue_page
 
@@ -142,19 +142,24 @@ def create_app(
         seed_case0(store)
     # A hosted sandbox never exports: an inherited endpoint would start a forwarding worker per visitor.
     tracer = TraceManager(store=store, otlp_endpoint="" if public_demo else None)
+    # The hosted demo keeps the in-process reader: its free plan runs one process, and each visitor has a private SQLite file.
+    # A configured worker runs the driver and read loop, so this process builds no driver of its own and needs no model key.
+    read_worker = None if public_demo else worker_client_from_env()
     runner = ExchangeWorkflowRunner(
         store=store,
         checkpoint_db_path=str(resolved_ckpt),
         tracer=tracer,
-        driver=driver or (None if resolved_read_only else driver_from_env(data_dir=data_dir)),
-        # The hosted demo keeps the in-process reader: its free plan runs one process, and each visitor has a private SQLite file.
-        mcp=None if public_demo else remote_client_from_env(),
+        driver=driver or (None if resolved_read_only or read_worker else driver_from_env(data_dir=data_dir)),
+        read_worker=read_worker,
     )
     faults = DemoFaultAdapter(store)
+    if os.environ.get("EXCHANGE_REPLAY_KEEP_WAL") == "1" and not public_demo:
+        store.keep_wal_open()
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
         yield
+        store.release_wal()
         runner.close()
         tracer.close()
 

@@ -11,10 +11,12 @@ import base64
 import hashlib
 import hmac
 import json
+import math
 import time
 from dataclasses import dataclass
 
 DEFAULT_TTL_SECONDS = 300.0
+MAX_TTL_SECONDS = 3600.0
 MIN_SECRET_BYTES = 16
 
 
@@ -55,6 +57,8 @@ def check_secret(secret: str | bytes) -> bytes:
 def mint_token(secret: str | bytes, *, customer_id: str, case_id: str, ttl: float = DEFAULT_TTL_SECONDS,
                now: float | None = None) -> str:
     key = check_secret(secret)
+    if not (math.isfinite(ttl) and 0 < ttl <= MAX_TTL_SECONDS):
+        raise ValueError(f"A token lifetime must be above 0 and at most {MAX_TTL_SECONDS:g} seconds")
     issued = time.time() if now is None else now
     claims = {"cid": customer_id, "case": case_id, "exp": issued + ttl}
     payload = _b64(json.dumps(claims, separators=(",", ":"), sort_keys=True).encode())
@@ -73,6 +77,8 @@ def verify_token(secret: str | bytes, token: str | None, *, now: float | None = 
         scope = TokenScope(str(claims["cid"]), str(claims["case"]), float(claims["exp"]))
     except (ValueError, KeyError, TypeError):
         raise TokenError("token_malformed")
+    if not math.isfinite(scope.expires_at):
+        raise TokenError("token_malformed")  # NaN compares false with every time, so it would never expire
     if (time.time() if now is None else now) >= scope.expires_at:
         raise TokenError("token_expired")
     return scope

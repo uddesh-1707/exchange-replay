@@ -11,20 +11,25 @@ services:
       - EXCHANGE_REPLAY_OTLP_COMPOSE=1
       # Empty keeps SQLite in /data. With the postgres profile, set it to the URL printed in the comment below.
       - EXCHANGE_REPLAY_DATABASE_URL=${EXCHANGE_REPLAY_DATABASE_URL:-}
-      # Empty keeps the in-process reader. With the mcp profile, set it to http://mcp:8001/mcp and set the secret below.
-      - EXCHANGE_REPLAY_MCP_URL=${EXCHANGE_REPLAY_MCP_URL:-}
+      # Empty keeps the agent in this process. With a scoped profile, set the worker URL (http://agent:8002), the shared
+      # worker key and the token-signing secret; this service keeps the secret and the write store, the worker keeps neither.
+      - EXCHANGE_REPLAY_AGENT_URL=${EXCHANGE_REPLAY_AGENT_URL:-}
+      - EXCHANGE_REPLAY_AGENT_KEY=${EXCHANGE_REPLAY_AGENT_KEY:-}
       - EXCHANGE_REPLAY_MCP_SECRET=${EXCHANGE_REPLAY_MCP_SECRET:-}
+      # Keeps the SQLite -wal and -shm files alive so the read-only mcp mount can open the database while the app is idle.
+      - EXCHANGE_REPLAY_KEEP_WAL=1
     volumes:
       - exchange_replay_data:/data
 
-  # The MCP read server as its own process: `docker compose --profile mcp up -d mcp` after the app has created its
-  # database. It reads through a read-only connection (SQLite mode=ro on the shared volume, or, with
-  # EXCHANGE_REPLAY_MCP_DATABASE_URL, the SELECT-only Postgres role from ops/postgres/mcp_reader.sql) and trusts only
-  # tokens the app signs with EXCHANGE_REPLAY_MCP_SECRET (16 bytes or more, no default). Not published to the host.
-  mcp:
+  # Scoped deployment, two profiles that differ only in where the MCP read server reads (the secrets must be set, or the
+  # services refuse to start; Compose itself does not need them):
+  #   mcp           SQLite: the data volume mounted read-only and opened mode=ro; start with the app healthy.
+  #   mcp-postgres  Postgres: no data mount at all; EXCHANGE_REPLAY_MCP_DATABASE_URL is the exchange_mcp_reader login from
+  #                 ops/postgres/mcp_reader.sql, provisioned before the first start.
+  # Either way the agent worker below holds no database login and no signing secret, and nothing is published to the host.
+  mcp: &mcp
     build: .
     profiles: ["mcp"]
-    # The app creates the database file; a read-only connection cannot, so the server waits for a healthy app.
     depends_on:
       exchange-replay:
         condition: service_healthy
@@ -35,13 +40,46 @@ services:
       - EXCHANGE_REPLAY_MCP_HOST=0.0.0.0
       - EXCHANGE_REPLAY_MCP_PORT=8001
       - EXCHANGE_REPLAY_MCP_ALLOWED_HOSTS=mcp:8001
-      - EXCHANGE_REPLAY_MCP_SECRET=${EXCHANGE_REPLAY_MCP_SECRET:?set EXCHANGE_REPLAY_MCP_SECRET to 16 or more random bytes}
-      - EXCHANGE_REPLAY_MCP_DB_PATH=/data/exchange.db
+      - EXCHANGE_REPLAY_MCP_SECRET=${EXCHANGE_REPLAY_MCP_SECRET:-}
+      - EXCHANGE_REPLAY_DATA_DIR=/data
+      # The app's own backend: a server told to read SQLite while the app is on Postgres refuses to start.
+      - EXCHANGE_REPLAY_DATABASE_URL=${EXCHANGE_REPLAY_DATABASE_URL:-}
       - EXCHANGE_REPLAY_MCP_DATABASE_URL=${EXCHANGE_REPLAY_MCP_DATABASE_URL:-}
     volumes:
-      - exchange_replay_data:/data
+      - exchange_replay_data:/data:ro
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://127.0.0.1:8001/health', timeout=4)"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  mcp-postgres:
+    <<: *mcp
+    profiles: ["mcp-postgres"]
+    networks:
+      default:
+        aliases: ["mcp"]
+    volumes: []
+
+  # The agent's driver and read loop. It authenticates the app with its own key, reads only through the MCP server with the
+  # token the app mints, and has no database login, no signing secret and its own data volume for replay files.
+  agent:
+    build: .
+    profiles: ["mcp", "mcp-postgres"]
+    command: ["python", "-m", "exchange_replay.agent_worker"]
+    expose:
+      - "8002"
+    environment:
+      - EXCHANGE_REPLAY_AGENT_HOST=0.0.0.0
+      - EXCHANGE_REPLAY_AGENT_PORT=8002
+      - EXCHANGE_REPLAY_AGENT_KEY=${EXCHANGE_REPLAY_AGENT_KEY:-}
+      - EXCHANGE_REPLAY_MCP_URL=http://mcp:8001/mcp
+      - EXCHANGE_REPLAY_DATA_DIR=/data
+      - EXCHANGE_REPLAY_DRIVER=${EXCHANGE_REPLAY_DRIVER:-scripted}
+    volumes:
+      - agent_data:/data
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://127.0.0.1:8002/health', timeout=4)"]
       interval: 10s
       timeout: 5s
       retries: 5
@@ -85,3 +123,4 @@ volumes:
   exchange_replay_data:
   postgres_data:
   phoenix_data:
+  agent_data:

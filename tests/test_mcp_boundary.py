@@ -1,26 +1,46 @@
-"""The MCP read server runs as its own process; its tokens are scoped to one customer and case (EXR-52 mcp-boundary)."""
+"""The MCP read server and the agent worker run as their own processes; tokens are scoped to one customer and case.
+
+Source: the EXR-52 mcp-boundary plan (tokens scoped to one customer and case, a read for another customer fails, an
+expired token is refused, the server's role cannot write, the agent runtime holds no write credentials) and the review
+findings recorded against it.
+"""
 
 from __future__ import annotations
 
+import json
 import os
 import socket
 import sqlite3
 import subprocess
 import sys
+import threading
 import time
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
+import httpx
 import pytest
+import uvicorn
+from fastapi.testclient import TestClient
 
-from exchange_replay.agent.graph import ExchangeWorkflowRunner
+from exchange_replay.agent_worker import AgentWorkerClient
+from exchange_replay.api import create_app
 from exchange_replay.domain.db import ExchangeStore
-from exchange_replay.fixtures.case0 import CASE0_CUSTOMER_ID, CASE0_ID, CASE0_ORDER_ID, CASE0_PREFERENCES, seed_case0
-from exchange_replay.mcp_auth import TokenError, mint_token, verify_token
-from exchange_replay.mcp_server import ReadOnlyMCPClient, RemoteMCPClient, RemoteToolError, ScopedRemoteClient
+from exchange_replay.domain.models import ReadSourceUnavailable
+from exchange_replay.fixtures.case0 import CASE0_CUSTOMER_ID, CASE0_ID, CASE0_ORDER_ID, seed_case0
+from exchange_replay.mcp_auth import MAX_TTL_SECONDS, TokenError, _b64, _sign, mint_token, verify_token
+from exchange_replay.mcp_server import (
+    ReadOnlyMCPClient,
+    ScopedRemoteClient,
+    _server_target,
+    build_http_app,
+    build_read_only_mcp_server,
+    require_private_http,
+)
 
 SECRET = "test-only-signing-secret-0123456789"
+AGENT_KEY = "test-only-worker-key-0123456789ab"
 REPO = Path(__file__).resolve().parent.parent
 ROLE_SQL = REPO / "ops" / "postgres" / "mcp_reader.sql"
 
@@ -31,11 +51,14 @@ def _free_port() -> int:
         return int(sock.getsockname()[1])
 
 
-def _start_server(env_extra: dict[str, str]) -> Iterator[str]:
-    port = _free_port()
-    env = {**os.environ, "EXCHANGE_REPLAY_MCP_SECRET": SECRET, "EXCHANGE_REPLAY_MCP_PORT": str(port),
-           "PYTHONPATH": str(REPO / "src"), **env_extra}
-    proc = subprocess.Popen([sys.executable, "-m", "exchange_replay.mcp_server"], env=env, stderr=subprocess.PIPE, text=True)
+def _child_env(extra: dict[str, str]) -> dict[str, str]:
+    """A child sees nothing of the caller's EXCHANGE_REPLAY_* settings, so a stray database URL cannot redirect it."""
+    clean = {k: v for k, v in os.environ.items() if not k.startswith("EXCHANGE_REPLAY_")}
+    return {**clean, "PYTHONPATH": str(REPO / "src"), **extra}
+
+
+def _run_process(module: str, port: int, extra: dict[str, str]) -> Iterator[subprocess.Popen[str]]:
+    proc = subprocess.Popen([sys.executable, "-m", module], env=_child_env(extra), stderr=subprocess.PIPE, text=True)
     try:
         deadline = time.monotonic() + 30
         while True:
@@ -44,12 +67,19 @@ def _start_server(env_extra: dict[str, str]) -> Iterator[str]:
                 break
             except OSError:
                 if proc.poll() is not None or time.monotonic() > deadline:
-                    raise RuntimeError(f"MCP server did not start: {proc.stderr.read() if proc.stderr else ''}")
+                    raise RuntimeError(f"{module} did not start: {proc.stderr.read() if proc.stderr else ''}")
                 time.sleep(0.1)
-        yield f"http://127.0.0.1:{port}/mcp"
+        yield proc
     finally:
         proc.terminate()
         proc.wait(timeout=10)
+
+
+def _start_server(extra: dict[str, str]) -> Iterator[str]:
+    port = _free_port()
+    env = {"EXCHANGE_REPLAY_MCP_SECRET": SECRET, "EXCHANGE_REPLAY_MCP_PORT": str(port), "EXCHANGE_REPLAY_MCP_HOST": "127.0.0.1", **extra}
+    for _ in _run_process("exchange_replay.mcp_server", port, env):
+        yield f"http://127.0.0.1:{port}/mcp"
 
 
 @pytest.fixture
@@ -68,13 +98,19 @@ def _call(url: str, token: str, tool: str, args: dict[str, Any]) -> Any:
     return ScopedRemoteClient(url, token).call_tool(tool, args)
 
 
+def _own_token(**kwargs: Any) -> str:
+    return mint_token(SECRET, customer_id=CASE0_CUSTOMER_ID, case_id=CASE0_ID, **kwargs)
+
+
 def test_a_token_for_another_customer_is_refused(server_url: str) -> None:
-    """The task's words: a read for another customer fails."""
+    """The task's words: a token for another customer is refused, so a read for another customer fails."""
     token = mint_token(SECRET, customer_id="someone_else_1234", case_id=CASE0_ID)
-    with pytest.raises(RemoteToolError, match="customer_out_of_scope"):
-        _call(server_url, token, "find_customer", {"customer_id": CASE0_CUSTOMER_ID})
-    with pytest.raises(RemoteToolError, match="customer_out_of_scope"):
-        _call(server_url, token, "get_order", {"order_id": CASE0_ORDER_ID, "customer_id": CASE0_CUSTOMER_ID})
+    for tool, args in (("find_customer", {"customer_id": CASE0_CUSTOMER_ID}),
+                       ("get_order", {"order_id": CASE0_ORDER_ID, "customer_id": CASE0_CUSTOMER_ID})):
+        with pytest.raises(ReadSourceUnavailable) as refused:
+            _call(server_url, token, tool, args)
+        assert "customer_out_of_scope" in refused.value.reason
+        assert CASE0_CUSTOMER_ID not in refused.value.message
 
 
 def test_a_token_for_another_case_cannot_read_this_cases_order(server_url: str) -> None:
@@ -84,21 +120,60 @@ def test_a_token_for_another_case_cannot_read_this_cases_order(server_url: str) 
 
 
 def test_an_expired_token_is_refused_before_any_tool_runs(server_url: str) -> None:
-    token = mint_token(SECRET, customer_id=CASE0_CUSTOMER_ID, case_id=CASE0_ID, ttl=-1)
-    with pytest.raises(RemoteToolError, match="unauthorized"):
+    token = _own_token(now=time.time() - 1000)
+    with pytest.raises(ReadSourceUnavailable) as refused:
         _call(server_url, token, "get_policy_rules", {})
+    assert refused.value.reason == "unauthorized"
+
+
+def test_a_token_that_expires_between_two_calls_is_accepted_then_refused(server_url: str) -> None:
+    ttl = 3.0
+    token = _own_token(ttl=ttl, now=time.time())
+    expires = time.time() + ttl
+    assert _call(server_url, token, "get_policy_rules", {})["policy_version"]
+    time.sleep(max(0.0, expires - time.time()) + 0.2)
+    with pytest.raises(ReadSourceUnavailable) as refused:
+        _call(server_url, token, "get_policy_rules", {})
+    assert refused.value.reason == "unauthorized"
+
+
+def test_the_tool_itself_refuses_an_expired_token_that_reached_it(seeded: Path) -> None:
+    """The HTTP guard is bypassed here on purpose: only the check inside each tool can refuse."""
+    app = build_read_only_mcp_server(ExchangeStore(seeded, read_only=True), SECRET).streamable_http_app(
+        stateless_http=True, json_response=True)
+    port = _free_port()
+    server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning"))
+    thread = threading.Thread(target=server.run, daemon=True)
+    thread.start()
+    try:
+        while not server.started:
+            time.sleep(0.05)
+        client = ScopedRemoteClient(f"http://127.0.0.1:{port}/mcp", _own_token(now=time.time() - 1000))
+        with pytest.raises(ReadSourceUnavailable) as refused:
+            client.call_tool("get_policy_rules", {})
+        assert "token_expired" in refused.value.reason
+    finally:
+        server.should_exit = True
+        thread.join(timeout=10)
 
 
 @pytest.mark.parametrize("token", ["", "garbage", "a.b"])
 def test_a_missing_or_malformed_token_is_refused(server_url: str, token: str) -> None:
-    with pytest.raises(RemoteToolError, match="unauthorized"):
+    with pytest.raises(ReadSourceUnavailable) as refused:
         _call(server_url, token, "get_policy_rules", {})
+    assert refused.value.reason == "unauthorized"
+
+
+def test_an_authorization_header_with_undecodable_bytes_is_a_401_not_a_crash(server_url: str) -> None:
+    response = httpx.post(server_url, headers={"Authorization": b"Bearer \xff\xfe.\x80", "Content-Type": "application/json"}, content=b"{}")
+    assert response.status_code == 401
 
 
 def test_a_token_signed_with_another_secret_is_refused(server_url: str) -> None:
     forged = mint_token("a-different-secret-0123456789ab", customer_id=CASE0_CUSTOMER_ID, case_id=CASE0_ID)
-    with pytest.raises(RemoteToolError, match="unauthorized"):
+    with pytest.raises(ReadSourceUnavailable) as refused:
         _call(server_url, forged, "get_policy_rules", {})
+    assert refused.value.reason == "unauthorized"
 
 
 def test_a_token_is_valid_until_its_expiry_second_and_refused_from_it() -> None:
@@ -109,14 +184,56 @@ def test_a_token_is_valid_until_its_expiry_second_and_refused_from_it() -> None:
     assert expired.value.code == "token_expired"
 
 
-def test_a_signing_secret_shorter_than_sixteen_bytes_is_refused() -> None:
+@pytest.mark.parametrize("ttl", [0, -1, float("nan"), float("inf"), MAX_TTL_SECONDS + 1])
+def test_a_token_lifetime_must_be_finite_and_short(ttl: float) -> None:
+    with pytest.raises(ValueError):
+        mint_token(SECRET, customer_id="c", case_id="k", ttl=ttl)
+
+
+def test_a_signed_token_whose_expiry_is_not_a_finite_number_is_refused() -> None:
+    payload = _b64(json.dumps({"cid": "c", "case": "k", "exp": float("nan")}).encode())
+    with pytest.raises(TokenError) as refused:
+        verify_token(SECRET, f"{payload}.{_sign(SECRET.encode(), payload)}")
+    assert refused.value.code == "token_malformed"
+
+
+def test_a_signing_secret_shorter_than_sixteen_bytes_is_refused_everywhere(seeded: Path) -> None:
     with pytest.raises(ValueError):
         mint_token("short", customer_id="c", case_id="k")
+    with pytest.raises(ValueError):
+        build_http_app(ExchangeStore(seeded, read_only=True), "short")
+    done = subprocess.run([sys.executable, "-m", "exchange_replay.mcp_server"], capture_output=True, text=True, timeout=60,
+                          env=_child_env({"EXCHANGE_REPLAY_MCP_SECRET": "short", "EXCHANGE_REPLAY_MCP_DB_PATH": str(seeded)}))
+    assert done.returncode != 0 and "at least" in done.stderr
+
+
+def test_the_server_refuses_mixed_or_mismatched_databases(tmp_path: Path) -> None:
+    with pytest.raises(SystemExit, match="not both"):
+        _server_target({"EXCHANGE_REPLAY_MCP_DATABASE_URL": "postgresql://r@h/db", "EXCHANGE_REPLAY_MCP_DB_PATH": "x.db"})
+    with pytest.raises(SystemExit, match="app is on Postgres"):
+        _server_target({"EXCHANGE_REPLAY_DATABASE_URL": "postgresql://w@h/db", "EXCHANGE_REPLAY_DATA_DIR": str(tmp_path)})
+    with pytest.raises(SystemExit, match="postgresql://"):
+        _server_target({"EXCHANGE_REPLAY_MCP_DATABASE_URL": "sqlite:///x.db"})
+    assert _server_target({"EXCHANGE_REPLAY_DATA_DIR": str(tmp_path)}) == str(tmp_path / "exchange.db")
+
+
+@pytest.mark.parametrize(("url", "allowed"), [
+    ("https://example.com/mcp", True), ("http://127.0.0.1:8001/mcp", True), ("http://localhost:8001/mcp", True),
+    ("http://mcp:8001/mcp", True), ("http://example.com/mcp", False), ("http://10.0.0.5:8001/mcp", False),
+])
+def test_a_bearer_token_travels_in_cleartext_only_to_loopback_or_the_compose_service(url: str, allowed: bool) -> None:
+    if allowed:
+        assert require_private_http(url, frozenset({"mcp"})) == url
+    else:
+        with pytest.raises(ValueError):
+            ScopedRemoteClient(url, "token")
+        with pytest.raises(ValueError):
+            AgentWorkerClient(url, AGENT_KEY, SECRET)
 
 
 def test_the_http_server_returns_what_the_in_process_client_returns(server_url: str, seeded: Path) -> None:
     local = ReadOnlyMCPClient(ExchangeStore(seeded))
-    remote = RemoteMCPClient(server_url, SECRET).for_run(CASE0_CUSTOMER_ID, CASE0_ID)
+    remote = ScopedRemoteClient(server_url, _own_token())
     category = local.call_tool("get_order", {"order_id": CASE0_ORDER_ID, "customer_id": CASE0_CUSTOMER_ID})["items"][0]["category"]
     calls = [("find_customer", {"customer_id": CASE0_CUSTOMER_ID}),
              ("get_order", {"order_id": CASE0_ORDER_ID, "customer_id": CASE0_CUSTOMER_ID}),
@@ -125,22 +242,80 @@ def test_the_http_server_returns_what_the_in_process_client_returns(server_url: 
         assert remote.call_tool(name, args) == local.call_tool(name, args), name
 
 
-def test_a_run_over_http_prepares_the_same_first_proposal_as_the_in_process_run(
-        server_url: str, seeded: Path, tmp_path: Path) -> None:
-    remote_store = ExchangeStore(seeded)
-    runner = ExchangeWorkflowRunner(remote_store, str(tmp_path / "ck1.db"), mcp=RemoteMCPClient(server_url, SECRET))
-    runner.start_case(case_id=CASE0_ID, customer_id=CASE0_CUSTOMER_ID, order_id=CASE0_ORDER_ID, preferences=CASE0_PREFERENCES)
-    runner.close()
+@pytest.fixture
+def scoped_stack(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[dict[str, Any]]:
+    """An API app, an MCP server on its database and an agent worker that sees neither the database nor the secret."""
+    db = tmp_path / "exchange.db"
+    app_holder: dict[str, Any] = {}
+    mcp_port, agent_port = _free_port(), _free_port()
+    seed_case0(ExchangeStore(db))
+    monkeypatch.setenv("EXCHANGE_REPLAY_AGENT_URL", f"http://127.0.0.1:{agent_port}")
+    monkeypatch.setenv("EXCHANGE_REPLAY_AGENT_KEY", AGENT_KEY)
+    monkeypatch.setenv("EXCHANGE_REPLAY_MCP_SECRET", SECRET)
+    mcp_gen = _run_process("exchange_replay.mcp_server", mcp_port, {
+        "EXCHANGE_REPLAY_MCP_SECRET": SECRET, "EXCHANGE_REPLAY_MCP_PORT": str(mcp_port), "EXCHANGE_REPLAY_MCP_HOST": "127.0.0.1",
+        "EXCHANGE_REPLAY_MCP_DB_PATH": str(db)})
+    mcp_proc = next(mcp_gen)
+    agent_gen = _run_process("exchange_replay.agent_worker", agent_port, {
+        "EXCHANGE_REPLAY_AGENT_KEY": AGENT_KEY, "EXCHANGE_REPLAY_AGENT_PORT": str(agent_port), "EXCHANGE_REPLAY_AGENT_HOST": "127.0.0.1",
+        "EXCHANGE_REPLAY_MCP_URL": f"http://127.0.0.1:{mcp_port}/mcp", "EXCHANGE_REPLAY_DATA_DIR": str(tmp_path / "agent")})
+    next(agent_gen)
+    app = create_app(db_path=db, checkpoint_db_path=tmp_path / "ckpt.db")
+    app_holder.update(app=app, db=db, mcp=mcp_proc, agent_url=f"http://127.0.0.1:{agent_port}")
+    try:
+        yield app_holder
+    finally:
+        app.state.runner.close()
+        agent_gen.close()
+        mcp_gen.close()
 
-    local_store = ExchangeStore(tmp_path / "local.db")
-    seed_case0(local_store)
-    local = ExchangeWorkflowRunner(local_store, str(tmp_path / "ck2.db"))
-    local.start_case(case_id=CASE0_ID, customer_id=CASE0_CUSTOMER_ID, order_id=CASE0_ORDER_ID, preferences=CASE0_PREFERENCES)
-    local.close()
 
-    remote_bundle, local_bundle = remote_store.get_case_bundle(CASE0_ID), local_store.get_case_bundle(CASE0_ID)
-    assert remote_bundle["case"]["status"] == local_bundle["case"]["status"] == "awaiting_review"
-    assert remote_bundle["proposals"][0]["item_pairs"] == local_bundle["proposals"][0]["item_pairs"]
+START = {"X-Capability-Token": "cap_agent_local"}
+
+
+def test_an_api_start_reads_through_the_worker_and_the_mcp_server_and_records_their_spans(scoped_stack: dict[str, Any]) -> None:
+    app = scoped_stack["app"]
+    assert app.state.runner.read_worker is not None
+    client = TestClient(app)
+    assert client.post(f"/api/cases/{CASE0_ID}/start", headers=START).status_code == 200
+    bundle = client.get(f"/api/cases/{CASE0_ID}", headers=START).json()
+    assert bundle["case"]["status"] == "awaiting_review" and bundle["proposals"][0]["version"] == 1
+    spans = client.get(f"/api/cases/{CASE0_ID}/trace", headers=START).json()
+    spans = spans["spans"] if isinstance(spans, dict) else spans
+    gather = next(s for s in spans if s["name"] == "agent.gather_facts")
+    reads = [s for s in spans if s["name"].startswith("mcp.")]
+    assert {s["attributes"]["mcp.tool"] for s in reads} >= {"find_customer", "get_order", "get_policy_rules"}
+    assert all(s["parent_span_id"] == gather["span_id"] for s in reads)
+
+
+def test_an_api_start_with_the_read_service_down_is_a_safe_retryable_503_and_changes_nothing(scoped_stack: dict[str, Any]) -> None:
+    scoped_stack["mcp"].terminate()
+    scoped_stack["mcp"].wait(timeout=10)
+    client = TestClient(scoped_stack["app"])
+    response = client.post(f"/api/cases/{CASE0_ID}/start", headers=START)
+    assert response.status_code == 503
+    assert response.json()["detail"] == {"code": "read_source_unavailable", "message": "The read service is unavailable; try again"}
+    assert "127.0.0.1" not in response.text and "Connect" not in response.text
+    bundle = client.get(f"/api/cases/{CASE0_ID}", headers=START).json()
+    assert bundle["proposals"] == [] and bundle["case"]["status"] != "manual_handoff"
+
+
+def test_the_worker_refuses_a_caller_without_its_key(scoped_stack: dict[str, Any]) -> None:
+    body = {"context": {"case_id": CASE0_ID}, "steps": 0, "max_steps": 12, "token": "t"}
+    assert httpx.post(f"{scoped_stack['agent_url']}/run", json=body).status_code == 401
+    assert httpx.post(f"{scoped_stack['agent_url']}/run", json=body, headers={"Authorization": "Bearer wrong"}).status_code == 401
+
+
+def test_the_public_demo_ignores_the_worker_setting(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("EXCHANGE_REPLAY_AGENT_URL", "http://127.0.0.1:9")
+    monkeypatch.setenv("EXCHANGE_REPLAY_AGENT_KEY", AGENT_KEY)
+    monkeypatch.setenv("EXCHANGE_REPLAY_MCP_SECRET", SECRET)
+    demo = create_app(db_path=tmp_path / "demo.db", checkpoint_db_path=tmp_path / "c1.db", public_demo=True)
+    local = create_app(db_path=tmp_path / "local.db", checkpoint_db_path=tmp_path / "c2.db")
+    assert demo.state.runner.read_worker is None
+    assert local.state.runner.read_worker is not None
+    demo.state.runner.close()
+    local.state.runner.close()
 
 
 def test_a_sqlite_reader_connection_cannot_write(seeded: Path) -> None:
@@ -154,13 +329,33 @@ def test_a_sqlite_reader_connection_cannot_write(seeded: Path) -> None:
         assert check.execute("SELECT SUM(available) FROM catalog_variants").fetchone()[0] == before
 
 
+def test_the_store_can_hold_its_wal_files_open_for_a_read_only_mount(tmp_path: Path) -> None:
+    db = tmp_path / "exchange.db"
+    store = ExchangeStore(db)
+    seed_case0(store)
+    assert not (tmp_path / "exchange.db-wal").exists()
+    store.keep_wal_open()
+    assert (tmp_path / "exchange.db-wal").exists() and (tmp_path / "exchange.db-shm").exists()
+    store.release_wal()
+    assert not (tmp_path / "exchange.db-wal").exists()
+
+
 def _grant_reader(pg_server: Any, database: str, password: str) -> str:
     out = subprocess.run(
-        ["docker", "exec", "-i", pg_server.container, "psql", "-v", "ON_ERROR_STOP=1", "-v", f"reader_password={password}",
-         "-U", "postgres", "-d", database],
+        ["docker", "exec", "-i", "-e", f"EXCHANGE_REPLAY_MCP_READER_PASSWORD={password}", pg_server.container,
+         "psql", "-U", "postgres", "-d", database],
         input=ROLE_SQL.read_text(encoding="utf-8"), capture_output=True, text=True)
     assert out.returncode == 0, out.stderr
     return pg_server.url(database).replace("postgres:test-only-password", f"exchange_mcp_reader:{password}")
+
+
+def test_provisioning_the_reader_role_stops_at_its_first_error(pg_server: Any) -> None:
+    url = pg_server.new_database()  # no schema, so the GRANT on missing tables must fail the run
+    out = subprocess.run(
+        ["docker", "exec", "-i", "-e", "EXCHANGE_REPLAY_MCP_READER_PASSWORD=pw-for-test", pg_server.container,
+         "psql", "-U", "postgres", "-d", url.rsplit("/", 1)[1]],
+        input=ROLE_SQL.read_text(encoding="utf-8"), capture_output=True, text=True)
+    assert out.returncode != 0 and "does not exist" in out.stderr
 
 
 def test_the_postgres_reader_role_reads_its_tables_and_cannot_write_or_read_others(pg_server: Any) -> None:
@@ -199,8 +394,8 @@ def test_the_server_process_reads_through_the_postgres_reader_role(pg_server: An
     reader_url = _grant_reader(pg_server, url.rsplit("/", 1)[1], "reader-only-pw")
     servers = _start_server({"EXCHANGE_REPLAY_MCP_DATABASE_URL": reader_url})
     try:
-        scoped = RemoteMCPClient(next(servers), SECRET).for_run(CASE0_CUSTOMER_ID, CASE0_ID)
-        order = scoped.call_tool("get_order", {"order_id": CASE0_ORDER_ID, "customer_id": CASE0_CUSTOMER_ID})
+        order = ScopedRemoteClient(next(servers), _own_token()).call_tool(
+            "get_order", {"order_id": CASE0_ORDER_ID, "customer_id": CASE0_CUSTOMER_ID})
         assert order["order_id"] == CASE0_ORDER_ID
     finally:
         servers.close()

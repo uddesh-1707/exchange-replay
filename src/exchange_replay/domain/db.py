@@ -275,12 +275,29 @@ class ExchangeStore:
         # Orders rows that share a timestamp by insertion.
         self._insertion_order = "seq" if self.postgres else "rowid"
         self.read_only = read_only
+        self._wal_anchor: sqlite3.Connection | None = None
         self.metrics = Metrics()
         if self.read_only:
             if not self.postgres and not Path(self.db_path).exists():
                 raise ReadOnlyModeError(f"Read-only mode requires an existing database at {self.db_path}")
         else:
             self._init_schema()
+
+    def keep_wal_open(self) -> None:
+        """Hold one SQLite connection open so the -wal and -shm files outlive the last request.
+
+        SQLite deletes them when the last connection closes, and a reader on a read-only mount (the MCP server) cannot
+        open a WAL database without them.
+        """
+        if self.postgres or self.read_only or self._wal_anchor is not None:
+            return
+        self._wal_anchor = sqlite3.connect(self.db_path, check_same_thread=False)
+        self._wal_anchor.execute("SELECT COUNT(*) FROM sqlite_master").fetchone()
+
+    def release_wal(self) -> None:
+        if self._wal_anchor is not None:
+            self._wal_anchor.close()
+            self._wal_anchor = None
 
     def _require_writable(self) -> None:
         if self.read_only:

@@ -7,16 +7,15 @@ from typing import Any
 from exchange_replay.agent.graph import ModelDriver, ScriptedNoKeyDriver, run_read_loop
 from exchange_replay.domain.db import ExchangeStore
 from exchange_replay.domain.models import DomainGuardError, ItemPair
-from exchange_replay.mcp_server import McpReader, ReadOnlyMCPClient
+from exchange_replay.mcp_server import ReadOnlyMCPClient
 
 
 class PlainReActBaseline:
     """Plain tool-calling loop sharing the guided workflow's read and write guards."""
 
-    def __init__(self, store: ExchangeStore, max_steps: int = 12, driver: ModelDriver | None = None,
-                 mcp: McpReader | None = None) -> None:
+    def __init__(self, store: ExchangeStore, max_steps: int = 12, driver: ModelDriver | None = None) -> None:
         self.store = store
-        self.mcp: McpReader = mcp or ReadOnlyMCPClient(store)
+        self.mcp = ReadOnlyMCPClient(store)
         self.max_steps = max_steps
         self.driver = driver or ScriptedNoKeyDriver()
 
@@ -26,7 +25,7 @@ class PlainReActBaseline:
         context = {"case_id": case_id, "customer_id": customer_id, "order_id": order_id, "preferences": preferences}
         steps = 0
         while True:
-            result = run_read_loop(mcp=self.mcp.for_run(customer_id, case_id), driver=self.driver, context=context,
+            result = run_read_loop(mcp=self.mcp, driver=self.driver, context=context,
                                    steps=steps, max_steps=self.max_steps)
             steps = result["step_count"]
             if not result["selected_pairs"]:

@@ -113,6 +113,12 @@ class PersistentRedactedExporter(SpanExporter):
             self.store.record_trace_spans(batch)
         return SpanExportResult.SUCCESS
 
+    def take_case(self, case_id: str) -> list[dict[str, Any]]:
+        """Remove and return the in-memory spans of one case (a store-less exporter's only copy)."""
+        taken = [s for s in self._memory_spans if s["attributes"].get("case_id") == case_id]
+        self._memory_spans = [s for s in self._memory_spans if s not in taken]
+        return taken
+
     def for_case(self, case_id: str) -> list[dict[str, Any]]:
         if self.store is not None:
             return self.store.get_trace_spans(case_id)
@@ -237,6 +243,31 @@ class TraceManager:
             self.provider.add_span_processor(
                 BatchSpanProcessor(RedactingForwardExporter(otlp_exporter_for(endpoint)), schedule_delay_millis=500))
         self.tracer = self.provider.get_tracer("exchange_replay")
+
+    def ingest_remote_spans(self, spans: list[dict[str, Any]], *, trace_id: str, parent_span_id: str) -> None:
+        """Store spans another process recorded for a case, hung under this process's current span.
+
+        The worker's own roots become children of ``parent_span_id`` in this trace, so the timeline reads as if the
+        read loop had run here. Attributes are cleaned again: nothing from another process is trusted to be redacted.
+        """
+        ids = {s["span_id"] for s in spans}
+        batch = []
+        for span in spans:
+            attrs = sanitize_attributes(span.get("attributes"))
+            case_id = attrs.get("case_id")
+            if not isinstance(case_id, str):
+                continue
+            parent = span.get("parent_span_id")
+            self.exporter.metrics.span_finished(str(span["name"]), attrs, float(span["duration_ms"]), str(span["status"]))
+            batch.append(dict(
+                span_id=str(span["span_id"]), case_id=case_id, trace_id=trace_id,
+                parent_span_id=parent if parent in ids else parent_span_id,
+                name=str(span["name"]), duration_ms=float(span["duration_ms"]),
+                attributes_json=json.dumps(attrs, sort_keys=True), status=str(span["status"]),
+                created_at=datetime.now(UTC).isoformat(),
+            ))
+        if batch and self.store is not None:
+            self.store.record_trace_spans(batch)
 
     def flush(self) -> None:
         assert self.provider is not None  # __post_init__ always sets it

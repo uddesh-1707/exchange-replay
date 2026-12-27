@@ -8,6 +8,7 @@ per tool and overall, plus the added p95 of the HTTP path.
 from __future__ import annotations
 
 import os
+import shutil
 import socket
 import statistics
 import subprocess
@@ -21,7 +22,8 @@ sys.path.insert(0, str(REPO / "src"))
 
 from exchange_replay.domain.db import ExchangeStore  # noqa: E402
 from exchange_replay.fixtures.case0 import CASE0_CUSTOMER_ID, CASE0_ID, CASE0_ORDER_ID, seed_case0  # noqa: E402
-from exchange_replay.mcp_server import ReadOnlyMCPClient, RemoteMCPClient  # noqa: E402
+from exchange_replay.mcp_auth import mint_token  # noqa: E402
+from exchange_replay.mcp_server import ReadOnlyMCPClient, ScopedRemoteClient  # noqa: E402
 
 SECRET = "latency-measurement-secret-0123456789"
 
@@ -34,7 +36,7 @@ def percentile(values: list[float], q: float) -> float:
 def time_calls(call, calls: list[tuple[str, dict]], rounds: int) -> dict[str, list[float]]:
     samples: dict[str, list[float]] = {name: [] for name, _ in calls}
     for name, args in calls:
-        call(name, args)  # first call pays imports and connection set-up, which no later call does
+        call(name, args)  # first use pays imports and one-time set-up; every timed call still opens its own connection and handshake
     for _ in range(rounds):
         for name, args in calls:
             start = time.perf_counter()
@@ -60,8 +62,10 @@ def main() -> None:
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
-    env = {**os.environ, "PYTHONPATH": str(REPO / "src"), "EXCHANGE_REPLAY_MCP_SECRET": SECRET,
-           "EXCHANGE_REPLAY_MCP_DB_PATH": str(db), "EXCHANGE_REPLAY_MCP_PORT": str(port)}
+    # Nothing inherited from EXCHANGE_REPLAY_*: a stray database URL must not turn this scratch SQLite run into a Postgres one.
+    env = {**{k: v for k, v in os.environ.items() if not k.startswith("EXCHANGE_REPLAY_")}, "PYTHONPATH": str(REPO / "src"),
+           "EXCHANGE_REPLAY_MCP_SECRET": SECRET, "EXCHANGE_REPLAY_MCP_DB_PATH": str(db),
+           "EXCHANGE_REPLAY_MCP_PORT": str(port), "EXCHANGE_REPLAY_MCP_HOST": "127.0.0.1"}
     server = subprocess.Popen([sys.executable, "-m", "exchange_replay.mcp_server"], env=env)
     try:
         for _ in range(300):
@@ -70,12 +74,13 @@ def main() -> None:
                 break
             except OSError:
                 time.sleep(0.1)
-        remote = RemoteMCPClient(f"http://127.0.0.1:{port}/mcp", SECRET).for_run(CASE0_CUSTOMER_ID, CASE0_ID)
+        remote = ScopedRemoteClient(f"http://127.0.0.1:{port}/mcp", mint_token(SECRET, customer_id=CASE0_CUSTOMER_ID, case_id=CASE0_ID))
         in_process = time_calls(local.call_tool, calls, rounds)
         over_http = time_calls(remote.call_tool, calls, rounds)
     finally:
         server.terminate()
         server.wait(timeout=10)
+        shutil.rmtree(work, ignore_errors=True)
 
     print(f"{rounds} calls per tool, loopback, SQLite; milliseconds")
     print(f"{'tool':26}{'in-proc p50':>12}{'in-proc p95':>12}{'http p50':>10}{'http p95':>10}{'added p95':>11}")

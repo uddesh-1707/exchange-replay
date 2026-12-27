@@ -18,7 +18,7 @@ from langgraph.types import Command, interrupt
 from exchange_replay.domain.db import ExchangeStore
 from exchange_replay.domain.models import CaseStatus, DomainGuardError, ItemPair, ProposalStatus, Role
 from exchange_replay.domain.pg import PgConnection
-from exchange_replay.mcp_server import McpReader, ReadOnlyMCPClient, ToolCaller
+from exchange_replay.mcp_server import TOOL_ARGUMENTS, ReadOnlyMCPClient, ToolCaller
 from exchange_replay.tracing import TraceManager
 
 
@@ -158,14 +158,6 @@ def is_listed_handoff_reason(reason: Any) -> bool:
     """Whether model-controlled reason text is one of the stored labels; non-strings are never hashed."""
     return isinstance(reason, str) and reason in HANDOFF_REASON_LABELS
 
-TOOL_ARGUMENTS = {
-    "find_customer": {"customer_id"},
-    "get_order": {"customer_id", "order_id"},
-    "get_policy_rules": set(),
-    "search_catalog": {"category"},
-    "get_variant_availability": {"variant_id"},
-}
-
 
 def is_valid_read_request(name: Any, args: Any, context: dict[str, Any]) -> bool:
     """Whether a driver's tool request names a read tool with exactly its string arguments for this customer."""
@@ -256,6 +248,10 @@ class ExchangeGraphState(TypedDict, total=False):
     simulate_post_commit_crash: bool
 
 
+class ReadWorker(Protocol):
+    def run_read_loop(self, *, context: dict[str, Any], steps: int, max_steps: int, tracer: TraceManager, span: Any) -> dict[str, Any]: ...
+
+
 class ExchangeWorkflowRunner:
     """Runs the bounded read-only MCP agent and durable approval/commit graph."""
 
@@ -265,10 +261,12 @@ class ExchangeWorkflowRunner:
         checkpoint_db_path: str,
         tracer: TraceManager | None = None,
         driver: ModelDriver | None = None,
-        mcp: McpReader | None = None,
+        read_worker: ReadWorker | None = None,
     ) -> None:
         self.store = store
-        self.mcp: McpReader = mcp or ReadOnlyMCPClient(store)
+        # When set, the driver and read loop run in a credential-free worker process; this process only mints its token.
+        self.read_worker = read_worker
+        self.mcp = ReadOnlyMCPClient(store)
         self.checkpoint_db_path = checkpoint_db_path
         self._owns_tracer = tracer is None
         self.tracer = tracer or TraceManager(store=store)
@@ -336,9 +334,13 @@ class ExchangeWorkflowRunner:
         with self.tracer.tracer.start_as_current_span("agent.gather_facts") as span:
             span.set_attribute("case_id", state["case_id"])
             span.set_attribute("driver", self.driver.name)
-            result = run_read_loop(mcp=self.mcp.for_run(state["customer_id"], state["case_id"]), driver=self.driver, context=context,
-                                   steps=state.get("step_count", 0), max_steps=state.get("max_steps", 12),
-                                   tracer=self.tracer)
+            steps, max_steps = state.get("step_count", 0), state.get("max_steps", 12)
+            if self.read_worker is not None:
+                result = self.read_worker.run_read_loop(context=context, steps=steps, max_steps=max_steps,
+                                                        tracer=self.tracer, span=span)
+            else:
+                result = run_read_loop(mcp=self.mcp, driver=self.driver, context=context, steps=steps,
+                                       max_steps=max_steps, tracer=self.tracer)
             span.set_attribute("step_count", result["step_count"])
             if result["selected_pairs"]:
                 result["proposal_reason"] = (

@@ -1,6 +1,9 @@
 -- The database role the MCP read server connects as: SELECT on the five tables its tools read, nothing else.
 -- Run it as the database owner after the app has migrated the schema, and again after a migration adds a table:
---   psql -v reader_password="$EXCHANGE_REPLAY_MCP_READER_PASSWORD" -d exchange -f ops/postgres/mcp_reader.sql
+--   EXCHANGE_REPLAY_MCP_READER_PASSWORD=... psql -d exchange -f ops/postgres/mcp_reader.sql
+-- The password is read from the environment inside psql, so it never appears in a process list or shell history.
+\set ON_ERROR_STOP on
+\getenv reader_password EXCHANGE_REPLAY_MCP_READER_PASSWORD
 SELECT 'CREATE ROLE exchange_mcp_reader LOGIN' WHERE NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'exchange_mcp_reader')
 \gexec
 ALTER ROLE exchange_mcp_reader PASSWORD :'reader_password';

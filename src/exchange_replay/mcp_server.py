@@ -12,25 +12,32 @@ import concurrent.futures
 import json
 import os
 from collections.abc import Callable
+from pathlib import Path
 from typing import Any, Protocol
+from urllib.parse import urlsplit
 
 from mcp.server.mcpserver import Context, MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 
 from exchange_replay.domain.db import POLICY_VERSION, ExchangeStore
-from exchange_replay.mcp_auth import TokenError, TokenScope, check_secret, mint_token, verify_token
+from exchange_replay.domain.models import ReadSourceUnavailable
+from exchange_replay.domain.pg import is_database_url
+from exchange_replay.mcp_auth import TokenError, TokenScope, check_secret, verify_token
 
-TOOL_NAMES = frozenset({"find_customer", "get_order", "search_catalog", "get_variant_availability", "get_policy_rules"})
+# The one list of read tools and their exact arguments: the server registers them and the agent's read loop validates against it.
+TOOL_ARGUMENTS: dict[str, set[str]] = {
+    "find_customer": {"customer_id"},
+    "get_order": {"customer_id", "order_id"},
+    "get_policy_rules": set(),
+    "search_catalog": {"category"},
+    "get_variant_availability": {"variant_id"},
+}
+TOOL_NAMES = frozenset(TOOL_ARGUMENTS)
+LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 
 
 class ToolCaller(Protocol):
     def call_tool(self, name: str, arguments: dict[str, Any]) -> Any: ...
-
-
-class McpReader(Protocol):
-    """Where the agent gets its read client: one per run, so the HTTP path can carry that run's token."""
-
-    def for_run(self, customer_id: str, case_id: str) -> ToolCaller: ...
 
 
 class ScopeViolation(ToolError):
@@ -135,6 +142,24 @@ class ReadOnlyCatalogAdapter:
         }
 
 
+def normalize_result(name: str, structured: Any, texts: list[str]) -> Any:
+    """One tool result from either client: the structured ``result`` if present, else the JSON text blocks."""
+    if isinstance(structured, dict) and "result" in structured:
+        return structured["result"]
+    items = [json.loads(t) for t in texts]
+    if name == "search_catalog":
+        return items
+    return items[0] if len(items) == 1 else items
+
+
+def require_private_http(url: str, private_hosts: frozenset[str] = frozenset()) -> str:
+    """The URL, if a bearer token may travel to it: https anywhere, plain http only to loopback or a named private host."""
+    parts = urlsplit(url)
+    if parts.scheme == "https" or (parts.scheme == "http" and parts.hostname in LOOPBACK_HOSTS | private_hosts):
+        return url
+    raise ValueError("Plain http is allowed only to loopback or the Compose service; use https for any other host")
+
+
 def _bearer(header: str) -> str | None:
     scheme, _, token = header.partition(" ")
     return token if scheme.lower() == "bearer" else None
@@ -212,6 +237,7 @@ def build_http_app(store: ExchangeStore, secret: str | bytes, allowed_hosts: lis
     from starlette.requests import Request
     from starlette.responses import JSONResponse, PlainTextResponse
 
+    check_secret(secret)  # a short secret would pass /health and then fail every request
     server = build_read_only_mcp_server(store, secret)
 
     @server.custom_route("/health", methods=["GET"])
@@ -227,7 +253,8 @@ def build_http_app(store: ExchangeStore, secret: str | bytes, allowed_hosts: lis
 
     async def guarded(scope: Any, receive: Any, send: Any) -> None:
         if scope["type"] == "http" and scope["path"] != "/health":
-            header = dict(scope["headers"]).get(b"authorization", b"").decode()
+            # Latin-1 maps every byte, so a header with odd bytes is a failed login and not an unhandled decode error.
+            header = dict(scope["headers"]).get(b"authorization", b"").decode("latin-1")
             try:
                 verify_token(secret, _bearer(header))
             except TokenError as exc:
@@ -236,14 +263,6 @@ def build_http_app(store: ExchangeStore, secret: str | bytes, allowed_hosts: lis
         await app(scope, receive, send)
 
     return guarded
-
-
-class RemoteToolError(RuntimeError):
-    """The remote server refused or failed a tool call; ``code`` is its short reason."""
-
-    def __init__(self, code: str) -> None:
-        super().__init__(code)
-        self.code = code
 
 
 def _run_coro(coro: Any) -> Any:
@@ -264,53 +283,34 @@ def _first_leaf(exc: BaseException) -> BaseException:
 class ScopedRemoteClient:
     """Calls the read tools over streamable HTTP with one run's token; it holds no signing secret and no database credential."""
 
-    def __init__(self, url: str, token: str) -> None:
-        self._url = url
+    def __init__(self, url: str, token: str, private_hosts: frozenset[str] = frozenset({"mcp"})) -> None:
+        self._url = require_private_http(url, private_hosts)
         self._token = token
 
     async def _call(self, name: str, arguments: dict[str, Any]) -> Any:
         from mcp import Client
         from mcp.client.oauth import BearerAuth
 
-        # Plain HTTP is allowed because the server is reached on a private compose network or loopback, never the internet.
+        # The SDK refuses plain http by default; require_private_http already limited it to loopback or the Compose service.
         auth = BearerAuth(self._token, allow_insecure_http=True)
         async with Client(self._url, auth=auth, mode="legacy") as client:
             return await client.call_tool(name, arguments)
 
-    def list_tool_names(self) -> set[str]:
-        return set(TOOL_NAMES)
-
     def call_tool(self, name: str, arguments: dict[str, Any]) -> Any:
         if name not in TOOL_NAMES:
             raise ValueError(f"Tool {name} is not registered on the read-only MCP server")
+        from mcp.client.oauth import AuthorizationRequiredError
+
         try:
             raw = _run_coro(self._call(name, arguments))
+            if raw.is_error:
+                raise ReadSourceUnavailable("".join(getattr(c, "text", "") for c in raw.content)[:200] or "tool_error")
+            return normalize_result(name, raw.structured_content, [c.text for c in raw.content if hasattr(c, "text")])
+        except ReadSourceUnavailable:
+            raise
         except Exception as exc:
             leaf = _first_leaf(exc)
-            from mcp.client.oauth import AuthorizationRequiredError
-
-            raise RemoteToolError("unauthorized" if isinstance(leaf, AuthorizationRequiredError) else f"{type(leaf).__name__}: {leaf}"[:200]) from None
-        if raw.is_error:
-            raise RemoteToolError("".join(getattr(c, "text", "") for c in raw.content)[:200] or "tool_error")
-        if isinstance(raw.structured_content, dict) and "result" in raw.structured_content:
-            return raw.structured_content["result"]
-        items = [json.loads(c.text) for c in raw.content if hasattr(c, "text")]
-        if name == "search_catalog":
-            return items
-        return items[0] if len(items) == 1 else items
-
-
-class RemoteMCPClient:
-    """The API's side of the HTTP path: mints one token per run and hands the agent a client holding only that token."""
-
-    def __init__(self, url: str, secret: str | bytes, ttl: float = 300.0) -> None:
-        self._url = url
-        self._secret = secret
-        self._ttl = ttl
-
-    def for_run(self, customer_id: str, case_id: str) -> ScopedRemoteClient:
-        token = mint_token(self._secret, customer_id=customer_id, case_id=case_id, ttl=self._ttl)
-        return ScopedRemoteClient(self._url, token)
+            raise ReadSourceUnavailable("unauthorized" if isinstance(leaf, AuthorizationRequiredError) else f"{type(leaf).__name__}") from None
 
 
 class ReadOnlyMCPClient:
@@ -319,9 +319,6 @@ class ReadOnlyMCPClient:
     def __init__(self, store: ExchangeStore) -> None:
         self.server = build_read_only_mcp_server(store)
 
-    def for_run(self, customer_id: str, case_id: str) -> ReadOnlyMCPClient:
-        return self
-
     def list_tool_names(self) -> set[str]:
         return set(self.server._tool_manager._tools.keys())
 
@@ -329,25 +326,22 @@ class ReadOnlyMCPClient:
         if name not in self.list_tool_names():
             raise ValueError(f"Tool {name} is not registered on the read-only MCP server")
         raw = _run_coro(self.server.call_tool(name, arguments))
-        if hasattr(raw, "structuredContent") and isinstance(raw.structuredContent, dict) and "result" in raw.structuredContent:
-            return raw.structuredContent["result"]
-        if hasattr(raw, "content"):
-            items = [json.loads(c.text) for c in raw.content if hasattr(c, "text")]
-            if name == "search_catalog":
-                return items
-            return items[0] if len(items) == 1 else items
-        return raw
+        return normalize_result(name, getattr(raw, "structuredContent", None), [c.text for c in getattr(raw, "content", []) if hasattr(c, "text")])
 
 
-def remote_client_from_env(env: dict[str, str] | None = None) -> RemoteMCPClient | None:
-    """The HTTP path when ``EXCHANGE_REPLAY_MCP_URL`` is set, else None for the in-process path."""
-    env = dict(os.environ if env is None else env)
-    url = env.get("EXCHANGE_REPLAY_MCP_URL", "").strip()
-    if not url:
-        return None
-    secret = env.get("EXCHANGE_REPLAY_MCP_SECRET", "")
-    check_secret(secret)
-    return RemoteMCPClient(url, secret, float(env.get("EXCHANGE_REPLAY_MCP_TOKEN_TTL", "300")))
+def _server_target(env: dict[str, str]) -> str:
+    """The one read-only database this server opens; mixed or mismatched backends are refused so it cannot read stale data."""
+    url = env.get("EXCHANGE_REPLAY_MCP_DATABASE_URL", "").strip()
+    path = env.get("EXCHANGE_REPLAY_MCP_DB_PATH", "").strip()
+    if url and path:
+        raise SystemExit("Set one of EXCHANGE_REPLAY_MCP_DATABASE_URL and EXCHANGE_REPLAY_MCP_DB_PATH, not both")
+    if url:
+        if not is_database_url(url):
+            raise SystemExit("EXCHANGE_REPLAY_MCP_DATABASE_URL must be a postgresql:// URL")
+        return url
+    if env.get("EXCHANGE_REPLAY_DATABASE_URL", "").strip():
+        raise SystemExit("The app is on Postgres: set EXCHANGE_REPLAY_MCP_DATABASE_URL to the exchange_mcp_reader login, never SQLite")
+    return path or str(Path(env.get("EXCHANGE_REPLAY_DATA_DIR", ".local_data")) / "exchange.db")
 
 
 def serve(env: dict[str, str] | None = None) -> None:
@@ -355,12 +349,12 @@ def serve(env: dict[str, str] | None = None) -> None:
     import uvicorn
 
     env = dict(os.environ if env is None else env)
-    target = env.get("EXCHANGE_REPLAY_MCP_DATABASE_URL", "").strip() or env.get("EXCHANGE_REPLAY_MCP_DB_PATH", "").strip()
-    secret = env.get("EXCHANGE_REPLAY_MCP_SECRET", "")
-    if not target or not secret:
-        raise SystemExit("Set EXCHANGE_REPLAY_MCP_DATABASE_URL (or EXCHANGE_REPLAY_MCP_DB_PATH) and EXCHANGE_REPLAY_MCP_SECRET")
-    hosts = [h for h in env.get("EXCHANGE_REPLAY_MCP_ALLOWED_HOSTS", "").split(",") if h]
-    app = build_http_app(ExchangeStore(target, read_only=True), secret, hosts)
+    try:
+        app = build_http_app(
+            ExchangeStore(_server_target(env), read_only=True), env.get("EXCHANGE_REPLAY_MCP_SECRET", ""),
+            [h for h in env.get("EXCHANGE_REPLAY_MCP_ALLOWED_HOSTS", "").split(",") if h])
+    except ValueError as exc:
+        raise SystemExit(str(exc))
     uvicorn.run(app, host=env.get("EXCHANGE_REPLAY_MCP_HOST", "127.0.0.1"), port=int(env.get("EXCHANGE_REPLAY_MCP_PORT", "8001")),
                 log_level="warning")
 
