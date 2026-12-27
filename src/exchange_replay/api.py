@@ -32,7 +32,7 @@ from exchange_replay.fixtures.case0 import (
     seed_case0,
 )
 from exchange_replay.live_runs import LiveRuns, live_router, live_runs_from_env
-from exchange_replay.mcp_server import database_reached_by, database_target
+from exchange_replay.mcp_server import database_reached_by, database_target, target_database
 from exchange_replay.tracing import TraceManager
 from exchange_replay.ui import install_security_headers, mount_static, render_queue_page
 
@@ -144,7 +144,7 @@ def create_app(
         return found
 
     # Checked before the store migrates anything, so a wrong target is refused without having written to it.
-    if scoped and declared_target and is_database_url(resolved_db) and database_reached_by(str(resolved_db)) != declared_target.rsplit("/", 1)[1]:
+    if scoped and declared_target and is_database_url(resolved_db) and database_reached_by(str(resolved_db)) != target_database(declared_target):
         raise ValueError("The app reached a different database than EXCHANGE_REPLAY_APP_DATABASE_TARGET names")
     store = ExchangeStore(resolved_db, read_only=resolved_read_only)
     if seed_demo and not resolved_read_only:

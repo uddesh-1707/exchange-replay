@@ -415,6 +415,11 @@ def database_target(url: str) -> str:
     return f"{unquote(parts.hostname or '')}:{parts.port or 5432}/{unquote(parts.path.lstrip('/'))}"
 
 
+def target_database(target: str) -> str:
+    """The whole database component of a ``host:port/database`` target; a database name may itself contain a slash."""
+    return target.split("/", 1)[1]
+
+
 def database_reached_by(url: str) -> str:
     """The database a URL really connects to, read before anything is migrated or written there."""
     import psycopg
@@ -439,7 +444,7 @@ def _check_reader_identity(store: ExchangeStore, env: dict[str, str]) -> None:
     if not store.postgres:
         return
     expected = env.get("EXCHANGE_REPLAY_APP_DATABASE_TARGET", "").strip()
-    if expected and (database_target(_server_target(env)) != expected or effective_database(store) != expected.rsplit("/", 1)[1]):
+    if expected and (database_target(_server_target(env)) != expected or effective_database(store) != target_database(expected)):
         raise SystemExit("The MCP server is pointed at a different database than the app's")
     conn = store._connect()
     try:

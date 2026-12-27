@@ -38,5 +38,6 @@ def upgrade_to_head(database_url: str) -> None:
     # The store speaks psycopg 3; SQLAlchemy needs the driver named in the URL, and % is the ini file's escape.
     url = database_url.replace("postgres://", "postgresql://", 1).replace("postgresql://", "postgresql+psycopg://", 1)
     config.set_main_option("sqlalchemy.url", url.replace("%", "%%"))
+    config.set_main_option("exchange.dsn", database_url.replace("%", "%%"))
     with _IN_PROCESS:
         command.upgrade(config, "head")

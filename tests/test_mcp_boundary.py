@@ -43,6 +43,7 @@ from exchange_replay.mcp_server import (
     database_reached_by,
     database_target,
     require_private_http,
+    target_database,
 )
 from exchange_replay.tracing import TraceManager
 
@@ -633,7 +634,11 @@ def test_the_writer_hands_off_a_worker_verdict_for_ineligible_or_unrequested_ite
         if tamper == "same_variant":
             order = ReadOnlyCatalogAdapter(app.state.store).get_order(CASE0_ORDER_ID, CASE0_CUSTOMER_ID, CASE0_ID)
             line = next(i for i in order["items"] if i["item_id"] == reply["selected_pairs"][0]["old_item_id"])
-            reply["selected_pairs"][0]["new_item_id"] = line["variant_id"]
+            catalog = ReadOnlyCatalogAdapter(app.state.store).search_catalog(line["category"])
+            ordered = next(c for c in catalog if c["variant_id"] == line["variant_id"])
+            # In stock at the catalog's own price: only the same-variant rule can refuse this pair.
+            assert ordered["available"]
+            reply["selected_pairs"][0].update(new_item_id=ordered["variant_id"], new_title=ordered["title"], new_price_cents=ordered["price_cents"])
         elif tamper == "unknown_variant":
             reply["selected_pairs"][0]["new_item_id"] = "variant_does_not_exist"
         else:
@@ -872,6 +877,22 @@ def test_an_escaped_database_name_is_compared_by_its_decoded_value(pg_server: An
     url = f"{base}/{quote('exr escaped db')}"
     assert database_target(url).endswith("/exr escaped db")
     assert database_reached_by(url) == "exr escaped db"
+
+
+def test_a_database_name_with_an_escaped_slash_is_kept_whole_and_the_scoped_app_starts(
+        pg_server: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from urllib.parse import quote
+
+    name = "exr/slash db"
+    base = _create_database(pg_server.new_database(), name)
+    url = f"{base}/{quote(name, safe='')}"
+    assert target_database(database_target(url)) == name == database_reached_by(url)
+    monkeypatch.setenv("EXCHANGE_REPLAY_AGENT_URL", "http://127.0.0.1:9")
+    monkeypatch.setenv("EXCHANGE_REPLAY_AGENT_KEY", AGENT_KEY)
+    monkeypatch.setenv("EXCHANGE_REPLAY_MCP_SECRET", SECRET)
+    monkeypatch.setenv("EXCHANGE_REPLAY_APP_DATABASE_TARGET", database_target(url))
+    monkeypatch.setenv("EXCHANGE_REPLAY_DATABASE_URL", url)
+    create_app(checkpoint_db_path=tmp_path / "c.db").state.runner.close()
 
 
 def test_a_wrong_target_is_refused_before_the_app_migrates_the_database(pg_server: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
