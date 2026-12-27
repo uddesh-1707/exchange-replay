@@ -24,6 +24,7 @@ OTLP_ENDPOINT_ENV = "EXCHANGE_REPLAY_OTLP_ENDPOINT"
 PHOENIX_PROJECT = "exchange-replay"
 MAX_REMOTE_SPANS = 200
 _HEX16 = re.compile(r"[0-9a-f]{16}")
+_SPAN_NAME = re.compile(r"[A-Za-z0-9_.:\- ]{1,80}")
 
 _ALLOWED_ATTRS = {
     "case_id",
@@ -277,7 +278,12 @@ class TraceManager:
         try:
             attrs = sanitize_attributes(span.get("attributes"))
             span_id, parent = span["span_id"], span.get("parent_span_id")
-            duration = float(span["duration_ms"])
+            raw_duration, name = span["duration_ms"], span["name"]
+            # Type-checked before any numeric conversion: float() of a huge int raises OverflowError, and a name with
+            # control characters would be rejected by the database write that stores the whole batch.
+            if type(raw_duration) not in (int, float) or not isinstance(name, str) or not _SPAN_NAME.fullmatch(name):
+                return None
+            duration = float(raw_duration)
             if attrs.get("case_id") != case_id or not isinstance(span_id, str) or not _HEX16.fullmatch(span_id):
                 return None
             if parent is not None and not (isinstance(parent, str) and _HEX16.fullmatch(parent)):
@@ -285,8 +291,8 @@ class TraceManager:
             if not 0 <= duration < 86_400_000 or span["status"] not in ("OK", "ERROR", "UNSET"):
                 return None
             return {"attrs": attrs, "span_id": span_id, "parent": parent, "duration": duration,
-                    "name": str(span["name"])[:80], "status": span["status"]}
-        except (KeyError, TypeError, ValueError, AttributeError):
+                    "name": name, "status": span["status"]}
+        except (KeyError, TypeError, ValueError, AttributeError, OverflowError):
             return None
 
     @staticmethod

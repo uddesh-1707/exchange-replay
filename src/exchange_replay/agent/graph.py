@@ -410,9 +410,12 @@ class ExchangeWorkflowRunner:
         for category in sorted({item["category"] for item in order.get("items", [])}):
             observations.append(read("search_catalog", category=category))
         checked = check_proposal(context, observations, [{"old_item_id": p["old_item_id"], "new_item_id": p["new_item_id"]} for p in pairs])
-        if checked["selected_pairs"] != pairs:
+        ids = [(p["old_item_id"], p["new_item_id"]) for p in pairs]
+        if [(p["old_item_id"], p["new_item_id"]) for p in checked["selected_pairs"]] != ids:
             return {"selected_pairs": [], "handoff_reason": checked.get("handoff_reason", "Proposal does not match requested items")}
-        return {"selected_pairs": checked["selected_pairs"]}
+        # Same items and eligible replacements. A price that moved since the worker read is not an invalid selection: the
+        # worker's terms go on to the proposal write, whose price guard rejects stale terms and sends the run back to read.
+        return {"selected_pairs": pairs}
 
     @staticmethod
     def _route_after_gather(state: ExchangeGraphState) -> Literal["prepare_proposal", "manual_handoff"]:

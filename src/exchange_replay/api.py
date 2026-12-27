@@ -31,7 +31,7 @@ from exchange_replay.fixtures.case0 import (
     seed_case0,
 )
 from exchange_replay.live_runs import LiveRuns, live_router, live_runs_from_env
-from exchange_replay.mcp_server import database_target
+from exchange_replay.mcp_server import database_target, effective_database
 from exchange_replay.tracing import TraceManager
 from exchange_replay.ui import install_security_headers, mount_static, render_queue_page
 
@@ -143,6 +143,8 @@ def create_app(
         return found
 
     store = ExchangeStore(resolved_db, read_only=resolved_read_only)
+    if scoped and declared_target and store.postgres and effective_database(store) != declared_target.rsplit("/", 1)[1]:
+        raise ValueError("The app reached a different database than EXCHANGE_REPLAY_APP_DATABASE_TARGET names")
     if seed_demo and not resolved_read_only:
         seed_case0(store)
     # A hosted sandbox never exports: an inherited endpoint would start a forwarding worker per visitor.

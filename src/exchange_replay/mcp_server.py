@@ -11,10 +11,11 @@ import asyncio
 import concurrent.futures
 import json
 import os
+import threading
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any, Protocol
-from urllib.parse import urlsplit
+from urllib.parse import parse_qsl, urlsplit
 
 from mcp.server.mcpserver import Context, MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
@@ -137,6 +138,9 @@ class ReadOnlyCatalogAdapter:
         """Raise unless the reader login can read; /health calls it so a service with a dead login never reports healthy."""
         conn = self._store._connect()
         try:
+            if self._store.postgres:
+                # Ends the query in the database itself: abandoning the waiting thread would leave it running there.
+                conn.execute("SET statement_timeout = 2000")
             conn.execute("SELECT 1 FROM customers LIMIT 1").fetchall()
         finally:
             conn.close()
@@ -248,13 +252,24 @@ def build_http_app(store: ExchangeStore, secret: str | bytes, allowed_hosts: lis
 
     check_secret(secret)  # a short secret would pass /health and then fail every request
     server = build_read_only_mcp_server(store, secret)
+    probe_gate = threading.Lock()
 
     @server.custom_route("/health", methods=["GET"])
     async def health(request: Request) -> PlainTextResponse:
-        # The probe is a blocking database call: a worker thread keeps tool traffic on the loop moving, and the
-        # timeout reports a stuck database as unavailable instead of holding the health check open.
+        # The probe is a blocking database call: a worker thread keeps tool traffic on the loop moving, the timeout
+        # reports a stuck database as unavailable, and one probe at a time means repeated polls cannot pile up threads
+        # and connections behind a blocked query.
+        if not probe_gate.acquire(blocking=False):
+            return PlainTextResponse("unavailable", status_code=503)
+
+        def probe() -> None:
+            try:
+                ReadOnlyCatalogAdapter(store).ready()
+            finally:
+                probe_gate.release()
+
         try:
-            await asyncio.wait_for(asyncio.to_thread(ReadOnlyCatalogAdapter(store).ready), timeout=HEALTH_TIMEOUT_SECONDS)
+            await asyncio.wait_for(asyncio.to_thread(probe), timeout=HEALTH_TIMEOUT_SECONDS)
         except Exception:
             return PlainTextResponse("unavailable", status_code=503)
         return PlainTextResponse("ok")
@@ -378,34 +393,55 @@ def _server_target(env: dict[str, str]) -> str:
     return path or str(Path(env.get("EXCHANGE_REPLAY_DATA_DIR", ".local_data")) / "exchange.db")
 
 
+SAFE_DSN_PARAMETERS = frozenset({"sslmode", "connect_timeout", "application_name"})
+
+
 def database_target(url: str) -> str:
-    """``host:port/database`` of a Postgres URL, with no login or password, for comparing the two services' targets."""
+    """``host:port/database`` of a Postgres URL, with no login or password, for comparing the two services' targets.
+
+    libpq lets a query parameter such as ``host`` or ``dbname`` override the URL's own authority and path, so only
+    parameters that cannot change where the connection goes are accepted.
+    """
     parts = urlsplit(url)
+    if {key for key, _ in parse_qsl(parts.query, keep_blank_values=True)} - SAFE_DSN_PARAMETERS or parts.fragment:
+        raise ValueError(f"A database URL here may only carry these parameters: {', '.join(sorted(SAFE_DSN_PARAMETERS))}")
     return f"{parts.hostname or ''}:{parts.port or 5432}/{parts.path.lstrip('/')}"
 
 
+def effective_database(store: ExchangeStore) -> str:
+    """The database a live Postgres connection actually reached, whatever its URL said."""
+    conn = store._connect()
+    try:
+        return str(conn.execute("SELECT current_database() AS d").fetchone()["d"])
+    finally:
+        conn.close()
+
+
 def _check_reader_identity(store: ExchangeStore, env: dict[str, str]) -> None:
-    """On Postgres the authenticated login must be the dedicated reader, with no writer privilege, on the app's database."""
+    """On Postgres the authenticated login must be the dedicated reader, with no write path, on the app's database."""
     if not store.postgres:
         return
     expected = env.get("EXCHANGE_REPLAY_APP_DATABASE_TARGET", "").strip()
-    if expected and database_target(_server_target(env)) != expected:
+    if expected and (database_target(_server_target(env)) != expected or effective_database(store) != expected.rsplit("/", 1)[1]):
         raise SystemExit("The MCP server is pointed at a different database than the app's")
     conn = store._connect()
     try:
         who = conn.execute("SELECT session_user AS s, current_user AS c FROM pg_roles WHERE rolname = current_user").fetchone()
         privileged = conn.execute(
-            "SELECT (SELECT rolsuper OR rolbypassrls FROM pg_roles WHERE rolname = current_user) AS super, "
+            "SELECT (SELECT rolsuper OR rolbypassrls OR rolcreaterole OR rolcreatedb FROM pg_roles WHERE rolname = current_user) AS super, "
+            "(SELECT COUNT(*) FROM pg_auth_members m JOIN pg_roles r ON r.oid = m.member WHERE r.rolname = current_user) AS member_of, "
             "(SELECT COUNT(*) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace "
-            "WHERE n.nspname = 'public' AND c.relkind IN ('r', 'p') AND ("
+            "WHERE n.nspname NOT IN ('pg_catalog', 'information_schema', 'pg_toast') AND c.relkind IN ('r', 'p', 'v', 'm', 'f') AND ("
             "has_table_privilege(current_user, c.oid, 'INSERT') OR has_table_privilege(current_user, c.oid, 'UPDATE') OR "
-            "has_table_privilege(current_user, c.oid, 'DELETE') OR has_table_privilege(current_user, c.oid, 'TRUNCATE'))) AS writable").fetchone()
+            "has_table_privilege(current_user, c.oid, 'DELETE') OR has_table_privilege(current_user, c.oid, 'TRUNCATE') OR "
+            "has_any_column_privilege(current_user, c.oid, 'INSERT') OR has_any_column_privilege(current_user, c.oid, 'UPDATE'))) AS writable"
+        ).fetchone()
     finally:
         conn.close()
     if who is None or who["s"] != READER_ROLE or who["c"] != READER_ROLE:
         raise SystemExit(f"The MCP server must log in as {READER_ROLE}, not another login or a role switched to it")
-    if privileged["super"] or privileged["writable"]:
-        raise SystemExit(f"{READER_ROLE} holds write privileges here; provision it again with ops/postgres/mcp_reader.sql")
+    if privileged["super"] or privileged["member_of"] or privileged["writable"]:
+        raise SystemExit(f"{READER_ROLE} holds write privileges or other roles here; provision it again with ops/postgres/mcp_reader.sql")
 
 
 def serve(env: dict[str, str] | None = None) -> None:
