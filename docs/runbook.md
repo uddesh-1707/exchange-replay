@@ -113,8 +113,10 @@ Compose starts without any of these settings: the secrets are checked when the s
 
 | | p50 | p95 |
 | --- | --- | --- |
-| In process | 4.58 | 27.11 |
-| Over HTTP | 21.30 | 44.06 |
-| Added | 16.7 | 16.95 |
+| In process | 7.12 | 11.94 |
+| Over HTTP | 37.57 | 45.83 |
+| Added | 30.5 | 33.9 |
+
+These figures come from a run on a busy machine, straight after the test suite; an earlier run on an idle machine gave an added p95 of about 17 ms (p50 4.58 in process, 21.30 over HTTP). Expect tens of milliseconds added per tool call, mostly the fresh connection and handshake, and measure on the target host. The worker hop is not included.
 
 Keeping one connection open per run would remove most of the HTTP cost and is not done.
