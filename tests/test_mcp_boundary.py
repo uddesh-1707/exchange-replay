@@ -361,13 +361,17 @@ def test_the_public_demo_ignores_the_worker_setting(tmp_path: Path, monkeypatch:
 
 def test_a_scoped_deployment_leaves_local_live_off(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Local Live would launch its own driver inside the writer process, so it stays off with a worker set."""
+    monkeypatch.setenv("NVIDIA_NIM_API_KEY", "nvapi-test-only-key")
+    plain = create_app(db_path=tmp_path / "a.db", checkpoint_db_path=tmp_path / "c1.db")
     monkeypatch.setenv("EXCHANGE_REPLAY_AGENT_URL", "http://127.0.0.1:9")
     monkeypatch.setenv("EXCHANGE_REPLAY_AGENT_KEY", AGENT_KEY)
     monkeypatch.setenv("EXCHANGE_REPLAY_MCP_SECRET", SECRET)
     scoped = create_app(db_path=tmp_path / "b.db", checkpoint_db_path=tmp_path / "c2.db")
     try:
+        assert plain.state.live is not None
         assert scoped.state.live is None
     finally:
+        plain.state.runner.close()
         scoped.state.runner.close()
 
 
