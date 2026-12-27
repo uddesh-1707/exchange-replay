@@ -30,6 +30,7 @@ from exchange_replay.fixtures.case0 import (
     seed_case0,
 )
 from exchange_replay.live_runs import LiveRuns, live_router, live_runs_from_env
+from exchange_replay.mcp_server import remote_client_from_env
 from exchange_replay.tracing import TraceManager
 from exchange_replay.ui import install_security_headers, mount_static, render_queue_page
 
@@ -146,6 +147,8 @@ def create_app(
         checkpoint_db_path=str(resolved_ckpt),
         tracer=tracer,
         driver=driver or (None if resolved_read_only else driver_from_env(data_dir=data_dir)),
+        # The hosted demo keeps the in-process reader: its free plan runs one process, and each visitor has a private SQLite file.
+        mcp=None if public_demo else remote_client_from_env(),
     )
     faults = DemoFaultAdapter(store)
 

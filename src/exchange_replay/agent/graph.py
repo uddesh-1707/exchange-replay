@@ -18,7 +18,7 @@ from langgraph.types import Command, interrupt
 from exchange_replay.domain.db import ExchangeStore
 from exchange_replay.domain.models import CaseStatus, DomainGuardError, ItemPair, ProposalStatus, Role
 from exchange_replay.domain.pg import PgConnection
-from exchange_replay.mcp_server import ReadOnlyMCPClient
+from exchange_replay.mcp_server import McpReader, ReadOnlyMCPClient, ToolCaller
 from exchange_replay.tracing import TraceManager
 
 
@@ -28,7 +28,7 @@ class BudgetExhaustedError(RuntimeError):
 
 def budgeted_mcp_call(
     *,
-    mcp: ReadOnlyMCPClient,
+    mcp: ToolCaller,
     case_id: str,
     tool_name: str,
     args: dict[str, Any],
@@ -206,7 +206,7 @@ def check_proposal(context: dict[str, Any], observations: list[dict[str, Any]], 
 
 
 def run_read_loop(
-    *, mcp: ReadOnlyMCPClient, driver: ModelDriver, context: dict[str, Any],
+    *, mcp: ToolCaller, driver: ModelDriver, context: dict[str, Any],
     steps: int, max_steps: int, tracer: TraceManager | None = None,
 ) -> dict[str, Any]:
     observations: list[dict[str, Any]] = []
@@ -265,9 +265,10 @@ class ExchangeWorkflowRunner:
         checkpoint_db_path: str,
         tracer: TraceManager | None = None,
         driver: ModelDriver | None = None,
+        mcp: McpReader | None = None,
     ) -> None:
         self.store = store
-        self.mcp = ReadOnlyMCPClient(store)
+        self.mcp: McpReader = mcp or ReadOnlyMCPClient(store)
         self.checkpoint_db_path = checkpoint_db_path
         self._owns_tracer = tracer is None
         self.tracer = tracer or TraceManager(store=store)
@@ -335,7 +336,7 @@ class ExchangeWorkflowRunner:
         with self.tracer.tracer.start_as_current_span("agent.gather_facts") as span:
             span.set_attribute("case_id", state["case_id"])
             span.set_attribute("driver", self.driver.name)
-            result = run_read_loop(mcp=self.mcp, driver=self.driver, context=context,
+            result = run_read_loop(mcp=self.mcp.for_run(state["customer_id"], state["case_id"]), driver=self.driver, context=context,
                                    steps=state.get("step_count", 0), max_steps=state.get("max_steps", 12),
                                    tracer=self.tracer)
             span.set_attribute("step_count", result["step_count"])

@@ -75,3 +75,33 @@ To run the same host locally:
 export EXCHANGE_REPLAY_DATA_DIR="$(mktemp -d)"
 uvicorn exchange_replay.public_demo:create_public_app --factory --host 127.0.0.1 --port 8000
 ```
+
+## MCP read server (separate process)
+
+Which path each deploy uses:
+
+| Deploy | Path | Why |
+| --- | --- | --- |
+| Public demo on Render's free plan | In process | The free plan runs one service, and every visitor has a private SQLite sandbox the server could not share. The demo ignores `EXCHANGE_REPLAY_MCP_URL`. |
+| Tests and `pytest` | In process, plus subprocess tests of the HTTP path | No second process is needed to run the suite. |
+| Local compose with `--profile mcp` | Separate `mcp` service over HTTP | Shows the boundary: the server holds a read-only login and the app's token secret. |
+
+Start it with compose:
+
+1. Set `EXCHANGE_REPLAY_MCP_SECRET` to 16 or more random bytes and `EXCHANGE_REPLAY_MCP_URL=http://mcp:8001/mcp`.
+2. `docker compose --profile mcp up -d --wait`. The server waits for a healthy app, because a read-only SQLite connection cannot create the file.
+3. For Postgres, migrate with the app, then run `ops/postgres/mcp_reader.sql` as the database owner (`psql -v reader_password=... -d exchange -f ops/postgres/mcp_reader.sql`), and give the `mcp` service `EXCHANGE_REPLAY_MCP_DATABASE_URL` for `exchange_mcp_reader`. Run the script again after a migration adds a table the tools read.
+
+The API holds the signing secret; the `mcp` service holds the secret and the reader login. Rotating the secret needs both restarted, and tokens in flight die with it.
+
+### Added latency per tool call
+
+`python ops/measure_mcp_latency.py 100` times the five tools in process and against a server started as its own process on loopback (SQLite, a fresh connection and handshake per call). Result on the development machine (Windows 11, Python 3.13, 100 calls per tool, milliseconds):
+
+| | p50 | p95 |
+| --- | --- | --- |
+| In process | 4.07 | 26.85 |
+| Over HTTP | 20.27 | 42.07 |
+| Added | 16.2 | 15.2 |
+
+A run of case 0 makes about five tool calls, so the HTTP path adds roughly 80 ms at p50. Over a real network, add that link's round trips: each call is a handshake plus a call. Keeping one connection open per run would remove most of it and is not done.
