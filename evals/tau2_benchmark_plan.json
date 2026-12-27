@@ -7,41 +7,10 @@
       "model": "nvidia_nim/nvidia/nemotron-3.5-lightning-30b-a3b",
       "family": "NVIDIA Nemotron",
       "workers": 6
-    },
-    {
-      "model": "nvidia_nim/qwen/qwen4-35b-a3b",
-      "family": "Qwen",
-      "task_ids": [
-        "5",
-        "18",
-        "33",
-        "40",
-        "51",
-        "60",
-        "65",
-        "74",
-        "90",
-        "101"
-      ]
-    },
-    {
-      "model": "nvidia_nim/poolside/laguna-xs-2.1",
-      "family": "Poolside Laguna",
-      "task_ids": [
-        "5",
-        "18",
-        "33",
-        "40",
-        "51",
-        "60",
-        "65",
-        "74",
-        "90",
-        "101"
-      ]
     }
   ],
   "earlier_transcripts_note": "The saved conversations from the earlier single-model rerun were not reused. That run's transcripts were kept only in a scratch folder that no longer exists, and it ran before the gate fix that this benchmark measures, so its gated conversations would not match the current gate. Nemotron was run again here under the shared customer and judge.",
   "swaps": [],
-  "subset_note": "Qwen and Laguna answer in tens of seconds and the host stops every run after 6 to 22 minutes, so they ran on 10 of the 40 test tasks (every fourth task id in order); their intervals are wide and cover only those tasks."
+  "report_k": 3,
+  "missing_note": "**What is missing, and why.** Only Nemotron is scored. Qwen and Laguna were dropped from this run: they answer in tens of seconds, and after about 6,000 calls NVIDIA's free tier began answering 429 to every benchmark request, so none of their conversations finished. Nemotron finished 280 of its 320 conversations; the other 40 (one late attempt on 20 tasks for each agent) hit the same 429s. pass^4 is therefore not reported, since 20 tasks have only 3 finished attempts for one agent or the other. The 3-model comparison the benchmark was built for is not yet measured; the code runs it when the quota allows."
 }

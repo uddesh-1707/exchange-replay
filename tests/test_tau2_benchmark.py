@@ -93,8 +93,8 @@ def test_the_section_reports_each_models_rates_gap_and_writes_that_skipped_conse
     text = report.read_text(encoding="utf-8")
 
     # gated: task 1 passes 2 of 2, task 2 passes 0 of 2 -> pass^1 0.500, pass^2 0.500; stock: 0.75 and 0.500.
-    assert f"| `{NEMOTRON}` | 2 of 40 | gated | 0.500 | 0.500 |" in text
-    assert f"| `{NEMOTRON}` | 2 of 40 | stock | 0.750 | 0.500 |" in text
+    assert f"| `{NEMOTRON}` | 2 of 40 | gated (4 trials) | 0.500 | 0.500 |" in text
+    assert f"| `{NEMOTRON}` | 2 of 40 | stock (4 trials) | 0.750 | 0.500 |" in text
     assert f"| `{NEMOTRON}` | 1 | -0.250 |" in text
     assert f"| `{NEMOTRON}` | 4 | 1 | 2 | 5 |" in text
     assert "it keeps failing tool calls" in text and text.index("Multi-model") < text.index("## Learn more")
@@ -130,3 +130,19 @@ def test_a_plan_whose_judge_shares_an_agents_family_is_refused(tmp_path):
 
     with pytest.raises(SystemExit, match="family"):
         tau2_benchmark.load_plan(path)
+
+
+def test_a_report_scores_fewer_attempts_than_the_run_asked_for_and_refuses_a_task_short_of_them(tmp_path):
+    """Intent: nemotron finished 280 of 320 trials, so the report states pass^1 to pass^3 and no pass^4."""
+    plan = _plan() | {"trials": 4, "report_k": 2}
+    _write_run(tmp_path, plan)
+    report = tmp_path / "report.md"
+
+    tau2_benchmark.build_report(plan, tmp_path, report)
+    text = report.read_text(encoding="utf-8")
+
+    assert "pass^2" in text and "pass^3" not in text and "pass^4" not in text
+
+    refused = _plan() | {"report_k": 3}
+    with pytest.raises(SystemExit, match="fewer than 3"):
+        tau2_benchmark.build_report(refused, tmp_path, tmp_path / "other.md")

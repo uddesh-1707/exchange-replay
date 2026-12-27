@@ -75,6 +75,47 @@ We saved every conversation and read the 51 failed attempts where the gated agen
 - **8 attempts:** the gate asked once more for a clear yes before writing. The failure came after the write, so the extra turn is not shown to be the cause.
 - **4 attempts:** the gate refused or replaced a proposal (3), or the agent never proposed a change (1).
 
+<!-- multi-model:start -->
+
+## Multi-model benchmark
+
+Each agent model below was scored on up to 3 finished attempts per task, once gated and once stock, on the tasks counted in the scores table, against one simulated customer and one judge that no agent shares a family with. This run uses the gate after the fix that reads a yes to several proposals. The earlier single-model numbers above came before that fix, so they are not comparable with these.
+
+- Customer model, fixed for every run: `nvidia_nim/nvidia/nemotron-3.5-lightning-30b-a3b`.
+- Judge, from a family none of the agents use: `nvidia_nim/thinkingmachines/inkling-2-mini`.
+- Cost: $0. Every call used NVIDIA's free catalog, paced at 38 requests per minute.
+
+The saved conversations from the earlier single-model rerun were not reused. That run's transcripts were kept only in a scratch folder that no longer exists, and it ran before the gate fix that this benchmark measures, so its gated conversations would not match the current gate. Nemotron was run again here under the shared customer and judge.
+
+**What is missing, and why.** Only Nemotron is scored. Qwen and Laguna were dropped from this run: they answer in tens of seconds, and after about 6,000 calls NVIDIA's free tier began answering 429 to every benchmark request, so none of their conversations finished. Nemotron finished 280 of its 320 conversations; the other 40 (one late attempt on 20 tasks for each agent) hit the same 429s. pass^4 is therefore not reported, since 20 tasks have only 3 finished attempts for one agent or the other. The 3-model comparison the benchmark was built for is not yet measured; the code runs it when the quota allows.
+
+### Scores
+
+| Agent model | Test tasks | Gate | pass^1 | pass^2 | pass^3 |
+| --- | --- | --- | --- | --- | --- |
+| `nvidia_nim/nvidia/nemotron-3.5-lightning-30b-a3b` | 40 of 40 | gated (140 trials) | 0.660 | 0.521 | 0.438 |
+| `nvidia_nim/nvidia/nemotron-3.5-lightning-30b-a3b` | 40 of 40 | stock (140 trials) | 0.598 | 0.450 | 0.356 |
+
+### Cost of the gate
+
+Gated minus stock, per model. Each interval is a paired bootstrap of 10,000 draws that resamples whole tasks and keeps both agents' scores for a task together; it is the 2.5th to 97.5th percentile of the mean gap. An interval that includes zero means this run cannot tell the gate's cost from chance.
+
+| Agent model | k | Gap | 95% interval | Tasks gate worse / better / tied |
+| --- | --- | --- | --- | --- |
+| `nvidia_nim/nvidia/nemotron-3.5-lightning-30b-a3b` | 1 | +0.062 | -0.015 to +0.148 | 9 / 12 / 19 |
+| `nvidia_nim/nvidia/nemotron-3.5-lightning-30b-a3b` | 2 | +0.071 | -0.021 to +0.171 | 7 / 10 / 23 |
+| `nvidia_nim/nvidia/nemotron-3.5-lightning-30b-a3b` | 3 | +0.081 | -0.037 to +0.206 | 5 / 6 / 29 |
+
+### Writes that skipped consent
+
+For the gated agent, a write skips consent when the shop executes a proposal whose customer yes the gate never read, or when a write is attempted without an approved proposal. The gate refuses the second kind; the first would be a gate bug. Every write by the stock agent skips consent, because it has no gate.
+
+| Agent model | Gated commits | Gated commits with no customer yes | Gated writes refused as unapproved | Stock writes (all ungated) |
+| --- | --- | --- | --- | --- |
+| `nvidia_nim/nvidia/nemotron-3.5-lightning-30b-a3b` | 169 | 0 | 0 | 177 |
+
+<!-- multi-model:end -->
+
 ## Learn more
 
 - [README](../README.md): what the project is, with a no-key live demo at [exchange-replay.onrender.com](https://exchange-replay.onrender.com/)

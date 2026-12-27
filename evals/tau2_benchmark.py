@@ -101,6 +101,7 @@ def model_section(agent: dict[str, Any], trials: list[Trial], result: dict[str, 
             for k in range(1, k_max + 1)}
     gate = result["agents"][AGENT_GATED]["gate"]
     return {"agent": agent, "tasks": len(task_ids), "rates": rates, "gaps": gaps,
+            "finished": {AGENT_GATED: len(gated), AGENT_STOCK: len(stock)},
             "gated_commits": gate.get("commits", 0), "gated_unapproved_commits": gate.get("commits_without_confirm", 0),
             "gated_refused_unapproved": gate.get("refused_unapproved", 0),
             "stock_writes": result["agents"][AGENT_STOCK]["gate"].get("ungated_writes", 0),
@@ -112,11 +113,12 @@ def _cell(table: dict[int, dict[str, Any]], k: int) -> str:
 
 
 def render_section(plan: dict[str, Any], sections: list[dict[str, Any]]) -> str:
-    k_max = plan["trials"]
+    k_max = plan.get("report_k", plan["trials"])
     judge, customer = plan["judge"], plan["customer"]
     out = [START, "", "## Multi-model benchmark", "",
-           f"Each agent model below ran {k_max} attempts per task, once gated and once stock, on the tasks counted in "
-           "the scores table, against one simulated customer and one judge that no agent shares a family with. "
+           f"Each agent model below was scored on up to {k_max} finished attempts per task, once gated and once "
+           "stock, on the tasks counted in the scores table, against one simulated customer and one judge that no "
+           "agent shares a family with. "
            "This run uses the gate after the fix that reads a yes to several proposals. The earlier single-model "
            "numbers above came before that fix, so they are not comparable with these.", "",
            f"- Customer model, fixed for every run: `{customer}`.",
@@ -130,11 +132,13 @@ def render_section(plan: dict[str, Any], sections: list[dict[str, Any]]) -> str:
         out += ["**Models swapped before the run**", ""]
         out += [f"- `{s['from']}` became `{s['to']}`: {s['why']}" for s in plan["swaps"]]
         out.append("")
+    if plan.get("missing_note"):
+        out += [plan["missing_note"], ""]
     out += ["### Scores", "", "| Agent model | Test tasks | Gate | " + " | ".join(f"pass^{k}" for k in range(1, k_max + 1)) + " |",
             "| --- | --- | --- | " + " | ".join("---" for _ in range(k_max)) + " |"]
     for s in sections:
         for name, label in ((AGENT_GATED, "gated"), (AGENT_STOCK, "stock")):
-            out.append(f"| `{s['agent']['model']}` | {s['tasks']} of 40 | {label} | "
+            out.append(f"| `{s['agent']['model']}` | {s['tasks']} of 40 | {label} ({s['finished'][name]} trials) | "
                        + " | ".join(_cell(s["rates"][name], k) for k in range(1, k_max + 1)) + " |")
     out += ["", "### Cost of the gate", "",
             "Gated minus stock, per model. Each interval is a paired bootstrap of 10,000 draws that resamples whole "
@@ -175,11 +179,13 @@ def build_report(plan: dict[str, Any], runs: Path, report_path: Path) -> None:
     for agent in plan["agents"]:
         folder = runs / slug(agent["model"])
         result = json.loads((folder / "result.json").read_text(encoding="utf-8"))
-        if not finished(result):
-            raise SystemExit(f"{agent['model']} has no complete run; no report written.")
         if result["models"]["user"] != plan["customer"] or result["models"]["judge"] != plan["judge"]:
             raise SystemExit(f"{agent['model']} ran with another customer or judge than the plan; no report written.")
-        sections.append(model_section(agent, load_trials(folder / "state.json"), result, plan["trials"]))
+        try:
+            sections.append(model_section(agent, load_trials(folder / "state.json"), result,
+                                          plan.get("report_k", plan["trials"])))
+        except ValueError as exc:
+            raise SystemExit(f"{agent['model']} cannot be scored: {exc}; no report written.") from exc
     text = report_path.read_text(encoding="utf-8") if report_path.exists() else ""
     report_path.write_text(splice(text, render_section(plan, sections)), encoding="utf-8")
 
