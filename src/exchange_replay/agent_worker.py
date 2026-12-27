@@ -9,6 +9,7 @@ or open the database.
 from __future__ import annotations
 
 import hmac
+import math
 import os
 import threading
 from typing import Any
@@ -19,7 +20,7 @@ from pydantic import BaseModel
 
 from exchange_replay.agent.graph import ModelDriver, run_read_loop
 from exchange_replay.domain.models import ReadSourceUnavailable
-from exchange_replay.mcp_auth import MIN_SECRET_BYTES, check_secret, mint_token
+from exchange_replay.mcp_auth import MAX_TTL_SECONDS, MIN_SECRET_BYTES, check_secret, mint_token
 from exchange_replay.mcp_server import ScopedRemoteClient, require_private_http
 from exchange_replay.tracing import TraceManager
 
@@ -56,15 +57,17 @@ def build_worker_app(*, mcp_url: str, key: str, driver: ModelDriver) -> FastAPI:
         scheme, _, presented = authorization.partition(" ")
         if scheme.lower() != "bearer" or not hmac.compare_digest(presented.encode(), key.encode()):
             raise HTTPException(status_code=401, detail={"code": "unauthorized"})
-        case_id = str(body.context.get("case_id", ""))
         with lock:
             try:
                 result = run_read_loop(mcp=ScopedRemoteClient(mcp_url, body.token), driver=driver, context=body.context,
                                        steps=body.steps, max_steps=body.max_steps, tracer=tracer)
+                tracer.flush()
+                return {"result": result, "spans": tracer.exporter.take_all()}
             except ReadSourceUnavailable:
                 raise HTTPException(status_code=503, detail={"code": "read_source_unavailable"})
-            tracer.flush()
-            return {"result": result, "spans": tracer.exporter.take_case(case_id)}
+            finally:
+                # A failed run must leave nothing for the next run to inherit.
+                tracer.exporter.take_all()
 
     return app
 
@@ -74,6 +77,12 @@ class AgentWorkerClient:
 
     def __init__(self, url: str, key: str, secret: str, ttl: float = 300.0) -> None:
         self._url = require_private_http(url, WORKER_HOSTS).rstrip("/")
+        if len(key.encode()) < MIN_SECRET_BYTES:
+            raise ValueError(f"The worker key must be at least {MIN_SECRET_BYTES} bytes")
+        if hmac.compare_digest(key.encode(), secret.encode()):
+            raise ValueError("The worker key must differ from the token-signing secret, or the worker could mint tokens")
+        if not (math.isfinite(ttl) and 0 < ttl <= MAX_TTL_SECONDS):
+            raise ValueError(f"The token lifetime must be above 0 and at most {MAX_TTL_SECONDS:g} seconds")
         self._key = key
         self._secret = check_secret(secret)
         self._ttl = ttl
@@ -81,9 +90,11 @@ class AgentWorkerClient:
     def run_read_loop(self, *, context: dict[str, Any], steps: int, max_steps: int, tracer: TraceManager, span: Any) -> dict[str, Any]:
         token = mint_token(self._secret, customer_id=context["customer_id"], case_id=context["case_id"], ttl=self._ttl)
         try:
-            response = httpx.post(
-                f"{self._url}/run", headers={"Authorization": f"Bearer {self._key}"}, timeout=RUN_TIMEOUT_SECONDS,
-                json={"context": context, "steps": steps, "max_steps": max_steps, "token": token})
+            # trust_env=False: an ambient HTTP_PROXY must not carry the worker key or the run token.
+            with httpx.Client(trust_env=False, timeout=RUN_TIMEOUT_SECONDS) as http:
+                response = http.post(
+                    f"{self._url}/run", headers={"Authorization": f"Bearer {self._key}"},
+                    json={"context": context, "steps": steps, "max_steps": max_steps, "token": token})
             if response.status_code != 200:
                 raise ReadSourceUnavailable(f"worker_status_{response.status_code}")
             payload = response.json()
@@ -95,7 +106,7 @@ class AgentWorkerClient:
         except Exception as exc:
             raise ReadSourceUnavailable(type(exc).__name__) from None
         ctx = span.get_span_context()
-        tracer.ingest_remote_spans(spans, trace_id=format(ctx.trace_id, "032x"), parent_span_id=format(ctx.span_id, "016x"))
+        tracer.ingest_remote_spans(spans, case_id=context["case_id"], trace_id=format(ctx.trace_id, "032x"), parent_span_id=format(ctx.span_id, "016x"))
         return result
 
 

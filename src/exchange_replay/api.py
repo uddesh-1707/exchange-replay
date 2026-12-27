@@ -170,7 +170,8 @@ def create_app(
     app.state.faults = faults
     mount_static(app)
     install_security_headers(app)
-    if live is None and not public_demo and not resolved_read_only:
+    # Local Live launches its own driver in this writer process, so a scoped deployment leaves it off.
+    if live is None and not public_demo and not resolved_read_only and read_worker is None:
         live = live_runs_from_env(data_dir / "live", public_host=False)
     app.state.live = live
     if live is not None and mount_live_routes:

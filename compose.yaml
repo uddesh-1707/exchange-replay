@@ -42,9 +42,10 @@ services:
       - EXCHANGE_REPLAY_MCP_ALLOWED_HOSTS=mcp:8001
       - EXCHANGE_REPLAY_MCP_SECRET=${EXCHANGE_REPLAY_MCP_SECRET:-}
       - EXCHANGE_REPLAY_DATA_DIR=/data
-      # The app's own backend: a server told to read SQLite while the app is on Postgres refuses to start.
-      - EXCHANGE_REPLAY_DATABASE_URL=${EXCHANGE_REPLAY_DATABASE_URL:-}
-      - EXCHANGE_REPLAY_MCP_DATABASE_URL=${EXCHANGE_REPLAY_MCP_DATABASE_URL:-}
+      # Non-secret backend identity only. The app's writer login is never passed here; a Postgres reader must connect as
+      # exchange_mcp_reader and a SQLite one must not be given a database URL, or it refuses to start.
+      - EXCHANGE_REPLAY_MCP_BACKEND=sqlite
+      - EXCHANGE_REPLAY_APP_BACKEND=${EXCHANGE_REPLAY_DATABASE_URL:+postgres}
     volumes:
       - exchange_replay_data:/data:ro
     healthcheck:
@@ -59,6 +60,16 @@ services:
     networks:
       default:
         aliases: ["mcp"]
+    # A list under a merge key is replaced whole, so this restates the shared settings and swaps the backend and login.
+    environment:
+      - EXCHANGE_REPLAY_MCP_HOST=0.0.0.0
+      - EXCHANGE_REPLAY_MCP_PORT=8001
+      - EXCHANGE_REPLAY_MCP_ALLOWED_HOSTS=mcp:8001
+      - EXCHANGE_REPLAY_MCP_SECRET=${EXCHANGE_REPLAY_MCP_SECRET:-}
+      - EXCHANGE_REPLAY_DATA_DIR=/tmp
+      - EXCHANGE_REPLAY_MCP_BACKEND=postgres
+      - EXCHANGE_REPLAY_APP_BACKEND=${EXCHANGE_REPLAY_DATABASE_URL:+postgres}
+      - EXCHANGE_REPLAY_MCP_DATABASE_URL=${EXCHANGE_REPLAY_MCP_DATABASE_URL:-}
     volumes: []
 
   # The agent's driver and read loop. It authenticates the app with its own key, reads only through the MCP server with the

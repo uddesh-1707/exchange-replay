@@ -95,10 +95,15 @@ Start the SQLite variant:
 Start the Postgres variant: run the app on Postgres, then provision the reader before the first start of `mcp-postgres` and again after a migration adds a table the tools read:
 
 ```
-EXCHANGE_REPLAY_MCP_READER_PASSWORD=... psql -d exchange -f ops/postgres/mcp_reader.sql
+read -rs EXCHANGE_REPLAY_MCP_READER_PASSWORD && export EXCHANGE_REPLAY_MCP_READER_PASSWORD
+psql -d exchange -f ops/postgres/mcp_reader.sql
 ```
 
-The password is read inside psql from the environment, and the script stops at its first error. Set `EXCHANGE_REPLAY_MCP_DATABASE_URL` to the `exchange_mcp_reader` login. `mcp-postgres` has no data mount. An MCP server told to read SQLite while the app is on Postgres refuses to start, so the two can never serve different data.
+`read -s` takes the password from the keyboard without echoing it, so it is in neither the command line, the process list nor shell history; a secrets manager that exports the variable into the shell does the same. psql reads it from the environment, and the script stops at its first error. Set `EXCHANGE_REPLAY_MCP_DATABASE_URL` to the `exchange_mcp_reader` login. `mcp-postgres` has no data mount.
+
+Each MCP service is told only its backend (`EXCHANGE_REPLAY_MCP_BACKEND`, `sqlite` or `postgres`) and, through `EXCHANGE_REPLAY_APP_BACKEND`, whether the app is on Postgres. It never receives the app's writer URL. A service for the other backend than the app's refuses to start, a Postgres service refuses any login but `exchange_mcp_reader`, and `/health` (which Compose waits on) reads from the database, so a dead login or an empty mount never reports healthy.
+
+Local **Live** is off in a scoped deployment: it launches its own model driver inside the API process, which holds the write store. Use Live on a standalone local app or the public demo.
 
 Compose starts without any of these settings: the secrets are checked when the scoped services start, not when Compose reads the file. Rotating the secret needs the app and the MCP server restarted; tokens in flight die with it.
 

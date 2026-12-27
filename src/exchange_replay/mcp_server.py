@@ -132,6 +132,14 @@ class ReadOnlyCatalogAdapter:
         finally:
             conn.close()
 
+    def ready(self) -> None:
+        """Raise unless the reader login can read; /health calls it so a service with a dead login never reports healthy."""
+        conn = self._store._connect()
+        try:
+            conn.execute("SELECT 1 FROM customers LIMIT 1").fetchall()
+        finally:
+            conn.close()
+
     def get_policy_rules(self) -> dict[str, Any]:
         return {
             "policy_version": POLICY_VERSION,
@@ -242,6 +250,10 @@ def build_http_app(store: ExchangeStore, secret: str | bytes, allowed_hosts: lis
 
     @server.custom_route("/health", methods=["GET"])
     async def health(request: Request) -> PlainTextResponse:
+        try:
+            ReadOnlyCatalogAdapter(store).ready()
+        except Exception:
+            return PlainTextResponse("unavailable", status_code=503)
         return PlainTextResponse("ok")
 
     hosts = ["127.0.0.1:*", "localhost:*", "[::1]:*", *(allowed_hosts or [])]
@@ -288,13 +300,17 @@ class ScopedRemoteClient:
         self._token = token
 
     async def _call(self, name: str, arguments: dict[str, Any]) -> Any:
+        import httpx2
         from mcp import Client
         from mcp.client.oauth import BearerAuth
+        from mcp.client.streamable_http import streamable_http_client
 
-        # The SDK refuses plain http by default; require_private_http already limited it to loopback or the Compose service.
+        # trust_env=False: an ambient HTTP_PROXY must not carry this token. The SDK refuses plain http by default;
+        # require_private_http already limited it to loopback or the Compose service.
         auth = BearerAuth(self._token, allow_insecure_http=True)
-        async with Client(self._url, auth=auth, mode="legacy") as client:
-            return await client.call_tool(name, arguments)
+        async with httpx2.AsyncClient(timeout=httpx2.Timeout(30.0), auth=auth, trust_env=False) as http:
+            async with Client(streamable_http_client(self._url, http_client=http), mode="legacy") as client:
+                return await client.call_tool(name, arguments)
 
     def call_tool(self, name: str, arguments: dict[str, Any]) -> Any:
         if name not in TOOL_NAMES:
@@ -329,19 +345,47 @@ class ReadOnlyMCPClient:
         return normalize_result(name, getattr(raw, "structuredContent", None), [c.text for c in getattr(raw, "content", []) if hasattr(c, "text")])
 
 
+READER_ROLE = "exchange_mcp_reader"
+
+
 def _server_target(env: dict[str, str]) -> str:
-    """The one read-only database this server opens; mixed or mismatched backends are refused so it cannot read stale data."""
+    """The one read-only database this server opens, chosen by the backend its service declares.
+
+    ``EXCHANGE_REPLAY_MCP_BACKEND`` is non-secret identity (``sqlite`` or ``postgres``), so this process never needs the
+    app's writer URL; a reader URL on a sqlite service, or none on a postgres one, is refused.
+    """
+    backend = env.get("EXCHANGE_REPLAY_MCP_BACKEND", "").strip() or ("postgres" if env.get("EXCHANGE_REPLAY_MCP_DATABASE_URL") else "sqlite")
     url = env.get("EXCHANGE_REPLAY_MCP_DATABASE_URL", "").strip()
     path = env.get("EXCHANGE_REPLAY_MCP_DB_PATH", "").strip()
+    if backend not in ("sqlite", "postgres"):
+        raise SystemExit("EXCHANGE_REPLAY_MCP_BACKEND must be sqlite or postgres")
     if url and path:
         raise SystemExit("Set one of EXCHANGE_REPLAY_MCP_DATABASE_URL and EXCHANGE_REPLAY_MCP_DB_PATH, not both")
-    if url:
+    # Compose can only say "postgres" when the app has a database URL and otherwise leaves the value empty, so a present
+    # but empty value means the app is on SQLite.
+    app_backend = (env.get("EXCHANGE_REPLAY_APP_BACKEND", "").strip() or "sqlite") if "EXCHANGE_REPLAY_APP_BACKEND" in env else ""
+    if app_backend and app_backend != backend:
+        raise SystemExit(f"The app is on {app_backend}: start the {app_backend} MCP profile, not {backend}")
+    if backend == "postgres":
         if not is_database_url(url):
-            raise SystemExit("EXCHANGE_REPLAY_MCP_DATABASE_URL must be a postgresql:// URL")
+            raise SystemExit("A postgres MCP server needs EXCHANGE_REPLAY_MCP_DATABASE_URL, a postgresql:// URL for the exchange_mcp_reader login")
         return url
-    if env.get("EXCHANGE_REPLAY_DATABASE_URL", "").strip():
-        raise SystemExit("The app is on Postgres: set EXCHANGE_REPLAY_MCP_DATABASE_URL to the exchange_mcp_reader login, never SQLite")
+    if url:
+        raise SystemExit("A sqlite MCP server must not be given a database URL")
     return path or str(Path(env.get("EXCHANGE_REPLAY_DATA_DIR", ".local_data")) / "exchange.db")
+
+
+def _check_reader_identity(store: ExchangeStore) -> None:
+    """On Postgres the login must be the dedicated reader, whatever URL it was handed, and must be able to read."""
+    if not store.postgres:
+        return
+    conn = store._connect()
+    try:
+        user = conn.execute("SELECT current_user AS u").fetchone()["u"]
+    finally:
+        conn.close()
+    if user != READER_ROLE:
+        raise SystemExit(f"The MCP server must connect as {READER_ROLE}, not another login")
 
 
 def serve(env: dict[str, str] | None = None) -> None:
@@ -350,11 +394,15 @@ def serve(env: dict[str, str] | None = None) -> None:
 
     env = dict(os.environ if env is None else env)
     try:
-        app = build_http_app(
-            ExchangeStore(_server_target(env), read_only=True), env.get("EXCHANGE_REPLAY_MCP_SECRET", ""),
-            [h for h in env.get("EXCHANGE_REPLAY_MCP_ALLOWED_HOSTS", "").split(",") if h])
+        store = ExchangeStore(_server_target(env), read_only=True)
+        _check_reader_identity(store)
+        ReadOnlyCatalogAdapter(store).ready()
+        app = build_http_app(store, env.get("EXCHANGE_REPLAY_MCP_SECRET", ""),
+                             [h for h in env.get("EXCHANGE_REPLAY_MCP_ALLOWED_HOSTS", "").split(",") if h])
     except ValueError as exc:
         raise SystemExit(str(exc))
+    except Exception as exc:  # noqa: BLE001 - a driver error can quote the connection string, so only its class is shown
+        raise SystemExit(f"MCP server cannot start: {type(exc).__name__}")
     uvicorn.run(app, host=env.get("EXCHANGE_REPLAY_MCP_HOST", "127.0.0.1"), port=int(env.get("EXCHANGE_REPLAY_MCP_PORT", "8001")),
                 log_level="warning")
 

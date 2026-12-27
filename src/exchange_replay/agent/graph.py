@@ -16,7 +16,14 @@ from langgraph.graph import END, START, StateGraph
 from langgraph.types import Command, interrupt
 
 from exchange_replay.domain.db import ExchangeStore
-from exchange_replay.domain.models import CaseStatus, DomainGuardError, ItemPair, ProposalStatus, Role
+from exchange_replay.domain.models import (
+    CaseStatus,
+    DomainGuardError,
+    ItemPair,
+    ProposalStatus,
+    ReadSourceUnavailable,
+    Role,
+)
 from exchange_replay.domain.pg import PgConnection
 from exchange_replay.mcp_server import TOOL_ARGUMENTS, ReadOnlyMCPClient, ToolCaller
 from exchange_replay.tracing import TraceManager
@@ -157,6 +164,40 @@ GENERIC_HANDOFF_REASON = "Driver requested handoff"
 def is_listed_handoff_reason(reason: Any) -> bool:
     """Whether model-controlled reason text is one of the stored labels; non-strings are never hashed."""
     return isinstance(reason, str) and reason in HANDOFF_REASON_LABELS
+
+
+_PAIR_FIELD_TYPES = {
+    "old_item_id": str, "new_item_id": str, "old_title": str, "new_title": str,
+    "old_price_cents": int, "new_price_cents": int,
+}
+MAX_VERDICT_PAIRS = 50
+
+
+def read_verdict(result: Any, *, steps: int, max_steps: int) -> dict[str, Any]:
+    """Copy only the read verdict out of another process's reply: a bounded step count, exact item pairs or a handoff reason.
+
+    The reply is data from a process that holds no write authority, so it never becomes graph state as sent. Case,
+    proposal and approval fields stay owned by this process, and every pair is still checked against the stored order
+    and the live catalog before a proposal is written.
+    """
+    if not isinstance(result, dict):
+        raise ReadSourceUnavailable("worker_bad_payload")
+    count, pairs = result.get("step_count"), result.get("selected_pairs")
+    if type(count) is not int or not steps <= count <= max_steps:
+        raise ReadSourceUnavailable("worker_bad_payload")
+    if not isinstance(pairs, list) or len(pairs) > MAX_VERDICT_PAIRS:
+        raise ReadSourceUnavailable("worker_bad_payload")
+    clean = []
+    for pair in pairs:
+        if not isinstance(pair, dict) or set(pair) != set(_PAIR_FIELD_TYPES) \
+                or any(type(pair[key]) is not kind for key, kind in _PAIR_FIELD_TYPES.items()):
+            raise ReadSourceUnavailable("worker_bad_payload")
+        clean.append({key: pair[key] for key in _PAIR_FIELD_TYPES})
+    if clean:
+        return {"step_count": count, "selected_pairs": clean}
+    reason = result.get("handoff_reason")
+    return {"step_count": count, "selected_pairs": [],
+            "handoff_reason": reason if is_listed_handoff_reason(reason) else GENERIC_HANDOFF_REASON}
 
 
 def is_valid_read_request(name: Any, args: Any, context: dict[str, Any]) -> bool:
@@ -338,6 +379,7 @@ class ExchangeWorkflowRunner:
             if self.read_worker is not None:
                 result = self.read_worker.run_read_loop(context=context, steps=steps, max_steps=max_steps,
                                                         tracer=self.tracer, span=span)
+                result = read_verdict(result, steps=steps, max_steps=max_steps)
             else:
                 result = run_read_loop(mcp=self.mcp, driver=self.driver, context=context, steps=steps,
                                        max_steps=max_steps, tracer=self.tracer)
